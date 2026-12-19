@@ -4800,7 +4800,10 @@ async fn swap_config_and_reconcile_tun(
         if old_enable && (fake_ip_changed || tun_changed) {
             // The candidate's binding (if global) is already in effect, so
             // the stop → spawn gap below is covered (issue #695).
-            state.tunnel.stop_tun().await;
+            // Phase A (ADR-0018): stop only the generation this candidate
+            // saw, so a sibling-installed successor survives.
+            let prev_gen = state.tunnel.slot_gen();
+            state.tunnel.stop_tun_if_gen(prev_gen.unwrap_or(0)).await;
             let binding = preinstalled.take_binding();
             let adopted = binding.is_some();
             match spawn_tun_from_raw(&state.tunnel, &candidate, binding, setup_resolver.as_ref())
@@ -4844,7 +4847,8 @@ async fn swap_config_and_reconcile_tun(
         // listener must never build a second lwIP core over a live one
         // (its PREVIOUS_CORE gate hard-fails the spawn after a 10 s
         // teardown timeout rather than stack two generations).
-        state.tunnel.stop_tun().await;
+        let prev_gen = state.tunnel.slot_gen();
+        state.tunnel.stop_tun_if_gen(prev_gen.unwrap_or(0)).await;
         let binding = preinstalled.take_binding();
         let adopted = binding.is_some();
         match spawn_tun_from_raw(&state.tunnel, &candidate, binding, setup_resolver.as_ref()).await
@@ -4881,7 +4885,8 @@ async fn swap_config_and_reconcile_tun(
         }
     } else {
         // on → off
-        state.tunnel.stop_tun().await;
+        let prev_gen = state.tunnel.slot_gen();
+        state.tunnel.stop_tun_if_gen(prev_gen.unwrap_or(0)).await;
         info!("TUN listener stopped via config reload");
         Ok(())
     };
