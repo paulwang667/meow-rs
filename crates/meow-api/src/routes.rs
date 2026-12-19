@@ -4592,6 +4592,134 @@ where
 /// — PATCH supplies the pre-patch document so the rejected request
 /// publishes nothing of the candidate's riding fields; `None` (PUT and
 /// warm lanes) keeps the candidate with `tun.enable` rolled back.
+struct TunPhaseA {
+    result: Result<(), String>,
+    handle: Option<meow_tunnel::TunHandle>,
+    adopted_binding: Option<bool>,
+}
+
+/// Phase A of the async TUN commit (ADR-0018): stop + (re)spawn + readiness
+/// wait outside any lane. Lock-held today it is behaviour-identical to the
+/// old inline block; once moved before run_owned_mutation the lane is free
+/// during the wait.
+async fn tun_phase_a(
+    state: &AppState,
+    candidate: &mut RawConfig,
+    old_enable: bool,
+    new_enable: bool,
+    fake_ip_changed: bool,
+    tun_changed: bool,
+    preinstalled: &mut PreinstalledBinding,
+    setup_resolver: std::sync::Arc<meow_dns::Resolver>,
+) -> TunPhaseA {
+    let mut tun_handle: Option<meow_tunnel::TunHandle> = None;
+    let mut adopted_binding: Option<bool> = None;
+    let result: Result<(), String> = if old_enable == new_enable {
+        // on → on with changed fake-IP inputs or any real `tun:` parameter
+        // change: restart the listener so the running stack matches the
+        // committed raw (issue #543). No `has_tun()` gate — a dead
+        // but-enabled listener must attempt a respawn too, and a failed
+        // one rolls `enable` back so it self-limits to one attempt.
+        if old_enable && (fake_ip_changed || tun_changed) {
+            // The candidate's binding (if global) is already in effect, so
+            // the stop → spawn gap below is covered (issue #695).
+            // Phase A (ADR-0018): stop only the generation this candidate
+            // saw, so a sibling-installed successor survives.
+            let prev_gen = state.tunnel.slot_gen();
+            state.tunnel.stop_tun_if_gen(prev_gen.unwrap_or(0)).await;
+            let binding = preinstalled.take_binding();
+            let adopted = binding.is_some();
+            match spawn_tun_from_raw(&state.tunnel, &candidate, binding, setup_resolver.as_ref())
+                .await
+            {
+                Ok(Some(handle)) => {
+                    tun_handle = Some(handle);
+                    adopted_binding = adopted.then(|| preinstalled.interface_changed());
+                    info!(
+                        fake_ip_changed,
+                        tun_changed, "TUN listener restarted via config reload"
+                    );
+                    Ok(())
+                }
+                // Unreachable like the off→on arm — `enable` is still true
+                // in the candidate. Roll back the same way rather than
+                // persist `enable: true` with nothing running.
+                Ok(None) => {
+                    warn!("TUN listener restart returned no handle (config rolled back)");
+                    if let Some(ref mut tun) = candidate.tun {
+                        tun.enable = false;
+                    }
+                    Err("TUN did not restart and was turned off".into())
+                }
+                Err(e) => {
+                    warn!("TUN listener failed to restart: {e} (config rolled back)");
+                    let message = format!("TUN failed to restart and was turned off: {e}");
+                    tun_failed(message.clone());
+                    if let Some(ref mut tun) = candidate.tun {
+                        tun.enable = false;
+                    }
+                    Err(message)
+                }
+            }
+        } else {
+            Ok(())
+        }
+    } else if new_enable {
+        // off → on. Defensive: if a handle somehow outlives a raw config
+        // that already says `enable: false`, stop it first — the new
+        // listener must never build a second lwIP core over a live one
+        // (its PREVIOUS_CORE gate hard-fails the spawn after a 10 s
+        // teardown timeout rather than stack two generations).
+        let prev_gen = state.tunnel.slot_gen();
+        state.tunnel.stop_tun_if_gen(prev_gen.unwrap_or(0)).await;
+        let binding = preinstalled.take_binding();
+        let adopted = binding.is_some();
+        match spawn_tun_from_raw(&state.tunnel, &candidate, binding, setup_resolver.as_ref()).await
+        {
+            Ok(Some(handle)) => {
+                tun_handle = Some(handle);
+                adopted_binding = adopted.then(|| preinstalled.interface_changed());
+                info!("TUN listener started via config reload");
+                Ok(())
+            }
+            Ok(None) => {
+                // Unreachable today — `spawn_tun_from_raw` only yields
+                // `Ok(None)` when `tun.enable` is false and this arm only
+                // runs for off→on. Roll back like the `Err` arm rather
+                // than persist `enable: true` with nothing running.
+                warn!("TUN listener spawn returned no handle on off→on (config rolled back)");
+                if let Some(ref mut tun) = candidate.tun {
+                    tun.enable = false;
+                }
+                Err("TUN did not start and was turned off".into())
+            }
+            Err(e) => {
+                // TUN failed to start — roll back tun.enable to false so
+                // nyanpasu / the dashboard don't show TUN as active when
+                // nothing is actually running.
+                warn!("TUN listener failed to start: {e} (config rolled back)");
+                let message = format!("TUN failed to start and was turned off: {e}");
+                tun_failed(message.clone());
+                if let Some(ref mut tun) = candidate.tun {
+                    tun.enable = false;
+                }
+                Err(message)
+            }
+        }
+    } else {
+        // on → off
+        let prev_gen = state.tunnel.slot_gen();
+        state.tunnel.stop_tun_if_gen(prev_gen.unwrap_or(0)).await;
+        info!("TUN listener stopped via config reload");
+        Ok(())
+    };
+    TunPhaseA {
+        result,
+        handle: tun_handle,
+        adopted_binding,
+    }
+}
+
 async fn swap_config_and_reconcile_tun(
     state: &Arc<AppState>,
     mut candidate: RawConfig,
@@ -4786,110 +4914,20 @@ async fn swap_config_and_reconcile_tun(
     // The spawned listener's handle is only stored inside the commit
     // section (`install_tun_handle` is synchronous; `stop_tun`/`spawn`
     // are not); `tun_result` picks `final_doc` and the receipt below.
-    let mut tun_handle: Option<meow_tunnel::TunHandle> = None;
-    // Whether the (re)spawned listener adopted the pre-installed global
-    // binding — the commit section then flushes sessions opened before
-    // its interface went live.
-    let mut adopted_binding: Option<bool> = None;
-    let tun_result = if old_enable == new_enable {
-        // on → on with changed fake-IP inputs or any real `tun:` parameter
-        // change: restart the listener so the running stack matches the
-        // committed raw (issue #543). No `has_tun()` gate — a dead
-        // but-enabled listener must attempt a respawn too, and a failed
-        // one rolls `enable` back so it self-limits to one attempt.
-        if old_enable && (fake_ip_changed || tun_changed) {
-            // The candidate's binding (if global) is already in effect, so
-            // the stop → spawn gap below is covered (issue #695).
-            // Phase A (ADR-0018): stop only the generation this candidate
-            // saw, so a sibling-installed successor survives.
-            let prev_gen = state.tunnel.slot_gen();
-            state.tunnel.stop_tun_if_gen(prev_gen.unwrap_or(0)).await;
-            let binding = preinstalled.take_binding();
-            let adopted = binding.is_some();
-            match spawn_tun_from_raw(&state.tunnel, &candidate, binding, setup_resolver.as_ref())
-                .await
-            {
-                Ok(Some(handle)) => {
-                    tun_handle = Some(handle);
-                    adopted_binding = adopted.then(|| preinstalled.interface_changed());
-                    info!(
-                        fake_ip_changed,
-                        tun_changed, "TUN listener restarted via config reload"
-                    );
-                    Ok(())
-                }
-                // Unreachable like the off→on arm — `enable` is still true
-                // in the candidate. Roll back the same way rather than
-                // persist `enable: true` with nothing running.
-                Ok(None) => {
-                    warn!("TUN listener restart returned no handle (config rolled back)");
-                    if let Some(ref mut tun) = candidate.tun {
-                        tun.enable = false;
-                    }
-                    Err("TUN did not restart and was turned off".into())
-                }
-                Err(e) => {
-                    warn!("TUN listener failed to restart: {e} (config rolled back)");
-                    let message = format!("TUN failed to restart and was turned off: {e}");
-                    tun_failed(message.clone());
-                    if let Some(ref mut tun) = candidate.tun {
-                        tun.enable = false;
-                    }
-                    Err(message)
-                }
-            }
-        } else {
-            Ok(())
-        }
-    } else if new_enable {
-        // off → on. Defensive: if a handle somehow outlives a raw config
-        // that already says `enable: false`, stop it first — the new
-        // listener must never build a second lwIP core over a live one
-        // (its PREVIOUS_CORE gate hard-fails the spawn after a 10 s
-        // teardown timeout rather than stack two generations).
-        let prev_gen = state.tunnel.slot_gen();
-        state.tunnel.stop_tun_if_gen(prev_gen.unwrap_or(0)).await;
-        let binding = preinstalled.take_binding();
-        let adopted = binding.is_some();
-        match spawn_tun_from_raw(&state.tunnel, &candidate, binding, setup_resolver.as_ref()).await
-        {
-            Ok(Some(handle)) => {
-                tun_handle = Some(handle);
-                adopted_binding = adopted.then(|| preinstalled.interface_changed());
-                info!("TUN listener started via config reload");
-                Ok(())
-            }
-            Ok(None) => {
-                // Unreachable today — `spawn_tun_from_raw` only yields
-                // `Ok(None)` when `tun.enable` is false and this arm only
-                // runs for off→on. Roll back like the `Err` arm rather
-                // than persist `enable: true` with nothing running.
-                warn!("TUN listener spawn returned no handle on off→on (config rolled back)");
-                if let Some(ref mut tun) = candidate.tun {
-                    tun.enable = false;
-                }
-                Err("TUN did not start and was turned off".into())
-            }
-            Err(e) => {
-                // TUN failed to start — roll back tun.enable to false so
-                // nyanpasu / the dashboard don't show TUN as active when
-                // nothing is actually running.
-                warn!("TUN listener failed to start: {e} (config rolled back)");
-                let message = format!("TUN failed to start and was turned off: {e}");
-                tun_failed(message.clone());
-                if let Some(ref mut tun) = candidate.tun {
-                    tun.enable = false;
-                }
-                Err(message)
-            }
-        }
-    } else {
-        // on → off
-        let prev_gen = state.tunnel.slot_gen();
-        state.tunnel.stop_tun_if_gen(prev_gen.unwrap_or(0)).await;
-        info!("TUN listener stopped via config reload");
-        Ok(())
-    };
+    let tun_outcome = tun_phase_a(
+        state,
+        &mut candidate,
+        old_enable,
+        new_enable,
+        fake_ip_changed,
+        tun_changed,
+        &mut preinstalled,
+        setup_resolver.clone(),
+    )
+    .await;
+    let tun_result = tun_outcome.result;
+    let tun_handle = tun_outcome.handle;
+    let adopted_binding = tun_outcome.adopted_binding;
 
     // The document the commit actually installs: on a failed TUN
     // transition it is the caller's rollback document (the pre-patch
