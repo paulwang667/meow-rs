@@ -4385,8 +4385,12 @@ async fn spawn_tun_from_raw(
     // device creation fails (e.g. os error 5 / permission denied). The
     // timeout guards against a genuinely stuck startup path; immediate
     // failures are reported through `TunReady::Failed` without delay.
+    // This is the mutation path, which holds the `CONFIG_MUTATION` lane:
+    // bound the wait at `TUN_RELOAD_STARTUP_TIMEOUT` rather than the
+    // startup path's minutes-long allowance so a hung TUN cannot block
+    // every config-mutation API call for the full startup timeout (#543).
     let (core_done, udp_flows) =
-        match tokio::time::timeout(crate::TUN_STARTUP_TIMEOUT, ready_rx).await {
+        match tokio::time::timeout(crate::TUN_RELOAD_STARTUP_TIMEOUT, ready_rx).await {
             Ok(Ok(meow_listener::TunReady::Ready {
                 core_done,
                 udp_flows,
@@ -4412,7 +4416,7 @@ async fn spawn_tun_from_raw(
             Err(_) => {
                 let msg = format!(
                     "TUN listener startup timed out after {} s",
-                    crate::TUN_STARTUP_TIMEOUT.as_secs()
+                    crate::TUN_RELOAD_STARTUP_TIMEOUT.as_secs()
                 );
                 tracing::error!("{msg}");
                 handle.abort();

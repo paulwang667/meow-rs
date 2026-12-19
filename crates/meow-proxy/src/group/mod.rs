@@ -56,18 +56,20 @@ impl UsageTracker {
     }
 }
 
-/// Escalation threshold and window, matching mihomo's `GroupBase` defaults
-/// (`maxFailedTimes = 5`, `testTimeout = 5000` ms —
-/// adapter/outboundgroup/groupbase.go).
+/// Escalation threshold matching mihomo's `GroupBase` default
+/// (`maxFailedTimes = 5` — adapter/outboundgroup/groupbase.go).
 ///
-/// Note the window interaction with the dial deadline: each
-/// `with_dial_timeout` failure burns the full 5s dial budget, so *serial*
-/// deadline-timeout dials land >5s apart and always reset the streak —
-/// a serially-blackholed member is dead-marked only by the probe sweep.
-/// Concurrent dials sharing an expiry do escalate. Same shape as
-/// upstream's `failedTime` window.
+/// The window is measured from the **previous failure**, not the first one,
+/// and is wider than the 5s dial deadline ([meow_common::dial::DIAL_TIMEOUT]).
+/// A serially-blackholed member burns the full dial budget on every attempt;
+/// with the old "since first failure" 5s window each serial timeout landed
+/// more than 5s apart and always reset the streak, so only concurrent dials
+/// could escalate and such a member was dead-marked only by the probe sweep.
+/// Measuring the gap between consecutive failures and allowing a 15s gap lets
+/// serial timeouts accumulate to the threshold while still dropping a stale
+/// streak after a long quiet period.
 const DIAL_FAILURE_THRESHOLD: u32 = 5;
-const DIAL_FAILURE_WINDOW: Duration = Duration::from_secs(5);
+const DIAL_FAILURE_WINDOW: Duration = Duration::from_secs(15);
 
 /// Dial-failure escalation state shared by the automatic groups, modeled on
 /// mihomo's `GroupBase.onDialFailed`.
@@ -92,7 +94,7 @@ pub(super) struct DialFailureTracker {
 
 struct DialFailureState {
     count: u32,
-    first_at: Option<Instant>,
+    last_at: Option<Instant>,
 }
 
 impl DialFailureTracker {
@@ -100,7 +102,7 @@ impl DialFailureTracker {
         Self {
             state: Mutex::new(DialFailureState {
                 count: 0,
-                first_at: None,
+                last_at: None,
             }),
         }
     }
@@ -110,7 +112,7 @@ impl DialFailureTracker {
     pub(super) fn on_success(&self) {
         let mut state = self.state.lock();
         state.count = 0;
-        state.first_at = None;
+        state.last_at = None;
     }
 
     /// Record a failed dial; returns `true` when the failure should escalate
@@ -145,23 +147,22 @@ impl DialFailureTracker {
             return true;
         }
         let mut state = self.state.lock();
-        state.count += 1;
-        if state.count == 1 {
-            state.first_at = Some(Instant::now());
-            return false;
-        }
+        let now = Instant::now();
         if state
-            .first_at
-            .is_some_and(|at| Instant::now().duration_since(at) > DIAL_FAILURE_WINDOW)
+            .last_at
+            .is_some_and(|at| now.duration_since(at) > DIAL_FAILURE_WINDOW)
         {
-            // mihomo drops the stale streak and starts a fresh window.
-            state.count = 0;
-            state.first_at = None;
+            // The previous failure is stale: start a fresh streak at this
+            // failure instead of counting it toward the old one.
+            state.count = 1;
+            state.last_at = Some(now);
             return false;
         }
+        state.count += 1;
+        state.last_at = Some(now);
         if state.count >= DIAL_FAILURE_THRESHOLD {
             state.count = 0;
-            state.first_at = None;
+            state.last_at = None;
             return true;
         }
         false
@@ -1358,17 +1359,40 @@ mod tests {
             tracker.on_failure(&proxy_err("dial timed out"));
         }
         // Age the window without sleeping in the test.
-        tracker.state.lock().first_at =
+        tracker.state.lock().last_at =
             Some(Instant::now() - DIAL_FAILURE_WINDOW - Duration::from_millis(50));
         assert!(
             !tracker.on_failure(&proxy_err("dial timed out")),
             "a streak older than the window is dropped"
         );
-        // A fresh window needs a full new streak to escalate.
-        for _ in 1..DIAL_FAILURE_THRESHOLD {
+        // The aged failure above already started a fresh streak at count 1,
+        // so the remaining 3 failures below the threshold must not escalate.
+        for _ in 2..DIAL_FAILURE_THRESHOLD {
             assert!(!tracker.on_failure(&proxy_err("dial timed out")));
         }
         assert!(tracker.on_failure(&proxy_err("dial timed out")));
+    }
+
+    #[test]
+    fn serial_deadline_timeouts_escalate() {
+        // Each serial dial timeout burns the full DIAL_TIMEOUT budget, so
+        // consecutive failures land ~5s apart. The streak must still
+        // accumulate: measuring the gap from the previous failure with a
+        // window wider than DIAL_TIMEOUT is what makes a blackholed member
+        // dead-markable without waiting for the probe sweep.
+        let tracker = DialFailureTracker::new();
+        let serial_gap = meow_common::dial::DIAL_TIMEOUT + Duration::from_millis(50);
+        for i in 1..DIAL_FAILURE_THRESHOLD {
+            assert!(
+                !tracker.on_failure(&proxy_err("dial timed out")),
+                "failure {i} is below the threshold"
+            );
+            tracker.state.lock().last_at = Some(Instant::now() - serial_gap);
+        }
+        assert!(
+            tracker.on_failure(&proxy_err("dial timed out")),
+            "the 5th serial timeout escalates even though each attempt took the full dial budget"
+        );
     }
 }
 

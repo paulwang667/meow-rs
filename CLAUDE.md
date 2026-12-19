@@ -27,7 +27,7 @@ cargo build --release
 cargo test --lib
 
 # Run specific integration/test suites
-cargo test --test rules_test           # 100 rule matching tests
+cargo test --test rules_test           # 72 rule matching tests
 cargo test --test trojan_integration   # embedded mock server, no external deps
 cargo test --test shadowsocks_integration  # requires ssserver (see below)
 bash tests/test_tproxy_docker.sh             # Docker-based tproxy e2e tests

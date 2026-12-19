@@ -35,15 +35,17 @@ runtime-control surface that real users depend on — and do it well.
 The following are **explicitly out of scope** and should not be planned, specced,
 or implemented without an explicit product decision to reverse course:
 
-- **tun vpn / tun inbound.** Too much OS-specific surface area (Linux tun,
-  macOS utun, Windows wintun) for the value it adds over transparent proxy
-  on the platforms we target. Users who need whole-device VPN-style capture
-  should run meow-rs behind a tun provider they already trust.
 - **Full Clash Premium / Meta feature parity.** We pick what matters for
   real-world rule-based routing and leave the long tail (exotic transports,
   niche rule types, legacy compatibility shims) alone unless a user asks.
 - **GUI applications.** The built-in web dashboard is the supported UI.
   Desktop/tray apps are community territory.
+
+The TUN inbound was originally listed here as a non-goal but was brought
+into scope by an explicit product decision (issue #326, 2026): it is the
+only transparent-capture option on Windows and is now a first-class inbound
+(`listener-tun`, in the `full` bundle). See [docs/tun.md](tun.md) for its
+contract.
 
 ## Principles
 
@@ -68,51 +70,28 @@ or implemented without an explicit product decision to reverse course:
   and subscription format follow Clash/mihomo so existing ecosystems
   (dashboards, subscription converters) work unchanged.
 
-## Current state (2026-04-11 snapshot)
+## Current state
 
-Already shipped (based on README and `crates/`):
+This is a vision document, not a feature inventory — a point-in-time list of
+shipped features and "known gaps" here goes stale as soon as a milestone
+lands (the 2026-04-11 snapshot previously in this section was overtaken by
+nearly every M1 item). The authoritative sources are:
 
-- Proxies: Shadowsocks (TCP+UDP, AEAD + stream ciphers), Trojan (rustls
-  TLS 1.2/1.3), Direct, Reject.
-- Transports: built-in v2ray-plugin and gost-plugin (websocket + TLS)
-  for Shadowsocks.
-- Proxy groups: Selector, URLTest, Fallback.
-- Rules: DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / DOMAIN-REGEX, IP-CIDR,
-  SRC-IP-CIDR, DST-PORT, SRC-PORT, NETWORK, PROCESS-NAME, GEOIP, MATCH,
-  AND/OR/NOT logic, RULE-SET / rule-providers (commit 3eca397).
-- DNS: UDP server, main + fallback groups, cache + dedup, snooping, and
-  fake-IP mode (v4 + v6 pools, BlackList/WhiteList skipper, optional JSON
-  persistence via `store-fake-ip`). Re-added after the 812f3c6 removal —
-  the parser-only stub now backs a full upstream-compatible implementation.
-- Inbounds: Mixed, HTTP, SOCKS5, TProxy (nftables on Linux, pf on macOS).
-- Tunnel: Rule / Global / Direct modes, TCP relay, UDP NAT, per-conn stats.
-- REST API + embedded web dashboard, subscription management with
-  background refresh and disk cache.
-- System service install (systemd / launchd).
-
-Known gaps (to be refined by the architect's gap analysis):
-
-- Additional proxy protocols: VMess, VLESS, Hysteria/Hysteria2, WireGuard,
-  SOCKS5 outbound, HTTP outbound, ShadowTLS, TUIC.
-- Additional transports: gRPC, HTTP/2, h2, plain TCP obfs for protocols
-  beyond SS, reality.
-- Proxy groups: load-balance (round-robin / consistent-hash), relay chain.
-- Rule types: IN-TYPE, DSCP, ASN, additional GEO* sources, IP-ASN.
-- DNS: hosts file, per-nameserver policy, DoH/DoT/DoQ upstream, geosite-based
-  split DNS.
-- Inbounds: tproxy on BSD, Redir, Tunnel (SS-style).
-- Observability: Prometheus metrics, tracing export.
-
-The architect will produce a detailed gap report against upstream mihomo;
-this list is a starting point, not a commitment.
+- **[README.md](../README.md)** — the current feature list (proxy protocols,
+  transports, rules, DNS, inbounds, observability).
+- **[docs/roadmap.md](roadmap.md)** — milestone-by-milestone status, with each
+  landed item struck through and linked to its merge commit.
+- **[docs/gap-analysis.md](gap-analysis.md)** — the architect's comparison
+  against upstream mihomo and what is intentionally out of scope.
 
 ## Roadmap
 
-Milestones are intentionally coarse. Each milestone will be broken into
-specs under `docs/specs/` once the architect's gap analysis lands and we
-pick what's in scope.
+Milestones are intentionally coarse. Candidate scopes below describe the
+original intent; the current, itemized status (including what has landed and
+what was descoped) lives in [docs/roadmap.md](roadmap.md), and feature specs
+live under `docs/specs/`.
 
-### M1 — Parity for the common user (target: next)
+### M1 — Parity for the common user
 
 Ship the features a typical Clash Meta user would miss if they switched
 today. Priority is breadth of protocol/rule support, not polish.
@@ -139,7 +118,7 @@ CI green on main for at least 24 hours before the release tag. (The
 automated 24h synthetic soak was dropped — see `docs/roadmap.md` §M1
 exit criteria for rationale.)
 
-### M2 — Performance and footprint (target: after M1)
+### M2 — Performance and footprint
 
 Once the feature surface is big enough to be worth measuring, focus on the
 "small and fast" half of the vision.
@@ -162,7 +141,7 @@ Candidate scope:
 Exit criteria: measurably lower CPU and RSS than Go mihomo on a shared
 benchmark, and a minimal-build binary under the stated size budget.
 
-### M3 — Operational maturity (target: after M2)
+### M3 — Operational maturity
 
 The features a small-team operator actually needs once meow-rs is
 running in production.

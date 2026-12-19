@@ -27,25 +27,38 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 
-/// How long to wait for the TUN readiness signal (device creation + stack
-/// init + child-task setup) before treating the listener as failed to
-/// start. Shared between the startup path (`meow-app/src/main.rs`) and the
-/// config-reload path (`routes.rs::spawn_tun_from_raw`) so the two don't
-/// drift.
+/// How long the **startup** path waits for the TUN readiness signal (device
+/// creation + stack init + child-task setup) before treating the listener as
+/// failed to start.
 ///
 /// Setup *failures* return immediately via `TunReady::Failed` — this bound
 /// only covers genuine hangs and legitimately slow startups: wintun adapter
 /// creation, first-time driver install, and the PowerShell DNS backup/set
 /// can together take minutes on slow Windows machines (5 s and 30 s both
 /// proved too aggressive there; 300 s measured comfortable in practice).
-/// Trade-off to be aware of: the config-reload path awaits this inside the
-/// `CONFIG_MUTATION` lane, so a hung startup blocks every config-mutation
-/// API call for the full duration — including `POST /api/config/save`,
-/// which queues behind the same lane (issue #543). The stop/restart side
-/// adds its own lane-held wait: `DnsGuard::drop` runs the Windows
-/// PowerShell DNS restore synchronously on the listener task before
-/// `stop_tun`'s 10 s reap bound even applies.
 pub const TUN_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Readiness bound for a TUN listener **restarted by a config mutation**
+/// (`PUT/PATCH /configs`).
+///
+/// The mutation path awaits this while holding the `CONFIG_MUTATION` lane,
+/// so every other config-mutation API call — including
+/// `POST /api/config/save` — queues behind it (issue #543). On Windows the
+/// reload rebuilds the same stack that needs the long startup allowance
+/// (wintun + the PowerShell DNS backup/set, where 30 s proved too aggressive),
+/// so it keeps `TUN_STARTUP_TIMEOUT`. On other platforms the restart is a
+/// netlink/ioctl route install plus a local resolver guard, so bounding it
+/// at 30 s keeps a hung TUN from blocking the control plane for minutes
+/// while leaving ample room for a legitimate reload.
+///
+/// The stop/restart side adds its own lane-held wait: `DnsGuard::drop` runs
+/// the Windows PowerShell DNS restore synchronously on the listener task
+/// before `stop_tun`'s 10 s reap bound even applies.
+pub const TUN_RELOAD_STARTUP_TIMEOUT: std::time::Duration = if cfg!(windows) {
+    TUN_STARTUP_TIMEOUT
+} else {
+    std::time::Duration::from_secs(30)
+};
 
 /// Map a parsed `TunConfig` onto a `TunListenerConfig`. Shared between the
 /// startup path (`meow-app/src/main.rs`) and the config-reload path
@@ -443,5 +456,38 @@ fn resolve_external_ui(dir: Option<&std::path::Path>) -> Option<PathBuf> {
             dir.display()
         );
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The mutation path's readiness bound must never exceed the startup
+    /// path's: a reload restarts an already-installed device, so waiting
+    /// longer than a cold start would be indefensible (issue #543).
+    #[test]
+    fn reload_timeout_never_exceeds_startup_timeout() {
+        assert!(
+            TUN_RELOAD_STARTUP_TIMEOUT <= TUN_STARTUP_TIMEOUT,
+            "reload bound ({TUN_RELOAD_STARTUP_TIMEOUT:?}) must not exceed \
+             startup bound ({TUN_STARTUP_TIMEOUT:?})"
+        );
+    }
+
+    /// Windows reloads need the startup allowance (wintun driver + the
+    /// PowerShell DNS backup/set, where 30 s proved too aggressive); other
+    /// platforms bound the lane-held wait at 30 s so a hung TUN cannot block
+    /// config-mutation APIs for minutes. Lock both sides of that split.
+    #[test]
+    fn reload_timeout_platform_split() {
+        if cfg!(windows) {
+            assert_eq!(TUN_RELOAD_STARTUP_TIMEOUT, TUN_STARTUP_TIMEOUT);
+        } else {
+            assert_eq!(
+                TUN_RELOAD_STARTUP_TIMEOUT,
+                std::time::Duration::from_secs(30)
+            );
+        }
     }
 }

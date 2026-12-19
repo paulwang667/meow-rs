@@ -19,7 +19,7 @@ This document compared the 2026-04-11 `meow-rs` implementation against the upstr
 
 The following upstream features are **intentionally out of scope** for `meow-rs` and are **not** counted as gaps:
 
-- **tun vpn / tun inbound** — we do not ship an in-process TUN device or sing-tun integration. Transparent proxy is served via `tproxy` (nftables/pf) only.
+- **tun vpn / tun inbound** — *historically excluded in this 2026-04-11 snapshot, since superseded:* TUN inbound was brought into scope by issue #326 and is now a first-class inbound (`listener-tun`, in the `full` bundle). Transparent proxy is also served via `tproxy` (nftables/pf). See [tun.md](tun.md).
 - **VMess outbound** — dropped from M1 scope 2026-04-11. Protocol complexity (AEAD KDF, auth-id cache, legacy cipher quirks) for diminishing returns as modern users have migrated to VLESS. Spec preserved in `docs/specs/proxy-vmess.md` as a design record. Use VLESS instead.
 
 ---
