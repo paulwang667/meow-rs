@@ -283,6 +283,14 @@ async fn release_standalone_dns_for_tun(dns_server: &RwLock<Option<DnsServerHand
 /// subscription-owned sections (issue #514).
 pub static CONFIG_MUTATION: Mutex<()> = Mutex::const_new(());
 
+/// Serialises TUN listener lifecycle across sibling config mutations
+/// (ADR-0018 Phase A fence). Phase A stops and spawns outside the
+/// CONFIG_MUTATION lane so the readiness wait cannot block every
+/// config-mutation API call; two mutations racing Phase A would
+/// double-stop or double-spawn. Lock order: hold TUN_TRANSITION without
+/// taking CONFIG_MUTATION; callers holding the lane may take this lock.
+pub static TUN_TRANSITION: Mutex<()> = Mutex::const_new(());
+
 impl AppState {
     fn auth_required(&self) -> bool {
         self.secret.as_deref().is_some_and(|s| !s.is_empty())
@@ -4612,6 +4620,12 @@ async fn tun_phase_a(
     preinstalled: &mut PreinstalledBinding,
     setup_resolver: std::sync::Arc<meow_dns::Resolver>,
 ) -> TunPhaseA {
+    // ADR-0018 fence: Phase A serialises TUN lifecycle on TUN_TRANSITION
+    // and never takes CONFIG_MUTATION while holding it, so sibling
+    // mutations queue behind the lane only for their commit, never for the
+    // readiness wait. Lock-held callers (today) already hold the lane;
+    // taking TUN_TRANSITION here keeps the same lock order lane → transition.
+    let _transition = TUN_TRANSITION.lock().await;
     let mut tun_handle: Option<meow_tunnel::TunHandle> = None;
     let mut adopted_binding: Option<bool> = None;
     let result: Result<(), String> = if old_enable == new_enable {
