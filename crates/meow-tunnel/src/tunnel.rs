@@ -236,6 +236,7 @@ pub struct TunnelInner {
     /// Handle to the running TUN listener (if any). Abort + await it to
     /// stop TUN. Stored so `put_configs` can start/stop TUN at runtime.
     pub tun_handle: RwLock<Option<TunHandle>>,
+    tun_gen: std::sync::atomic::AtomicU64,
     /// Health-check task set keyed by group name; reconciled on every
     /// config commit so checks appear/disappear/respawn with the config
     /// (issue #514).
@@ -293,6 +294,10 @@ pub enum TunOwner {
 /// `teardown_tun_handle` additionally await `core_done` so a successor
 /// generation cannot overlap a core still tearing down (issue #514).
 pub struct TunHandle {
+    /// Slot generation this handle belongs to (ADR-0018): the monotonic
+    /// counter snapshot taken when the handle was minted; slot operations
+    /// CAS on it so a stale Phase A can never stop or replace a successor.
+    pub gen: u64,
     /// The listener task — abort + await it to stop.
     pub task: tokio::task::JoinHandle<()>,
     /// Which surface spawned this listener — gates which lifecycle paths
@@ -1875,6 +1880,7 @@ impl Tunnel {
                 #[cfg(test)]
                 process_lookup_hook: Mutex::new(None),
                 tun_handle: RwLock::new(None),
+                tun_gen: std::sync::atomic::AtomicU64::new(0),
                 dialer_registry: std::sync::OnceLock::new(),
                 dns_outbound_cell: std::sync::OnceLock::new(),
                 selection_backing: std::sync::OnceLock::new(),
@@ -2553,6 +2559,51 @@ impl Tunnel {
         }
     }
 
+    /// Abort the running top-level `tun:` listener only when the slot still
+    /// holds generation `expected_gen` (ADR-0018): Phase A snapshots the
+    /// generation before stopping outside the CONFIG_MUTATION lane; a sibling
+    /// mutation that replaced the slot bumps it, so the stale Phase A must
+    /// not kill the successor. Returns whether the stop happened.
+    pub async fn stop_tun_if_gen(&self, expected_gen: u64) -> bool {
+        let handle = {
+            let mut slot = self.inner.tun_handle.write();
+            match slot.as_ref() {
+                Some(h) if h.owner == TunOwner::TopLevel && h.gen == expected_gen => slot.take(),
+                _ => None,
+            }
+        };
+        if handle.is_some() {
+            self.inner
+                .tun_gen
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        // parking_lot RwLock write guard is dropped here — safe to .await
+        if let Some(handle) = handle {
+            teardown_tun(handle).await;
+            info!("TUN listener stopped (gen matched)");
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The slot generation of the stored handle, if any (ADR-0018): Phase
+    /// A snapshots this before stopping outside the CONFIG_MUTATION lane
+    /// and passes it to [`Self::stop_tun_if_gen`] so a sibling-replaced
+    /// slot is left alone.
+    pub fn slot_gen(&self) -> Option<u64> {
+        self.inner.tun_handle.read().as_ref().map(|h| h.gen)
+    }
+
+    /// Mint the next slot generation (ADR-0018): a freshly spawned listener
+    /// takes the minted value so slot operations CAS on it.
+    pub fn mint_tun_gen(&self) -> u64 {
+        self.inner
+            .tun_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
+
     /// Returns `true` when a TUN listener is currently running. A stored
     /// handle whose task has already exited (e.g. a pump failure after a
     /// successful start) counts as *not* running, so `GET /configs` never
@@ -2814,6 +2865,7 @@ mod tests {
 
     fn task_handle(task: tokio::task::JoinHandle<()>) -> TunHandle {
         TunHandle {
+            gen: 0,
             task,
             owner: TunOwner::TopLevel,
             core_done: None,
@@ -2914,6 +2966,7 @@ mod tests {
         task_started_rx.await.unwrap();
         tunnel
             .set_tun_handle(TunHandle {
+                gen: 0,
                 task,
                 owner: TunOwner::TopLevel,
                 core_done: Some(done_rx),
@@ -3011,6 +3064,7 @@ mod tests {
         let (drop_tx, mut drop_rx) = tokio::sync::oneshot::channel();
         let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<()>();
         let stale = TunHandle {
+            gen: 0,
             task: tokio::spawn(async move {
                 let _guard = DropSignal(Some(drop_tx));
                 let _ = exit_rx.await;

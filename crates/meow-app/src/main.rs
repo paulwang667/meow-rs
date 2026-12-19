@@ -2641,6 +2641,7 @@ async fn run(
                         &raw_config,
                         &startup_tun,
                         meow_tunnel::TunHandle {
+                            gen: tunnel.mint_tun_gen(),
                             task: handle,
                             owner: meow_tunnel::TunOwner::TopLevel,
                             core_done: Some(core_done),
@@ -2966,6 +2967,7 @@ async fn spawn_named_tun(
         };
 
     let tun_handle = meow_tunnel::TunHandle {
+        gen: tunnel.mint_tun_gen(),
         task: handle,
         owner: meow_tunnel::TunOwner::Named(name.to_string()),
         core_done: Some(core_done),
@@ -3712,6 +3714,7 @@ mod tests {
         fn pending_handle() -> (TunHandle, tokio::sync::oneshot::Receiver<()>) {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let handle = TunHandle {
+                gen: 0,
                 task: tokio::spawn(async move {
                     let _tx = tx;
                     std::future::pending::<()>().await;
@@ -3850,6 +3853,7 @@ mod tests {
         /// then died before publish could store it.
         fn finished_handle() -> TunHandle {
             TunHandle {
+                gen: 0,
                 task: tokio::spawn(async {}),
                 owner: meow_tunnel::TunOwner::TopLevel,
                 core_done: None,

@@ -9349,6 +9349,7 @@ fn fake_tun_handle_owned(
     }
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let handle = meow_tunnel::TunHandle {
+        gen: 0,
         task: tokio::spawn({
             let flag = Arc::clone(&flag);
             async move {

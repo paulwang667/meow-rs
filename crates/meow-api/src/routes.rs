@@ -4426,6 +4426,7 @@ async fn spawn_tun_from_raw(
         };
 
     Ok(Some(meow_tunnel::TunHandle {
+        gen: tunnel.mint_tun_gen(),
         task: handle,
         owner: meow_tunnel::TunOwner::TopLevel,
         core_done: Some(core_done),
@@ -8534,6 +8535,7 @@ mod global_route_binding_tests {
         state
             .tunnel
             .set_tun_handle(meow_tunnel::TunHandle {
+                gen: tunnel.mint_tun_gen(),
                 task: tokio::spawn(async move {
                     let _old = old;
                     std::future::pending::<()>().await;
