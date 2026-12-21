@@ -175,11 +175,20 @@ Clash/Mihomo/browser works):
 ```
 
 On first run it generates and persists a 32-byte secret at `--key` (mode
-0600); its public key is the edge's stable EndpointId. Print that id and put it
-in the gateway's `endpoint-id` field above. The edge needs no public IP, no
-inbound port, and no port forwarding. It probes its own egress IP over plain
-HTTP and reports it in HELLO; use an internal echo endpoint if `api.ipify.org`
-is blocked.
+0600); its public key is the edge's stable EndpointId. The edge logs its **full**
+EndpointId at startup (`iroh edge online — put this full id in the gateway's
+endpoint-id …`). To print it on demand without dialing the gateway:
+
+```bash
+./target/debug/meow iroh-edge-id --key /path/to/edge.key
+# 47afd86a55d533db1ee2b3fd2b664fb97d10e6e44d9f922ce2e959fcbb739967
+```
+
+Put that full hex value in the gateway's `endpoint-id` field above — the
+8-character short id shown in some log lines is **not** enough. The edge needs
+no public IP, no inbound port, and no port forwarding. It probes its own egress
+IP over plain HTTP and reports it in HELLO; use an internal echo endpoint if
+`api.ipify.org` is blocked.
 
 ### 3. Verify
 

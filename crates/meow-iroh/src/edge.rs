@@ -84,6 +84,17 @@ pub fn load_or_create_secret(path: &Path) -> Result<[u8; 32]> {
     Ok(bytes)
 }
 
+/// Resolve the full [`EndpointId`] for the secret stored at `path`.
+///
+/// On first run the key is generated and persisted exactly as in [`run`], so
+/// this is safe to call before the edge ever starts. The **full** id (not the
+/// `fmt_short()` prefix shown in operational logs) is what an operator must
+/// paste into the gateway's `endpoint-id` field.
+pub fn endpoint_id_from_key(path: &Path) -> Result<EndpointId> {
+    let secret = load_or_create_secret(path)?;
+    Ok(SecretKey::from_bytes(&secret).public())
+}
+
 /// Run the edge agent forever, reconnecting with exponential backoff.
 pub async fn run(config: EdgeConfig) -> Result<()> {
     let secret = load_or_create_secret(&config.key_path)?;
@@ -96,9 +107,12 @@ pub async fn run(config: EdgeConfig) -> Result<()> {
         .await
         .map_err(|e| MeowError::Proxy(format!("iroh edge bind failed: {e}")))?;
 
+    // Print the FULL EndpointId: this is the value the operator must put in
+    // the gateway's `endpoint-id` field. fmt_short() is only for log brevity
+    // and is not long enough to configure the gateway with.
     info!(
-        id = %endpoint_id.fmt_short(),
-        "iroh edge online, dialing gateway {}",
+        id = %endpoint_id,
+        "iroh edge online — put this full id in the gateway's endpoint-id; dialing gateway {}",
         config.gateway_id.fmt_short()
     );
 

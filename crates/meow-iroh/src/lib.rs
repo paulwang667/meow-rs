@@ -30,7 +30,7 @@ pub use adapter::{
 };
 pub use conn::IrohStreamConn;
 pub use egress::{EgressProbe, HttpEgressProbe, StaticEgressProbe, DEFAULT_EGRESS_URL};
-pub use edge::{EdgeConfig, EdgeConfig as EdgeAgentConfig};
+pub use edge::{endpoint_id_from_key, EdgeConfig, EdgeConfig as EdgeAgentConfig};
 pub use gateway::{
     gateway_global, parse_endpoint_id, parse_secret_hex, set_global_gateway, EdgeInfo, IrohGateway,
     GATEWAY_KEY_ENV, SecretKeyBytes,

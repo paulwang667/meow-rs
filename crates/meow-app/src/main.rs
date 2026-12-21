@@ -169,6 +169,14 @@ enum Command {
         #[arg(long = "key", default_value = "iroh-edge.key")]
         key: std::path::PathBuf,
     },
+    /// Print the full EndpointId of an edge key without dialing the gateway.
+    /// Paste the printed value into the gateway's `endpoint-id` field.
+    #[cfg(feature = "iroh")]
+    IrohEdgeId {
+        /// Path to the edge's 32-byte secret key file (created on first run).
+        #[arg(long = "key", default_value = "iroh-edge.key")]
+        key: std::path::PathBuf,
+    },
     /// Uninstall the system service
     Uninstall,
     /// Show service status
@@ -1036,6 +1044,10 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
         } => convert_ruleset(behavior, format, source, target.as_deref()),
         #[cfg(feature = "iroh")]
         Command::IrohEdge { gateway_id, key } => {
+            // Subcommands run before run_application() installs the subscriber,
+            // so do it here — otherwise edge::run()'s info! events (including
+            // the full EndpointId needed to configure the gateway) are dropped.
+            let _logging = init_logging(&LogTarget::Console)?;
             let gateway = meow_iroh::parse_endpoint_id(gateway_id)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let config = meow_iroh::EdgeConfig::new(key.clone(), gateway);
@@ -1047,6 +1059,13 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))
             })
+        }
+        #[cfg(feature = "iroh")]
+        Command::IrohEdgeId { key } => {
+            let id = meow_iroh::endpoint_id_from_key(key.as_path())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{id}");
+            Ok(())
         }
         Command::Uninstall => uninstall_service(),
         Command::Status => service_status(),
