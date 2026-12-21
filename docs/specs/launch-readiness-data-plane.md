@@ -35,23 +35,23 @@ Status: 从 `launch-readiness-checklist.md` 抽出，2026-12-21
 
 ## D. 审计与计量
 
-- [ ] **OBS-01 数据面审计日志（请求级）**
+- [x] **OBS-01 数据面审计日志（请求级）**
   每请求 append-only 记录 `(credential, trace_id, edge, target, bytes, result, timestamp)`；订阅 URL / token 脱敏。
-  审计 ring + `GET /api/iroh/audit` 与 e2e 已实现；`trace_id`/`bytes` 字段与脱敏审查待补。
+  审计 ring + `GET /api/iroh/audit` 已实现；本轮补齐进程唯一 `trace_id` 与共享流量计数（REST 视图物化实时 bytes，ring 不回填），脱敏断言覆盖凭证/session/target/error。
 
-- [ ] **OBS-02 计量与配额**
+- [x] **OBS-02 计量与配额**
   按 credential 汇总 bytes in/out，可导出作为配额/计费依据。
-  计数与 `GET /api/iroh/meters` 已实现；配额判定/导出待定。
+  计数与 `GET /api/iroh/meters` 已实现；本轮补齐配额判定（默认告警型，`quota_enforce` 可强制拒绝）与 `GET /api/iroh/meters/export?format=csv|json` 导出。
 
 ## E. 告警与出口漂移治理
 
-- [ ] **OBS-03 出口漂移与重复出口治理**
+- [x] **OBS-03 出口漂移与重复出口治理**
   edge 周期性重探 egress IP；变化时记录 `duplicate_of`、失效旧 IP 的 sticky binding 并告警。
-  HELLO 观察 + 漂移/重复检测 + `GET /api/iroh/egress` 已实现；周期重探与 binding 失效待补。
+  HELLO 观察 + 漂移/重复检测已实现；本轮新增 `CTRL_EGRESS_UPDATE` 控制帧、edge 周期重探（默认 5 分钟可配）、gateway 常驻控制流分派，漂移时经 observability 失效已注册 pool 的 sticky binding。真机探测源延后，probe 可注入。
 
-- [ ] **OBS-04 告警体系**
+- [x] **OBS-04 告警体系**
   edge 离线、出口漂移、duplicate exit 峰值、relay 比例高、sticky 失败、auth 封禁均可触发告警。
-  前三类 + breaker open 已实现并有 `GET /api/iroh/alerts`；其余告警待补。
+  六类告警齐备并有 `GET /api/iroh/alerts`；本轮补齐 `HighRelayRatio`（滑动窗口 + 阈值，注入式数据源）与 `AuthBanned`（FailureLimiter 回调 + IP 掩码）。relay 比例真实数据源随真机阶段接线。
 
 ## F. 路由与协议完整性
 

@@ -39,18 +39,18 @@ Status: 汇总清单，2026-12-21
 
 ## 三、可观测、审计、计量与合规
 
-- [ ] **OBS-01 数据面审计日志（请求级）**
+- [x] **OBS-01 数据面审计日志（请求级）**
   验收：每请求 append-only 记录 `(credential, trace_id, edge, target, bytes, result, timestamp)`；订阅 URL / token 脱敏（spec §8/§10）。
-  进展：审计 ring + `GET /api/iroh/audit` 与 e2e 已实现；`trace_id`/`bytes` 字段和端到端脱敏审查仍待补。
-- [ ] **OBS-02 计量与配额**
+  实现：审计 ring 每条记录新增进程唯一 `trace_id`（`{boot_ms:hex}-{seq:hex}`）与共享 `TrafficFlow`；REST 视图物化实时 `bytes_out`/`bytes_in`，隧道全程不回填 ring、保持 append-only。凭证仅用户名前缀、session 独立、target 仅 `host:port`、error 仅错误类别，无 token/密码/payload。`GET /api/iroh/audit` 与 e2e 覆盖 trace_id/bytes/脱敏。注：为保证 trait 对象正确注入流量钩子，修复了 `Box<T>` 的 `ProxyConn` blanket impl 转发 `set_credential`/`set_traffic_flow`。
+- [x] **OBS-02 计量与配额**
   验收：按 credential 汇总 bytes in/out，可导出作为配额/计费依据（spec §8）。
-  进展：per-credential 请求/字节计数 + `GET /api/iroh/meters` 与 e2e 已实现；配额判定与导出格式待定。
-- [ ] **OBS-03 出口漂移与重复出口治理**
+  实现：`QuotaConfig`（默认限额 + per-credential 覆盖，拨号前判定）默认告警型（超限记 `QuotaExceeded` 审计 + 告警、请求放行），`quota_enforce: true` 则拒绝（502 类错误）。配置入口 `quota_bytes` / `quota_enforce` / `quota_overrides`。新增 `GET /api/iroh/meters/export?format=csv|json` 导出字节总量与生效配额。单测覆盖判定/覆盖优先级/导出。
+- [x] **OBS-03 出口漂移与重复出口治理**
   验收：edge 周期性重探 egress IP；变化时记录 `duplicate_of`、失效旧 IP 的 sticky binding 并告警（spec §6.3/§11）。
-  进展：HELLO 时观察 egress、漂移/重复出口检测 + `GET /api/iroh/egress` 已实现；周期性主动重探与失效旧 IP binding 待补。
-- [ ] **OBS-04 告警体系**
+  实现：wire 新增 `CTRL_EGRESS_UPDATE` 控制帧，gateway 控制流改为常驻分派器（HELLO + 周期更新）。edge 按可配间隔（默认 5 分钟，`egress_reprobe_interval`）重探并经新控制流上报，probe 可注入。漂移时通过 observability 对已注册 pool 的 sticky store 执行 `invalidate_edge`（弱引用，不阻止 pool 释放），旧 IP 绑定不再复用。wire 往返 + 漂移失效单测 + gateway e2e 覆盖。
+- [x] **OBS-04 告警体系**
   验收：edge 离线、出口漂移、duplicate exit 峰值、relay 比例高、sticky 失败、auth 封禁均可触发告警（spec §8）。
-  进展：edge 离线 / exit drift / duplicate exit / breaker open 告警与 `GET /api/iroh/alerts` 已实现；relay 比例、sticky 失败、auth 封禁告警待补。
+  实现：六类告警齐备。新增 `HighRelayRatio`（per-edge 有界滑动窗口 + 阈值，触发后锁存至回落，数据源 `record_edge_link` 可注入，真机接 iroh 连接类型）与 `AuthBanned`（`FailureLimiter::on_ban` 回调，meow-config 在 iroh feature 下接入，源 IP 掩码 /24、/64 后入告日志）。`GET /api/iroh/alerts` 已覆盖全部类别。遗留：relay 比例的真实数据源随真机阶段接线；当前告警逻辑与注入点已就绪。
 - [x] **OBS-05 管控面 drift 与聚合监控**
   验收：周期性 `GET /configs` 比对检测 drift（只报不覆盖）；canary 失败告警；fleet 流量/健康聚合基于 `/statistics` + `/traffic`（不依赖 501 的 `/metrics`）；时序数据留存（cluster §7/§11）。
   实现：`meow-control-plane` 的 `observability`（`AlertLog` 有界 append-only + broadcast 订阅，覆盖 instance_offline / drift_detected / canary_failure / node_delay_spike / subscription_expiry；`DriftDetector` 用 `ConfigFetcher` 抽象读回比对、**只报不覆盖**；`FleetAggregator` 有界时序留存 + totals/per_instance，源为 `/statistics`+`/traffic` 样本、不依赖 501 `/metrics`）+ `server`（`GET /api/v1/alerts`、`GET/POST /api/v1/metrics/fleet`、`POST /api/v1/drift/check`、`POST /api/v1/health/sweep`，canary 失败与 offline 在 handler 层注入告警，均写脱敏审计）。59 单测 + 6 e2e 覆盖告警/drift/fleet/审计/RBAC。**遗留**：真实 `/configs` 读回与 agent 指标上报由 `ConfigFetcher`/fleet 端点接线，随真机验证延后；时序留存为内存有界环形缓冲，接 Prometheus/VictoriaMetrics 属部署配置。
