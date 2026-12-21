@@ -69,8 +69,9 @@ Status: 汇总清单，2026-12-21
 - [x] **CP-01 实例注册与健康**
   验收：instance registry；`unknown → online → degraded → offline` 状态机；心跳 TTL；direct 与 agent 双模式（cluster §3/§4）。
   实现：`meow-control-plane` 的 `registry`（状态机 + TTL sweep + eligible 过滤）+ `server`（`/api/v1/instances` 注册/心跳/降级/列表/status/eligible）。agent 传输类型已在数据模型与注册入口支持，实际 mTLS agent 通道属 CP-04。
-- [ ] **CP-02 配置中心**
+- [x] **CP-02 配置中心**
   验收：模板 + 变量渲染 + 内容 hash 版本 + diff + canary(1 实例) + 一键 rollback；`PUT /configs` 是冷重载，需按实例排队与维护窗口（cluster §5）。
+  实现：`meow-control-plane` 的 `config`（模板/变量渲染 fail-closed/content-hash 版本/LCS diff）+ `rollout`（Actuator 抽象、canary→observe→full 状态机、last-known-good rollback、per-instance 串行队列、UTC 维护窗口）+ `server`（`/api/v1/templates` 保存/渲染/版本、`/api/v1/rollouts` 启动/进度/回滚）。实际下发经 `Actuator` trait 抽象，默认 `RecordingActuator` 便于真机延后；真实 `PUT /configs` 下发属后续接线。
 - [ ] **CP-03 批量操作引擎**
   验收：`(action, target group, payload, concurrency, stop-on-error)` 扇出，逐实例 ok/error 结果，不假设跨实例原子性（cluster §6）。
 - [ ] **CP-04 agent 模式**
