@@ -910,7 +910,12 @@ async fn check_drift(
     CurrentPrincipal(actor): CurrentPrincipal,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require(&actor, Role::Operator)?;
-    let drifts = state.drift.check();
+    // The real ConfigFetcher performs blocking HTTP per instance; keep it off
+    // the tokio worker. RecordingConfigFetcher callers are unaffected.
+    let drift = Arc::clone(&state.drift);
+    let drifts = tokio::task::spawn_blocking(move || drift.check())
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "drift check failed"))?;
     for d in &drifts {
         state.alerts.emit(
             now_ms(),

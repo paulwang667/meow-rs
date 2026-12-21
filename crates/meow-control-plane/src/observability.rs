@@ -8,8 +8,9 @@
 //! - [`DriftDetector`]: periodically compare each instance's expected config
 //!   hash (registered when a rollout succeeds) against the hash read back
 //!   from the instance. **Report only — never auto-overwrite.** Read-back is
-//!   abstracted by [`ConfigFetcher`], with an in-memory default until real
-//!   nodes are available.
+//!   abstracted by [`ConfigFetcher`]: `RecordingConfigFetcher` is the in-memory
+//!   test default, while `actuator::HttpConfigFetcher` reads the live hash from
+//!   each kernel's `GET /configs/hash` in production.
 //! - [`FleetAggregator`]: batch `/statistics` + `/traffic` samples into a
 //!   bounded time series and expose fleet totals / per-node carry. The
 //!   kernel's `/metrics` endpoint returns 501 on 32-bit targets and is never
@@ -183,9 +184,9 @@ pub struct ConfigSnapshot {
     pub hash: String,
 }
 
-/// Reads an instance's live config hash. Implemented by the real controller
-/// client in a deployment; the in-memory default is for tests until real
-/// nodes are available.
+/// Reads an instance's live config hash. `actuator::HttpConfigFetcher` is the
+/// production implementation (real HTTP read-back); the in-memory default is
+/// for tests.
 pub trait ConfigFetcher: Send + Sync + std::fmt::Debug {
     fn read_config(&self, instance_id: &str) -> Option<ConfigSnapshot>;
 }

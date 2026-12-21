@@ -14,7 +14,8 @@
 //! - **SEC-04**: transport-encryption configuration layer (`tls`) — HTTPS
 //!   and agent mTLS config with fail-closed validation; real sockets deferred.
 //! - **OBS-05**: control-plane alerting, config-drift detection and fleet
-//!   aggregation (`observability`).
+//!   aggregation (`observability`), with real config read-back via
+//!   `GET /configs/hash` (`actuator::HttpConfigFetcher`).
 //!
 //! The meow kernel is unchanged; the control plane is a standalone service
 //! that talks to each instance's `external-controller` as an actuator.
@@ -32,8 +33,8 @@ pub mod server;
 pub mod tls;
 
 pub use actuator::{
-    EndpointResolver, HttpActuator, HttpOperationActuator, KernelEndpoint, RegistryEndpoints,
-    StaticEndpoints, DEFAULT_KERNEL_TIMEOUT_MS,
+    EndpointResolver, HttpActuator, HttpConfigFetcher, HttpOperationActuator, KernelEndpoint,
+    RegistryEndpoints, StaticEndpoints, DEFAULT_KERNEL_TIMEOUT_MS,
 };
 pub use agent::{
     duplex, Agent, AgentError, AgentHeartbeat, AgentHub, AgentLink, AgentMessage, CommandExecutor,

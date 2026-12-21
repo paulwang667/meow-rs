@@ -7,6 +7,8 @@
 //!
 //! - `apply` = `PUT /configs` (base64 payload) then `POST /api/config/save`.
 //! - `health` = `GET /version` (cheap liveness probe).
+//! - `HttpConfigFetcher` (OBS-05) reads the applied config hash via
+//!   `GET /configs/hash` for control-plane drift detection.
 //!
 //! Transport details stay behind [`EndpointResolver`]: a resolver maps an
 //! instance id to its kernel base URL, controller secret and timeout. The
@@ -443,6 +445,55 @@ fn authorized(
         req
     } else {
         req.bearer_auth(&ep.secret)
+    }
+}
+
+/// Real OBS-05 config read-back: fetches the applied config hash from each
+/// instance's kernel via `GET /configs/hash`, so drift detection compares the
+/// live hash against the rollout's content hash instead of an injected value.
+///
+/// Implements the synchronous [`ConfigFetcher`](crate::observability::ConfigFetcher)
+/// trait; `reqwest::blocking` runs on its own thread. Handlers must dispatch
+/// `DriftDetector::check` through `spawn_blocking` (see `server.rs`).
+#[derive(Debug)]
+pub struct HttpConfigFetcher {
+    resolver: Arc<dyn EndpointResolver>,
+    client: Client,
+}
+
+impl HttpConfigFetcher {
+    pub fn new(resolver: Arc<dyn EndpointResolver>) -> Self {
+        let client = Client::builder()
+            .pool_max_idle_per_host(4)
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self { resolver, client }
+    }
+}
+
+impl crate::observability::ConfigFetcher for HttpConfigFetcher {
+    /// Read one instance's applied config hash. Any failure — no endpoint,
+    /// transport error, non-2xx, malformed body, or a `null` hash (kernel not
+    /// yet loaded via PUT) — yields `None`, which the detector reports as an
+    /// unreachable/unknown drift. No secret or URL ever leaks here: this trait
+    /// has no message channel, and errors are reduced to absence.
+    fn read_config(&self, instance_id: &str) -> Option<crate::observability::ConfigSnapshot> {
+        let ep = self.resolver.resolve(instance_id)?;
+        let req = self
+            .client
+            .get(ep.url("/configs/hash"))
+            .timeout(Duration::from_millis(ep.timeout_ms));
+        let req = authorized(req, &ep);
+        let resp = req.send().ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: Value = resp.json().ok()?;
+        let hash = body.get("hash")?.as_str()?.to_owned();
+        if hash.is_empty() {
+            return None;
+        }
+        Some(crate::observability::ConfigSnapshot { hash })
     }
 }
 
