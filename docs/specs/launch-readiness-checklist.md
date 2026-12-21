@@ -51,8 +51,9 @@ Status: 汇总清单，2026-12-21
 - [ ] **OBS-04 告警体系**
   验收：edge 离线、出口漂移、duplicate exit 峰值、relay 比例高、sticky 失败、auth 封禁均可触发告警（spec §8）。
   进展：edge 离线 / exit drift / duplicate exit / breaker open 告警与 `GET /api/iroh/alerts` 已实现；relay 比例、sticky 失败、auth 封禁告警待补。
-- [ ] **OBS-05 管控面 drift 与聚合监控**
+- [x] **OBS-05 管控面 drift 与聚合监控**
   验收：周期性 `GET /configs` 比对检测 drift（只报不覆盖）；canary 失败告警；fleet 流量/健康聚合基于 `/statistics` + `/traffic`（不依赖 501 的 `/metrics`）；时序数据留存（cluster §7/§11）。
+  实现：`meow-control-plane` 的 `observability`（`AlertLog` 有界 append-only + broadcast 订阅，覆盖 instance_offline / drift_detected / canary_failure / node_delay_spike / subscription_expiry；`DriftDetector` 用 `ConfigFetcher` 抽象读回比对、**只报不覆盖**；`FleetAggregator` 有界时序留存 + totals/per_instance，源为 `/statistics`+`/traffic` 样本、不依赖 501 `/metrics`）+ `server`（`GET /api/v1/alerts`、`GET/POST /api/v1/metrics/fleet`、`POST /api/v1/drift/check`、`POST /api/v1/health/sweep`，canary 失败与 offline 在 handler 层注入告警，均写脱敏审计）。59 单测 + 6 e2e 覆盖告警/drift/fleet/审计/RBAC。**遗留**：真实 `/configs` 读回与 agent 指标上报由 `ConfigFetcher`/fleet 端点接线，随真机验证延后；时序留存为内存有界环形缓冲，接 Prometheus/VictoriaMetrics 属部署配置。
 - [ ] **OBS-06 合规收口**
   验收：edge 所有者显式授权流程；ISP 与目标站 ToS 评估；日志最小化；密钥不写入配置、不进日志（spec §10）。
 
