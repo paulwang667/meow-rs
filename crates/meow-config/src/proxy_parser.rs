@@ -820,6 +820,7 @@ pub(crate) fn static_placeholder_adapter_type(
         "snell" => AdapterType::Snell,
         "wireguard" | "WireGuard" => AdapterType::WireGuard,
         "masque" => AdapterType::Masque,
+        "iroh" => AdapterType::Iroh,
         "rematch" => AdapterType::Rematch,
         "dns" => AdapterType::Dns,
         // Everything else — unknown types and a failed `direct` node alike —
@@ -1604,6 +1605,20 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
                 WrappedProxy::new(Box::new(adapter)).with_node_dialer_opts(node_opts),
             ))
         }
+        #[cfg(feature = "iroh")]
+        "iroh" => {
+            reject_unthreaded_dialer(name, "iroh", dialer)?;
+            let adapter = parse_iroh(name, config)?;
+            Ok(Arc::new(
+                WrappedProxy::new(Box::new(adapter))
+                    .with_node_dialer_opts(node_opts)
+                    .dialing_through(config, dialer),
+            ))
+        }
+        #[cfg(not(feature = "iroh"))]
+        "iroh" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
+            "iroh",
+        ))),
         // `type: rematch` dispatched above `parse_node_dialer_opts` — a
         // control outbound owns no transport-only options to validate.
         #[cfg(feature = "anytls")]
@@ -2351,6 +2366,78 @@ fn parse_socks5(
 /// Hard error (Class A per ADR-0002) on an unparseable address — silently
 /// falling back to the global resolver would surprise the user by leaking
 /// queries.
+/// Parse a `type: iroh` residential-edge outbound node (spec
+/// `residential-edge-pool.md`). The gateway secret is bootstrapped from
+/// `MEOW_IROH_GATEWAY_KEY` (64 hex chars) and installed as the process-global
+/// runtime on first use; all `iroh` nodes share that one Endpoint/accept loop.
+/// The edge's stable `EndpointId` is the node's `endpoint-id` field.
+#[cfg(feature = "iroh")]
+fn parse_iroh(
+    name: &str,
+    config: &HashMap<String, serde_json::Value>,
+) -> std::result::Result<meow_iroh::SharedAdapter, String> {
+    use std::time::Duration;
+
+    use meow_iroh::{
+        parse_endpoint_id, parse_secret_hex, set_global_gateway, IrohGateway, GATEWAY_KEY_ENV,
+    };
+
+    // Install the global gateway once, from the environment key. This is the
+    // only bootstrapping secret; edge tokens/ids never live in the config as
+    // secrets. A missing/invalid key is a clear config error. The gateway runs
+    // in admission-list mode: only endpoint ids declared as `type: iroh`
+    // proxies may connect (spec §5).
+    if meow_iroh::gateway_global().is_none() {
+        let key_hex = std::env::var(GATEWAY_KEY_ENV).map_err(|_| {
+            format!(
+                "iroh[{name}]: {GATEWAY_KEY_ENV} is not set; provide a 64-char hex secret key \
+                 (the gateway's stable identity; edges dial the EndpointId derived from it)"
+            )
+        })?;
+        let secret = parse_secret_hex(&key_hex).map_err(|e| format!("iroh[{name}]: {e}"))?;
+        let open_timeout = Duration::from_secs(10);
+        set_global_gateway(IrohGateway::new(
+            secret,
+            Some(std::collections::HashMap::new()),
+            open_timeout,
+        ));
+    }
+
+    let endpoint_hex = config
+        .get("endpoint-id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("iroh[{name}]: missing endpoint-id"))?;
+    let endpoint_id = parse_endpoint_id(endpoint_hex)
+        .map_err(|e| format!("iroh[{name}]: {e}"))?;
+
+    // Admission: register this edge id with the shared gateway. Registration
+    // is idempotent and happens before any bind/accept, so the allow-list is
+    // complete by the time edges dial in.
+    if let Some(gateway) = meow_iroh::gateway_global() {
+        gateway.allow_edge(endpoint_id, std::sync::Arc::from(name));
+    }
+
+    let str_field = |key: &str| {
+        config
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let tags = meow_iroh::EdgeTags {
+        region: str_field("region").map(Into::into),
+        city: str_field("city").map(Into::into),
+        isp: str_field("isp").map(Into::into),
+    };
+
+    let adapter_config = meow_iroh::IrohAdapterConfig {
+        name: name.to_owned(),
+        endpoint_id,
+        open_timeout: None,
+        tags,
+    };
+    meow_iroh::shared_adapter(adapter_config).map_err(|e| format!("iroh[{name}]: {e}"))
+}
+
 fn parse_direct(
     name: &str,
     config: &HashMap<String, serde_json::Value>,
@@ -6003,6 +6090,41 @@ fn parse_proxy_group_inner(
             // per dropped config field.
             parse_relay_group(&config.name, proxies, config)
         }
+        #[cfg(feature = "iroh")]
+        "residential-pool" => {
+            // Every member must be a parsed `type: iroh` edge. Look up the
+            // strong-typed adapter registered at parse time so the group can
+            // read geo tags and live online state.
+            let mut members: Vec<std::sync::Arc<meow_iroh::IrohAdapter>> = Vec::new();
+            for name in config.proxies.as_deref().unwrap_or(&[]) {
+                match meow_iroh::adapter_by_name(name) {
+                    Some(a) => members.push(a),
+                    None => {
+                        return Err(format!(
+                            "group '{}': member '{}' is not a `type: iroh` edge \
+                             (residential-pool requires iroh members)",
+                            config.name, name
+                        ));
+                    }
+                }
+            }
+            let pool_config = meow_iroh::PoolConfig {
+                name: config.name.clone(),
+                targeting: config.targeting.unwrap_or(true),
+                sticky_ttl: std::time::Duration::from_secs(config.sticky_ttl.unwrap_or(600)),
+                display: group_display(config),
+            };
+            let group = meow_iroh::ResidentialPoolGroup::new(pool_config, members);
+            group
+                .validate()
+                .map_err(|e| format!("group '{}': {e}", config.name))?;
+            Ok(std::sync::Arc::new(group))
+        }
+        #[cfg(not(feature = "iroh"))]
+        "residential-pool" => Err(format!(
+            "group '{}': residential-pool requires the `iroh` feature",
+            config.name
+        )),
         _ => Err(format!("unsupported group type: {}", config.group_type)),
     }
 }

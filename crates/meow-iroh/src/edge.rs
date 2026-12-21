@@ -1,0 +1,357 @@
+//! Edge agent — the lightweight program that runs on a NAT-ed desktop.
+//!
+//! It does not need the whole meow kernel: its only job is to dial the gateway,
+//! hold the connection, and for each accepted bi stream: read OPEN → apply the
+//! local ACL → open a real TCP connection **from this host** → reply → copy
+//! bytes both ways. The destination sees this machine's residential IP because
+//! the TCP socket is created here, not at the gateway.
+//!
+//! Secret key is persisted so the EndpointId survives restarts; the gateway
+//! registers edges by that stable id.
+
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use iroh::{Endpoint, EndpointId, SecretKey};
+use meow_common::{MeowError, Result};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tracing::{debug, info, warn};
+
+use crate::acl;
+use crate::egress::{EgressProbe, HttpEgressProbe, DEFAULT_EGRESS_URL};
+use crate::wire::{self, HelloFrame, OpenRequest, OpenReply, WireError};
+
+/// Edge configuration for a single run.
+#[derive(Debug, Clone)]
+pub struct EdgeConfig {
+    /// Path to a 32-byte raw secret key file. Generated on first run.
+    pub key_path: std::path::PathBuf,
+    /// Gateway's EndpointId (hex). The edge dials this id via iroh relay/DHT.
+    pub gateway_id: EndpointId,
+    /// Optional explicit relay URLs; empty uses the iroh defaults (N0 presets).
+    pub relay_urls: Vec<String>,
+    /// Text echo service returning this host's public IP. `None` disables the
+    /// probe (HELLO reports an empty egress). Defaults to DEFAULT_EGRESS_URL.
+    pub egress_probe_url: Option<String>,
+    /// Reconnect backoff bounds.
+    pub reconnect_min: Duration,
+    pub reconnect_max: Duration,
+}
+
+impl EdgeConfig {
+    pub fn new(key_path: impl AsRef<Path>, gateway_id: EndpointId) -> Self {
+        Self {
+            key_path: key_path.as_ref().to_path_buf(),
+            gateway_id,
+            relay_urls: Vec::new(),
+            egress_probe_url: Some(DEFAULT_EGRESS_URL.to_owned()),
+            reconnect_min: Duration::from_secs(1),
+            reconnect_max: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Load a persisted secret key, or generate + save one (mode 0600).
+pub fn load_or_create_secret(path: &Path) -> Result<[u8; 32]> {
+    if path.exists() {
+        let bytes = std::fs::read(path)
+            .map_err(|e| MeowError::Config(format!("iroh edge key read failed: {e}")))?;
+        let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+            MeowError::Config(format!(
+                "iroh edge key at {} is not 32 bytes",
+                path.display()
+            ))
+        })?;
+        return Ok(arr);
+    }
+    let sk = SecretKey::generate();
+    let bytes = sk.to_bytes();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| MeowError::Config(format!("iroh edge key dir create failed: {e}")))?;
+    }
+    std::fs::write(path, bytes)
+        .map_err(|e| MeowError::Config(format!("iroh edge key write failed: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(bytes)
+}
+
+/// Run the edge agent forever, reconnecting with exponential backoff.
+pub async fn run(config: EdgeConfig) -> Result<()> {
+    let secret = load_or_create_secret(&config.key_path)?;
+    let sk = SecretKey::from_bytes(&secret);
+    let endpoint_id = sk.public();
+    let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
+        .secret_key(sk)
+        .alpns(vec![wire::ALPN.to_vec()])
+        .bind()
+        .await
+        .map_err(|e| MeowError::Proxy(format!("iroh edge bind failed: {e}")))?;
+
+    info!(
+        id = %endpoint_id.fmt_short(),
+        "iroh edge online, dialing gateway {}",
+        config.gateway_id.fmt_short()
+    );
+
+    let probe: Option<HttpEgressProbe> = config
+        .egress_probe_url
+        .as_ref()
+        .map(|u| HttpEgressProbe::new(u.clone()));
+
+    let mut backoff = config.reconnect_min;
+    loop {
+        match endpoint.connect(config.gateway_id, wire::ALPN).await {
+            Ok(conn) => {
+                info!(peer = %config.gateway_id.fmt_short(), "iroh edge connected to gateway");
+                backoff = config.reconnect_min;
+                // Report identity + egress on a fresh control stream before
+                // serving data. Probe failures are non-fatal: HELLO carries an
+                // empty egress and the gateway keeps the edge usable.
+                send_hello(&conn, probe.as_ref().map(|p| p as &dyn EgressProbe)).await;
+                serve_connection(&conn, Arc::new(StrictAcl)).await;
+                warn!(peer = %config.gateway_id.fmt_short(), "iroh edge connection lost, reconnecting");
+            }
+            Err(e) => {
+                warn!(peer = %config.gateway_id.fmt_short(), err = %e, "iroh edge dial failed");
+            }
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(config.reconnect_max);
+    }
+}
+
+/// Open a unidirectional control stream and write the HELLO frame carrying
+/// this edge's observed egress IP. Best-effort: a failure only means the
+/// gateway records an unknown exit, never that the edge stops serving.
+async fn send_hello(conn: &iroh::endpoint::Connection, probe: Option<&dyn EgressProbe>) {
+    let egress_ip = match probe {
+        Some(p) => p.probe().await.unwrap_or_default(),
+        None => String::new(),
+    };
+    let hello = HelloFrame {
+        version: wire::WIRE_VERSION,
+        egress_ip: egress_ip.clone(),
+        capabilities: 0,
+        proto: std::str::from_utf8(wire::ALPN).unwrap_or("meow-edge").to_owned(),
+    };
+    match conn.open_uni().await {
+        Ok(mut send) => {
+            if let Err(e) = wire::write_hello(&mut send, &hello).await {
+                debug!("iroh edge: failed to write HELLO: {e}");
+                return;
+            }
+            let _ = send.finish();
+            info!(egress = %if egress_ip.is_empty() { "unknown" } else { &egress_ip }, "iroh edge HELLO sent");
+        }
+        Err(e) => debug!("iroh edge: failed to open control stream: {e}"),
+    }
+}
+
+/// The edge's admission policy. Production always uses [`StrictAcl`]; tests
+/// can inject a looser policy to reach a local echo target while still
+/// exercising the full iroh → OPEN → dial → copy path.
+pub trait AclPolicy: Send + Sync + 'static {
+    fn allow_target(&self, target: &wire::Target, port: u16) -> bool;
+    fn allow_ip(&self, ip: std::net::IpAddr, port: u16) -> bool;
+}
+
+/// The real, mandatory SSRF boundary.
+pub struct StrictAcl;
+
+impl AclPolicy for StrictAcl {
+    fn allow_target(&self, target: &wire::Target, port: u16) -> bool {
+        acl::check_target(target, port).is_allowed()
+    }
+    fn allow_ip(&self, ip: std::net::IpAddr, port: u16) -> bool {
+        acl::check_ip(ip, port).is_allowed()
+    }
+}
+
+/// Connect an already-bound endpoint to `gateway_addr` and serve data streams
+/// until the connection closes, using the mandatory [`StrictAcl`].
+pub async fn connect_and_serve(endpoint: &Endpoint, gateway_addr: iroh::EndpointAddr) -> Result<()> {
+    connect_and_serve_with_acl(endpoint, gateway_addr, Arc::new(StrictAcl)).await
+}
+
+/// Like [`connect_and_serve`] but with an injected ACL policy. Kept public for
+/// offline tests that must reach a loopback target; never used by [`run`].
+/// Does not send HELLO — use [`connect_and_serve_with_probe`] to exercise the
+/// Phase 1 egress-reporting path.
+pub async fn connect_and_serve_with_acl(
+    endpoint: &Endpoint,
+    gateway_addr: iroh::EndpointAddr,
+    policy: Arc<dyn AclPolicy>,
+) -> Result<()> {
+    serve_once(endpoint, gateway_addr, policy, None).await
+}
+
+/// Test/advanced entry point: connect, report the given egress via HELLO, then
+/// serve data streams. `probe` is injectable so offline tests can assert the
+/// gateway recorded a specific exit IP without network access.
+pub async fn connect_and_serve_with_probe(
+    endpoint: &Endpoint,
+    gateway_addr: iroh::EndpointAddr,
+    policy: Arc<dyn AclPolicy>,
+    probe: &dyn EgressProbe,
+) -> Result<()> {
+    serve_once(endpoint, gateway_addr, policy, Some(probe)).await
+}
+
+async fn serve_once(
+    endpoint: &Endpoint,
+    gateway_addr: iroh::EndpointAddr,
+    policy: Arc<dyn AclPolicy>,
+    probe: Option<&dyn EgressProbe>,
+) -> Result<()> {
+    let conn = endpoint
+        .connect(gateway_addr, wire::ALPN)
+        .await
+        .map_err(|e| MeowError::Proxy(format!("iroh edge connect failed: {e}")))?;
+    if let Some(p) = probe {
+        send_hello(&conn, Some(p)).await;
+    }
+    serve_connection(&conn, policy).await;
+    Ok(())
+}
+
+/// Serve one long-lived gateway connection: accept data streams until closed.
+async fn serve_connection(conn: &iroh::endpoint::Connection, policy: Arc<dyn AclPolicy>) {
+    loop {
+        let (send, recv) = match conn.accept_bi().await {
+            Ok(stream) => stream,
+            Err(e) => {
+                debug!("iroh edge accept_bi ended: {e}");
+                return;
+            }
+        };
+        let conn_id = conn.remote_id();
+        let policy = Arc::clone(&policy);
+        tokio::spawn(async move {
+            if let Err(e) = handle_stream(send, recv, policy.as_ref()).await {
+                debug!(peer = %conn_id.fmt_short(), "iroh edge stream error: {e}");
+            }
+        });
+    }
+}
+
+/// Handle one tunneled connection: OPEN → ACL → local dial → copy.
+async fn handle_stream(
+    mut send: iroh::endpoint::SendStream,
+    mut recv: iroh::endpoint::RecvStream,
+    policy: &dyn AclPolicy,
+) -> Result<()> {
+    let open = match wire::read_open(&mut recv).await {
+        Ok(o) => o,
+        Err(e) => {
+            // Could not even parse the request; best-effort refuse.
+            let _ = wire::write_reply(
+                &mut send,
+                &OpenReply::refused(wire::REPLY_BAD_REQUEST, e.to_string()),
+            )
+            .await;
+            return Err(edge_wire_err(e));
+        }
+    };
+
+    match handle_open(&open, policy).await {
+        Ok(mut upstream) => {
+            wire::write_reply(&mut send, &OpenReply::ok())
+                .await
+                .map_err(edge_wire_err)?;
+            // Full-duplex copy with half-close: each direction finishes
+            // independently, so a client that sends FIN still reads the reply.
+            copy_bidirectional(&mut recv, &mut send, &mut upstream).await?;
+            Ok(())
+        }
+        Err(reply) => {
+            debug!(target = %format!("{}:{}", open.target.host(), open.port), code = reply.code, "iroh edge refused");
+            wire::write_reply(&mut send, &reply)
+                .await
+                .map_err(edge_wire_err)?;
+            Ok(())
+        }
+    }
+}
+
+/// Resolve + ACL-check + dial the real target from this host.
+async fn handle_open(
+    open: &OpenRequest,
+    policy: &dyn AclPolicy,
+) -> std::result::Result<TcpStream, OpenReply> {
+    // Pre-check on the literal target.
+    if !policy.allow_target(&open.target, open.port) {
+        return Err(OpenReply::refused(
+            wire::REPLY_ACL_DENIED,
+            "target blocked by edge ACL",
+        ));
+    }
+
+    let addr = resolve_target(&open.target, open.port).map_err(|e| {
+        OpenReply::refused(wire::REPLY_DIAL_FAILED, format!("resolve failed: {e}"))
+    })?;
+
+    // Authoritative check on the exact address we will dial (defeats DNS
+    // rebinding to a private IP).
+    if !policy.allow_ip(addr.ip(), open.port) {
+        return Err(OpenReply::refused(
+            wire::REPLY_ACL_DENIED,
+            "resolved address blocked by edge ACL",
+        ));
+    }
+
+    TcpStream::connect(addr)
+        .await
+        .map_err(|e| OpenReply::refused(wire::REPLY_DIAL_FAILED, format!("connect failed: {e}")))
+}
+
+fn resolve_target(target: &wire::Target, port: u16) -> io::Result<SocketAddr> {
+    match target {
+        wire::Target::Ipv4(b) => Ok(SocketAddr::from((*b, port))),
+        wire::Target::Ipv6(b) => Ok(SocketAddr::from((*b, port))),
+        wire::Target::Domain(d) => (d.as_str(), port)
+            .to_socket_addrs()?
+            .find(|a| acl::check_ip(a.ip(), port).is_allowed())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "domain resolved only to blocked addresses",
+                )
+            }),
+    }
+}
+
+/// Bidirectional copy with independent half-close propagation.
+async fn copy_bidirectional(
+    client_recv: &mut iroh::endpoint::RecvStream,
+    client_send: &mut iroh::endpoint::SendStream,
+    upstream: &mut TcpStream,
+) -> Result<()> {
+    let (mut up_read, mut up_write) = tokio::io::split(upstream);
+
+    let c2s = tokio::io::copy(client_recv, &mut up_write);
+    let s2c = tokio::io::copy(&mut up_read, client_send);
+
+    let (c2s, s2c) = tokio::join!(c2s, s2c);
+    c2s.map_err(|e| MeowError::Proxy(format!("iroh edge c2s copy: {e}")))?;
+    s2c.map_err(|e| MeowError::Proxy(format!("iroh edge s2c copy: {e}")))?;
+
+    // Propagate the client's FIN to the upstream socket (half-close).
+    let _ = up_write.shutdown().await;
+    // Finish the send stream so the gateway sees EOF.
+    let _ = client_send.finish();
+    Ok(())
+}
+
+#[allow(clippy::needless_pass_by_value)] // used as map_err(fn) callback — must take by value
+fn edge_wire_err(e: WireError) -> MeowError {
+    MeowError::Proxy(format!("iroh protocol: {e}"))
+}

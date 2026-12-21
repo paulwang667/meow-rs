@@ -1,0 +1,424 @@
+//! `residential-pool` outbound group (spec §6.2/§6.4): the one genuinely new
+//! routing layer meow's generic groups cannot express — geo targeting plus
+//! per-(credential, session) sticky edges.
+//!
+//! The group holds a strong-typed list of [`IrohAdapter`] members (each is one
+//! residential edge) so it can read their declared [`EdgeTags`]. On every dial
+//! it:
+//!
+//! 1. parses the proxy username (`Metadata.in_user`) into [`Targeting`],
+//! 2. filters members by online health + matching geo tags (**fail-closed**),
+//! 3. looks up a sticky binding for `(credential, session)` and reuses it if
+//!    that edge is still a live candidate,
+//! 4. otherwise picks an edge (round-robin over the candidate set),
+//! 5. binds the session to the pick and dials through it.
+//!
+//! The group itself is a `ProxyAdapter`/`Proxy` so the rest of the kernel —
+//! rule engine, selector/url-test parents, REST API, dashboard — treats it
+//! like any other outbound.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use meow_common::{
+    AdapterType, DelayHistory, GroupDisplay, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn,
+    ProxyHealth, ProxyPacketConn, Result,
+};
+use crate::adapter::IrohAdapter;
+use crate::sticky::{StickyBindingInfo, StickyStore};
+use crate::targeting::{self, Targeting};
+
+/// Configuration of a `residential-pool` group.
+#[derive(Debug, Clone)]
+pub struct PoolConfig {
+    pub name: String,
+    /// Enforce fail-closed geo filtering. Always true in v1; kept as a field
+    /// so a future "strict=false" can opt into best-effort fallback without
+    /// changing the call site.
+    pub targeting: bool,
+    /// Sticky TTL; zero disables stickiness (every dial re-picks).
+    pub sticky_ttl: Duration,
+    pub display: GroupDisplay,
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            targeting: true,
+            sticky_ttl: Duration::from_secs(600),
+            display: GroupDisplay::default(),
+        }
+    }
+}
+
+/// Read-only diagnostic view of one pool's sticky table.
+#[derive(Debug, Clone)]
+pub struct PoolStickyInfo {
+    pub name: String,
+    pub targeting: bool,
+    pub sticky_ttl: Duration,
+    pub bindings: Vec<StickyBindingInfo>,
+}
+
+/// A residential edge pool group.
+pub struct ResidentialPoolGroup {
+    config: PoolConfig,
+    members: Vec<Arc<IrohAdapter>>,
+    sticky: Arc<StickyStore>,
+    /// Round-robin cursor for non-sticky picks.
+    cursor: AtomicUsize,
+    health: ProxyHealth,
+}
+
+impl std::fmt::Debug for ResidentialPoolGroup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResidentialPoolGroup")
+            .field("name", &self.config.name)
+            .field("members", &self.members.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResidentialPoolGroup {
+    pub fn new(config: PoolConfig, members: Vec<Arc<IrohAdapter>>) -> Self {
+        // Config parsing is synchronous (no Tokio runtime), so we do NOT
+        // spawn a background reaper here. StickyStore reaps lazily on lookup;
+        // `start_reaper` can be called from the async startup path if desired.
+        let sticky = Arc::new(StickyStore::new(config.sticky_ttl));
+        Self {
+            config,
+            members,
+            sticky,
+            cursor: AtomicUsize::new(0),
+            health: ProxyHealth::new(),
+        }
+    }
+
+    /// Start a background reaper for expired sticky bindings. Call from an
+    /// async context (e.g. startup); the returned handle is detached if
+    /// dropped. Reaping also happens lazily on lookup regardless.
+    pub fn start_reaper(&self, period: Duration) -> tokio::task::JoinHandle<()> {
+        StickyStore::spawn_reaper(&self.sticky, period)
+    }
+
+    /// The sticky store, exposed for diagnostics/tests.
+    pub fn sticky_store(&self) -> &Arc<StickyStore> {
+        &self.sticky
+    }
+
+    /// Snapshot of the pool's sticky table for REST/diagnostics. Purely
+    /// read-only: no TTL refresh, no reaping, no candidate re-pick.
+    pub fn sticky_snapshot(&self) -> PoolStickyInfo {
+        PoolStickyInfo {
+            name: self.config.name.clone(),
+            targeting: self.config.targeting,
+            sticky_ttl: self.config.sticky_ttl,
+            bindings: self.sticky.snapshot(),
+        }
+    }
+
+    /// Resolve the candidate member set for a flow: online edges whose
+    /// declared tags satisfy the targeting. Fail-closed when targeting is
+    /// present but nothing matches.
+    fn candidates(&self, targeting: &Targeting) -> Result<Vec<Arc<IrohAdapter>>> {
+        let mut out: Vec<Arc<IrohAdapter>> = self
+            .members
+            .iter()
+            .filter(|m| {
+                m.is_online()
+                    && (!self.config.targeting || targeting::tags_match(m.tags(), targeting))
+            })
+            .cloned()
+            .collect();
+
+        if out.is_empty() && targeting.has_geo() {
+            return Err(MeowError::Proxy(format!(
+                "residential-pool '{}': no online edge matches targeting \
+                 (region={:?}, city={:?}, isp={:?})",
+                self.config.name,
+                targeting.region.as_deref(),
+                targeting.city.as_deref(),
+                targeting.isp.as_deref(),
+            )));
+        }
+        if out.is_empty() {
+            return Err(MeowError::Proxy(format!(
+                "residential-pool '{}': no online edge available",
+                self.config.name
+            )));
+        }
+        out.sort_by(|a, b| a.name().cmp(b.name()));
+        Ok(out)
+    }
+
+    /// Pick one edge for a flow. Sticky wins over round-robin when the bound
+    /// edge is still a live candidate; a stale/dead binding is replaced.
+    fn pick(&self, targeting: &Targeting, candidates: &[Arc<IrohAdapter>]) -> Arc<IrohAdapter> {
+        if let Some(key) = targeting.sticky_key() {
+            if let Some(bound) = self.sticky.get(&key) {
+                if let Some(m) = candidates.iter().find(|m| m.endpoint_id() == bound) {
+                    return Arc::clone(m);
+                }
+                // Bound edge gone from candidates: drop the binding and fall
+                // through to a fresh pick. `invalidate_edge` already removes
+                // bindings on disconnect; this also covers a health-only
+                // dead-mark.
+                self.sticky.remove(&key);
+            }
+        }
+
+        let n = candidates.len();
+        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % n;
+        let chosen = &candidates[start];
+        if let Some(key) = targeting.sticky_key() {
+            self.sticky.bind(key, chosen.endpoint_id());
+        }
+        Arc::clone(chosen)
+    }
+
+    /// Parse targeting from metadata: the authenticated username is the
+    /// carrier. Internal health probes carry no user and are unrestricted.
+    fn targeting_of(&self, metadata: &Metadata) -> Targeting {
+        match metadata.in_user.as_deref() {
+            Some(u) if !u.is_empty() => targeting::parse_username(u),
+            _ => Targeting::default(),
+        }
+    }
+
+    /// Validate at config-load time that every member carries tags when
+    /// targeting is enabled.
+    pub fn validate(&self) -> std::result::Result<(), MeowError> {
+        if !self.config.targeting {
+            return Ok(());
+        }
+        for m in &self.members {
+            targeting::validate_edge_tags(m.tags(), true)?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ProxyAdapter for ResidentialPoolGroup {
+    fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    fn adapter_type(&self) -> AdapterType {
+        AdapterType::ResidentialPool
+    }
+
+    fn addr(&self) -> &str {
+        ""
+    }
+
+    fn support_udp(&self) -> bool {
+        // No member supports UDP in v1; conservative intersection.
+        self.members.iter().all(|m| m.support_udp())
+    }
+
+    async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
+        let targeting = self.targeting_of(metadata);
+        let candidates = self.candidates(&targeting)?;
+        let member = self.pick(&targeting, &candidates);
+        // NOTE: meow-proxy's `note_dial_pick` task-local is private to that
+        // crate; skipping it here only affects per-connection pick telemetry,
+        // not routing. The chosen member is still reported via `unwrap_proxy`.
+        let conn = member.dial_tcp(metadata).await?;
+        self.health().set_alive(true);
+        Ok(conn)
+    }
+
+    async fn dial_udp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+        Err(MeowError::NotSupported(
+            "residential-pool does not support UDP in v1".into(),
+        ))
+    }
+
+    fn unwrap_proxy(&self, metadata: &Metadata, _touch: bool) -> Option<Arc<dyn Proxy>> {
+        let targeting = self.targeting_of(metadata);
+        let candidates = self.candidates(&targeting).ok()?;
+        let member = self.pick(&targeting, &candidates);
+        Some(member as Arc<dyn Proxy>)
+    }
+
+    fn health(&self) -> &ProxyHealth {
+        &self.health
+    }
+}
+
+impl Proxy for ResidentialPoolGroup {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn alive(&self) -> bool {
+        self.health.alive() && self.members.iter().any(|m| m.health().alive())
+    }
+
+    fn alive_for_url(&self, _url: &str) -> bool {
+        self.alive()
+    }
+
+    fn last_delay(&self) -> u16 {
+        self.members
+            .iter()
+            .filter(|m| m.health().alive())
+            .map(|m| m.health().last_delay())
+            .min()
+            .unwrap_or(0)
+    }
+
+    fn last_delay_for_url(&self, url: &str) -> u16 {
+        let _ = url;
+        self.last_delay()
+    }
+
+    fn delay_history(&self) -> Vec<DelayHistory> {
+        self.members
+            .first()
+            .map(|m| m.health().delay_history())
+            .unwrap_or_default()
+    }
+
+    fn members(&self) -> Option<Vec<String>> {
+        Some(self.members.iter().map(|m| m.name().to_string()).collect())
+    }
+
+    fn member_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
+        Some(
+            self.members
+                .iter()
+                .map(|m| Arc::clone(m) as Arc<dyn Proxy>)
+                .collect(),
+        )
+    }
+
+    fn current(&self) -> Option<String> {
+        // No single current member — the pick is per-flow. Report the first
+        // live member for dashboards; sticky/geo picks are reflected per
+        // connection via `unwrap_proxy`.
+        self.members
+            .iter()
+            .find(|m| m.health().alive())
+            .map(|m| m.name().into())
+    }
+
+    fn group_display(&self) -> Option<&GroupDisplay> {
+        Some(&self.config.display)
+    }
+
+    fn test_url(&self) -> Option<&str> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gateway::IrohGateway;
+    use crate::targeting::EdgeTags;
+    use smol_str::SmolStr;
+    use std::collections::HashMap;
+
+    fn adapter(name: &str, byte: u8, region: Option<&str>, city: Option<&str>) -> Arc<IrohAdapter> {
+        let gw = IrohGateway::new([0x11; 32], Some(HashMap::new()), Duration::from_secs(1));
+        let ep = iroh::SecretKey::from_bytes(&[byte; 32]).public();
+        let tags = EdgeTags {
+            region: region.map(SmolStr::from),
+            city: city.map(SmolStr::from),
+            isp: None,
+        };
+        let adapter = IrohAdapter::new(
+            crate::adapter::IrohAdapterConfig {
+                name: name.into(),
+                endpoint_id: ep,
+                open_timeout: None,
+                tags,
+            },
+            gw,
+        );
+        // Unit tests have no bound gateway; force the edge online.
+        adapter.set_online_override(Some(true));
+        Arc::new(adapter)
+    }
+
+    #[test]
+    fn candidates_fail_closed_on_unmatched_geo() {
+        let g = ResidentialPoolGroup::new(
+            PoolConfig::default(),
+            vec![adapter("la", 1, Some("us"), Some("la"))],
+        );
+        let t = targeting::parse_username("acme-region-jp");
+        assert!(g.candidates(&t).is_err());
+    }
+
+    #[test]
+    fn candidates_match_geo() {
+        let g = ResidentialPoolGroup::new(
+            PoolConfig::default(),
+            vec![
+                adapter("la", 1, Some("us"), Some("la")),
+                adapter("ny", 2, Some("us"), Some("ny")),
+            ],
+        );
+        let t = targeting::parse_username("acme-region-us-city-la");
+        let c = g.candidates(&t).unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].name(), "la");
+    }
+
+    #[test]
+    fn sticky_reuses_same_edge_across_picks() {
+        let g = ResidentialPoolGroup::new(
+            PoolConfig::default(),
+            vec![
+                adapter("a", 1, Some("us"), None),
+                adapter("b", 2, Some("us"), None),
+            ],
+        );
+        let t = targeting::parse_username("tenant-session-s1");
+        let c = g.candidates(&t).unwrap();
+        let first = g.pick(&t, &c);
+        let second = g.pick(&t, &c);
+        assert_eq!(first.name(), second.name(), "sticky must keep one edge");
+    }
+
+    #[test]
+    fn no_session_round_robins() {
+        let g = ResidentialPoolGroup::new(
+            PoolConfig::default(),
+            vec![
+                adapter("a", 1, Some("us"), None),
+                adapter("b", 2, Some("us"), None),
+            ],
+        );
+        let t = targeting::parse_username("acme");
+        let c = g.candidates(&t).unwrap();
+        let picks: Vec<String> = (0..4).map(|_| g.pick(&t, &c).name().to_string()).collect();
+        assert_eq!(picks, vec!["a", "b", "a", "b"]);
+    }
+
+    #[test]
+    fn validate_rejects_untagged_member_when_targeting() {
+        let g = ResidentialPoolGroup::new(
+            PoolConfig::default(),
+            vec![adapter("a", 1, None, None)],
+        );
+        assert!(g.validate().is_err());
+    }
+
+    #[test]
+    fn member_proxies_and_members_agree() {
+        let g = ResidentialPoolGroup::new(
+            PoolConfig::default(),
+            vec![adapter("a", 1, Some("us"), None), adapter("b", 2, Some("jp"), None)],
+        );
+        let names: Vec<String> = g.members().unwrap();
+        assert_eq!(names, vec!["a", "b"]);
+        assert_eq!(g.member_proxies().unwrap().len(), 2);
+    }
+}

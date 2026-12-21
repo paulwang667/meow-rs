@@ -1,0 +1,40 @@
+//! iroh-backed residential edge tunnels for the meow-rs kernel.
+//!
+//! This crate is the single, feature-gated home for every iroh dependency.
+//! It provides:
+//! - [`gateway::IrohGateway`] — the shared gateway-side endpoint + edge registry,
+//! - [`adapter::IrohAdapter`] — a meow `ProxyAdapter` outbound (`type: iroh`),
+//! - [`edge`] — the lightweight agent run on NAT-ed residential desktops,
+//! - [`wire`] — the `meow-edge/1` frame protocol,
+//! - [`acl`] — the edge's mandatory local SSRF boundary.
+//!
+//! Design contract (spec `docs/specs/residential-edge-pool.md`): the gateway
+//! never dials the destination. It forwards a request over an iroh stream to an
+//! edge; the edge opens the real TCP connection from its own host, so the
+//! destination sees the edge's residential IP.
+
+pub mod acl;
+pub mod adapter;
+pub mod conn;
+pub mod egress;
+pub mod edge;
+pub mod gateway;
+pub mod pool;
+pub mod sticky;
+pub mod targeting;
+pub mod wire;
+
+pub use adapter::{
+    adapter_by_name, all_adapters, register_adapter, shared_adapter, IrohAdapter, IrohAdapterConfig,
+    SharedAdapter,
+};
+pub use conn::IrohStreamConn;
+pub use egress::{EgressProbe, HttpEgressProbe, StaticEgressProbe, DEFAULT_EGRESS_URL};
+pub use edge::{EdgeConfig, EdgeConfig as EdgeAgentConfig};
+pub use gateway::{
+    gateway_global, parse_endpoint_id, parse_secret_hex, set_global_gateway, EdgeInfo, IrohGateway,
+    GATEWAY_KEY_ENV, SecretKeyBytes,
+};
+pub use pool::{PoolConfig, PoolStickyInfo, ResidentialPoolGroup};
+pub use sticky::{StickyBindingInfo, StickyStore};
+pub use targeting::{parse_username, EdgeTags, Targeting};

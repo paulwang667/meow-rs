@@ -35,6 +35,9 @@ vless-encryption = ["vless", "meow-proxy/vless-encryption"]
 vmess = ["meow-proxy/vmess"]
 anytls = ["meow-proxy/anytls"]
 hysteria2 = ["meow-proxy/hysteria2"]
+# iroh-backed residential edge outbound; forwarded to meow-proxy's iroh
+# feature (which pulls the isolated meow-iroh crate + its TLS stack).
+iroh = ["meow-proxy/iroh", "dep:meow-iroh"]
 # WireGuard userspace outbound (issue #899 Phase-1) — vendored ring-free
 # boringtun noise over a smoltcp stack; opt-in, bundled into the app `full`
 # profile, kept out of `default`/`minimal` (ADR-0007 binary-size caps).
@@ -82,6 +85,7 @@ meow-trie = { workspace = true }
 meow-dns = { workspace = true, features = ["encrypted"] }
 meow-rules = { workspace = true }
 meow-proxy = { workspace = true, default-features = false }
+meow-iroh = { workspace = true, optional = true }
 meow-transport = { workspace = true, features = ["tls", "ws", "grpc", "h2", "httpupgrade", "xhttp"] }
 tokio = { workspace = true }
 serde = { workspace = true }

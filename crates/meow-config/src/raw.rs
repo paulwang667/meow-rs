@@ -1768,6 +1768,12 @@ pub struct RawProxyGroup {
     )]
     pub expected_status: Option<String>,
     pub strategy: Option<String>,
+    /// `residential-pool` only: enforce fail-closed geo targeting (default on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targeting: Option<bool>,
+    /// `residential-pool` only: sticky session TTL in seconds (default 600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky_ttl: Option<u64>,
     pub lazy: Option<bool>,
     #[serde(rename = "use")]
     pub use_providers: Option<Vec<String>>,

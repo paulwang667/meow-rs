@@ -1,0 +1,405 @@
+//! Gateway-side iroh runtime: one shared `Endpoint` plus a registry of edge
+//! connections that the edges opened *toward* the gateway.
+//!
+//! Connection direction is inverted on purpose (spec §3): an edge behind home
+//! NAT/CGNAT cannot be reached inbound, so it dials the gateway's stable
+//! EndpointId and holds the connection open. The gateway's accept loop files
+//! each connection under the peer's cryptographic `EndpointId`. When a meow
+//! `iroh` outbound adapter needs to tunnel a TCP flow, it looks up the edge's
+//! connection here and opens a fresh bidirectional QUIC stream on it.
+//!
+//! ## Why lazy binding + a process-global singleton
+//!
+//! meow's config parser is synchronous, but `Endpoint::bind` is async. So the
+//! gateway is created synchronously from its secret key and bound either
+//! eagerly at startup ([`IrohGateway::ensure_bound`]) or lazily on the first
+//! [`IrohGateway::dial`] via a `tokio::sync::OnceCell`. All `iroh` adapters in
+//! one process share this runtime through [`gateway_global`], so there is a
+//! single iroh Endpoint and a single accept loop regardless of how many edge
+//! proxies the config declares.
+//!
+//! ## Phase 1 additions
+//!
+//! - **Admission allow-list**: when configured, only registered endpoint ids
+//!   may connect (spec §5). The set is populated as the config parser walks
+//!   `type: iroh` proxies, so it is complete before the first bind.
+//! - **Egress registry**: each edge reports its own observed public IP via a
+//!   HELLO control stream; the gateway records it in [`EdgeEntry`] (spec §6.3)
+//!   — never inferring the exit from the tunnel peer.
+//! - **Lifecycle**: a watcher per connection removes the registry entry on
+//!   disconnect, so a dead edge stops being selected by url-test.
+
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
+use iroh::endpoint::Connection;
+use iroh::{Endpoint, EndpointId, SecretKey};
+use meow_common::{MeowError, Result};
+use tokio::sync::OnceCell;
+use tracing::{debug, info, warn};
+
+use crate::wire::{self, OpenRequest, WireError};
+
+/// Persisted identity bytes for the gateway endpoint. 32-byte Ed25519 secret.
+pub type SecretKeyBytes = [u8; 32];
+
+/// Environment variable holding the gateway's 32-byte secret as 64 hex chars.
+/// The gateway's stable EndpointId is derived from it; edges are configured
+/// with that id. Kept out of the config file so it is never committed.
+pub const GATEWAY_KEY_ENV: &str = "MEOW_IROH_GATEWAY_KEY";
+
+/// Snapshot of one connected edge, exposed for the REST API / diagnostics.
+#[derive(Debug, Clone)]
+pub struct EdgeInfo {
+    pub endpoint_id: EndpointId,
+    /// Edge's self-observed public IP (empty if its probe failed).
+    pub egress_ip: String,
+    pub connected_at: Instant,
+}
+
+/// One registered edge connection plus its reported metadata.
+struct EdgeEntry {
+    conn: Connection,
+    egress_ip: String,
+    connected_at: Instant,
+}
+
+/// The bound half of the gateway: endpoint + accept loop. Created once.
+struct Bound {
+    endpoint: Endpoint,
+    edges: Arc<DashMap<EndpointId, EdgeEntry>>,
+}
+
+/// Shared gateway runtime. Cloned as `Arc` into every `iroh` outbound adapter.
+pub struct IrohGateway {
+    secret: SecretKeyBytes,
+    /// `None` = accept any edge (Phase 0 / test mode). `Some` = only ids in
+    /// the map may connect. The config parser registers one id per `type: iroh`
+    /// proxy as it parses, so the set is complete before the first bind.
+    allowed: Option<Arc<DashMap<EndpointId, Arc<str>>>>,
+    open_timeout: Duration,
+    bound: OnceCell<Bound>,
+}
+
+impl IrohGateway {
+    /// Create a runtime from a secret key without binding yet. Pass `None` for
+    /// `allowed` to accept any edge, or `Some(empty)` then [`Self::allow_edge`]
+    /// to build an admission list.
+    pub fn new(
+        secret: SecretKeyBytes,
+        allowed: Option<HashMap<EndpointId, Arc<str>>>,
+        open_timeout: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            secret,
+            allowed: allowed.map(|m| Arc::new(m.into_iter().collect())),
+            open_timeout,
+            bound: OnceCell::new(),
+        })
+    }
+
+    /// Register an edge id in the admission list. No-op in accept-any mode.
+    /// Returns false if a different label was already registered for this id.
+    pub fn allow_edge(&self, id: EndpointId, label: Arc<str>) -> bool {
+        let Some(allowed) = self.allowed.as_ref() else {
+            return true;
+        };
+        match allowed.entry(id) {
+            dashmap::mapref::entry::Entry::Occupied(e) => {
+                if e.get().as_ref() == label.as_ref() {
+                    true
+                } else {
+                    warn!(peer = %id.fmt_short(), "iroh: edge id registered under two names");
+                    false
+                }
+            }
+            dashmap::mapref::entry::Entry::Vacant(e) => {
+                e.insert(label);
+                true
+            }
+        }
+    }
+
+    /// Whether admission-list mode is active (no list = accept any edge).
+    pub fn admission_enabled(&self) -> bool {
+        self.allowed.is_some()
+    }
+
+    /// Derive the gateway's stable EndpointId from its secret key — no bind
+    /// required. Hand this to edges so they know whom to dial.
+    pub fn endpoint_id(&self) -> EndpointId {
+        SecretKey::from_bytes(&self.secret).public()
+    }
+
+    /// Install an already-bound endpoint as this runtime's bound half. Used by
+    /// tests to inject a relay-disabled, locally-connected endpoint, and by
+    /// advanced callers that manage the endpoint themselves.
+    pub fn install_endpoint(self: &Arc<Self>, endpoint: Endpoint) {
+        let edges = Arc::new(DashMap::new());
+        info!(id = %endpoint.id().fmt_short(), "iroh gateway endpoint installed");
+        self.spawn_accept_loop(endpoint.clone(), Arc::clone(&edges));
+        // A test may call install twice across runtime rebuilds; set it best
+        // effort and ignore an already-initialized cell.
+        let _ = self.bound.set(Bound { endpoint, edges });
+    }
+
+    /// Spawn the accept loop that files each edge connection by peer id, wires
+    /// its HELLO control stream, and removes it on disconnect.
+    fn spawn_accept_loop(&self, endpoint: Endpoint, edges: Arc<DashMap<EndpointId, EdgeEntry>>) {
+        let allowed = self.allowed.clone();
+        tokio::spawn(async move {
+            loop {
+                let Some(incoming) = endpoint.accept().await else {
+                    debug!("iroh gateway accept loop ended");
+                    break;
+                };
+                let edges = Arc::clone(&edges);
+                let allowed = allowed.clone();
+                tokio::spawn(async move {
+                    let conn = match incoming.await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            warn!("iroh: incoming connection failed: {e}");
+                            return;
+                        }
+                    };
+                    let id = conn.remote_id();
+                    if let Some(allow) = allowed.as_ref() {
+                        if !allow.contains_key(&id) {
+                            warn!(peer = %id.fmt_short(), "iroh: rejected unregistered edge");
+                            conn.close(0u32.into(), b"unregistered");
+                            return;
+                        }
+                    }
+                    info!(peer = %id.fmt_short(), "iroh: edge connected");
+                    edges.insert(
+                        id,
+                        EdgeEntry {
+                            conn: conn.clone(),
+                            egress_ip: String::new(),
+                            connected_at: Instant::now(),
+                        },
+                    );
+
+                    // Control stream: the edge opens a unidirectional stream and
+                    // writes HELLO with its observed egress IP. Update the entry
+                    // in place; do not replace the conn (a dial may be in flight).
+                    let ctl_edges = Arc::clone(&edges);
+                    let ctl_conn = conn.clone();
+                    tokio::spawn(async move {
+                        match ctl_conn.accept_uni().await {
+                            Ok(mut recv) => match wire::read_hello(&mut recv).await {
+                                Ok(hello) => {
+                                    if let Some(mut entry) = ctl_edges.get_mut(&id) {
+                                        entry.egress_ip = hello.egress_ip.clone();
+                                        info!(
+                                            peer = %id.fmt_short(),
+                                            egress = %if hello.egress_ip.is_empty() { "unknown" } else { &hello.egress_ip },
+                                            proto = %hello.proto,
+                                            "iroh: edge HELLO"
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    debug!(peer = %id.fmt_short(), "iroh: bad HELLO: {e}");
+                                }
+                            },
+                            Err(e) => debug!(peer = %id.fmt_short(), "iroh: no control stream: {e}"),
+                        }
+                    });
+
+                    // Lifecycle watcher: when the connection closes, remove THIS
+                    // generation only. `remove_if` prevents a slow old watcher
+                    // from deleting a newer connection that reconnected under the
+                    // same id.
+                    let watch_edges = Arc::clone(&edges);
+                    let watch_stable = conn.stable_id();
+                    tokio::spawn(async move {
+                        let reason = conn.closed().await;
+                        // `stable_id` uniquely identifies the QUIC connection;
+                        // only remove if the registry still holds this exact
+                        // generation (a reconnected edge may have replaced it).
+                        watch_edges.remove_if(&id, |_, e| e.conn.stable_id() == watch_stable);
+                        debug!(peer = %id.fmt_short(), %reason, "iroh: edge disconnected");
+                    });
+                });
+            }
+        });
+    }
+
+    async fn bind_once(&self) -> Result<&Bound> {
+        self.bound
+            .get_or_try_init(|| async {
+                let sk = SecretKey::from_bytes(&self.secret);
+                let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
+                    .secret_key(sk)
+                    .alpns(vec![wire::ALPN.to_vec()])
+                    .bind()
+                    .await
+                    .map_err(|e| MeowError::Proxy(format!("iroh gateway bind failed: {e}")))?;
+
+                let edges = Arc::new(DashMap::new());
+                info!(id = %endpoint.id().fmt_short(), "iroh gateway endpoint bound");
+                self.spawn_accept_loop(endpoint.clone(), Arc::clone(&edges));
+
+                Ok(Bound { endpoint, edges })
+            })
+            .await
+    }
+
+    /// Eagerly bind the endpoint at startup so edges can connect before the
+    /// first proxied flow. Idempotent. Returns the gateway's EndpointId.
+    pub async fn ensure_bound(&self) -> Result<EndpointId> {
+        Ok(self.bind_once().await?.endpoint.id())
+    }
+
+    /// Number of edges currently connected (0 before first bind).
+    pub fn edge_count(&self) -> usize {
+        self.bound.get().map_or(0, |b| b.edges.len())
+    }
+
+    pub fn has_edge(&self, id: &EndpointId) -> bool {
+        self.bound
+            .get()
+            .is_some_and(|b| b.edges.contains_key(id))
+    }
+
+    /// Snapshot of all connected edges, for the REST API / diagnostics.
+    pub fn edge_snapshot(&self) -> Vec<EdgeInfo> {
+        self.bound.get().map_or_else(Vec::new, |b| {
+            b.edges
+                .iter()
+                .map(|e| EdgeInfo {
+                    endpoint_id: *e.key(),
+                    egress_ip: e.value().egress_ip.clone(),
+                    connected_at: e.value().connected_at,
+                })
+                .collect()
+        })
+    }
+
+    /// Dial one logical TCP flow through edge `id` to `target`.
+    pub async fn dial(
+        &self,
+        id: &EndpointId,
+        target: wire::Target,
+        port: u16,
+        trace_id: [u8; 16],
+    ) -> Result<crate::conn::IrohStreamConn> {
+        let bound = self.bind_once().await?;
+        let conn = bound
+            .edges
+            .get(id)
+            .map(|e| e.value().conn.clone())
+            .ok_or_else(|| {
+                MeowError::Proxy(format!("iroh edge {} is not connected", id.fmt_short()))
+            })?;
+
+        let open = OpenRequest {
+            target: target.clone(),
+            port,
+            trace_id,
+            flags: 0,
+        };
+
+        let stream_fut = conn.open_bi();
+        let (mut send, mut recv) = tokio::time::timeout(self.open_timeout, stream_fut)
+            .await
+            .map_err(|_| MeowError::Proxy("iroh: open_bi timed out".into()))?
+            .map_err(|e| MeowError::Proxy(format!("iroh: open_bi failed: {e}")))?;
+
+        let remote_label = format!("{}:{}", target.host(), port);
+        wire::write_open(&mut send, &open)
+            .await
+            .map_err(gateway_wire_err)?;
+        let reply = wire::read_reply(&mut recv)
+            .await
+            .map_err(gateway_wire_err)?;
+        wire::ensure_ok(&reply).map_err(gateway_wire_err)?;
+
+        debug!(
+            peer = %id.fmt_short(),
+            target = %remote_label,
+            trace = %hex::encode(trace_id),
+            "iroh: tunnel established"
+        );
+
+        Ok(crate::conn::IrohStreamConn::new(send, recv, remote_label))
+    }
+
+    /// Shut down the endpoint gracefully (no-op if never bound).
+    pub async fn shutdown(&self) {
+        if let Some(bound) = self.bound.get() {
+            let _ = bound.endpoint.close().await;
+        }
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)] // used as map_err(fn) callback — must take by value
+fn gateway_wire_err(e: WireError) -> MeowError {
+    MeowError::Proxy(format!("iroh protocol: {e}"))
+}
+
+// ─── Process-global gateway ────────────────────────────────────────────────
+//
+// Config parsing is synchronous and each `type: iroh` proxy is parsed
+// independently, but all must share ONE iroh Endpoint. The global is
+// configured once from the gateway secret (env var / explicit call) and read
+// by every adapter. Returns an error-free Option because a missing key is a
+// config-time concern handled by the parser, not a dial-time panic.
+
+static GLOBAL_GATEWAY: OnceLock<Arc<IrohGateway>> = OnceLock::new();
+
+/// Install the process-global gateway. Returns false if already installed.
+pub fn set_global_gateway(gateway: Arc<IrohGateway>) -> bool {
+    GLOBAL_GATEWAY.set(gateway).is_ok()
+}
+
+/// Access the process-global gateway, if configured.
+pub fn gateway_global() -> Option<&'static Arc<IrohGateway>> {
+    GLOBAL_GATEWAY.get()
+}
+
+/// Parse a hex-encoded EndpointId (the edge's stable identity).
+pub fn parse_endpoint_id(text: &str) -> Result<EndpointId> {
+    text.trim().parse::<EndpointId>().map_err(|e| {
+        MeowError::Config(format!("invalid iroh endpoint-id '{text}': {e}"))
+    })
+}
+
+/// Parse a 64-char hex secret key into bytes.
+pub fn parse_secret_hex(text: &str) -> Result<SecretKeyBytes> {
+    let raw = hex::decode(text.trim())
+        .map_err(|e| MeowError::Config(format!("iroh gateway key is not valid hex: {e}")))?;
+    let arr: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
+        MeowError::Config(format!(
+            "iroh gateway key must be 32 bytes (64 hex chars), got {}",
+            v.len()
+        ))
+    })?;
+    Ok(arr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_register_and_query() {
+        let id = SecretKey::from_bytes(&[0x55; 32]).public();
+        let gw = IrohGateway::new([0x11; 32], Some(HashMap::new()), Duration::from_secs(1));
+        assert!(gw.admission_enabled());
+        assert!(gw.allow_edge(id, Arc::from("edge-a")));
+        assert!(gw.allow_edge(id, Arc::from("edge-a")));
+        assert!(!gw.allow_edge(id, Arc::from("edge-b"))); // conflicting label
+    }
+
+    #[test]
+    fn accept_any_has_no_admission() {
+        let gw = IrohGateway::new([0x22; 32], None, Duration::from_secs(1));
+        assert!(!gw.admission_enabled());
+        assert!(gw.allow_edge(SecretKey::from_bytes(&[0x66; 32]).public(), Arc::from("x")));
+    }
+}

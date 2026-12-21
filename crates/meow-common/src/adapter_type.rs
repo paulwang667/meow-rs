@@ -29,6 +29,18 @@ pub enum AdapterType {
     /// feature. The variant exists unconditionally so a feature-off build
     /// can still classify the node type (#1047 build-gap diagnostics).
     Masque,
+    /// iroh-backed residential edge outbound (spec `residential-edge-pool.md`):
+    /// tunnels the flow over an iroh QUIC stream to a NAT-ed edge that opens
+    /// the real connection from its own residential IP. Behind the `iroh`
+    /// feature chain (on in meow-app's `default`/`full`, off in `minimal`);
+    /// the variant exists unconditionally so a feature-off build can still
+    /// classify the node type.
+    Iroh,
+    /// `residential-pool` group (spec §6.2/§6.4): geo targeting + sticky
+    /// sessions over iroh edges. Behind the `iroh` feature chain (on in
+    /// meow-app's `default`/`full`, off in `minimal`); the variant exists
+    /// unconditionally for feature-off classification.
+    ResidentialPool,
     /// Built-in nop adapter (`PASS`) — a matched rule is skipped silently
     /// by the match loop (upstream `C.Pass`).
     Pass,
@@ -76,6 +88,8 @@ impl fmt::Display for AdapterType {
             AdapterType::Snell => write!(f, "Snell"),
             AdapterType::WireGuard => write!(f, "WireGuard"),
             AdapterType::Masque => write!(f, "Masque"),
+            AdapterType::Iroh => write!(f, "Iroh"),
+            AdapterType::ResidentialPool => write!(f, "ResidentialPool"),
             AdapterType::Pass => write!(f, "Pass"),
             AdapterType::PassRule => write!(f, "PassRule"),
             AdapterType::Compatible => write!(f, "Compatible"),

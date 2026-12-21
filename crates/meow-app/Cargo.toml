@@ -89,6 +89,17 @@ wireguard = ["meow-config/wireguard", "meow-proxy/wireguard"]
 # Cloudflare WARP MASQUE outbound (issue #1043): opt-in like wireguard,
 # ships in the `full` bundle only (ADR-0007 size caps).
 masque = ["meow-config/masque", "meow-proxy/masque"]
+# Residential edge pool (spec `residential-edge-pool.md`): the iroh gateway
+# outbound adapter plus the `meow iroh-edge` agent. In `default`/`full` so a
+# stock build serves the `/api/iroh/{edges,sticky}` diagnostics; `minimal`
+# leaves it out. iroh brings its own rustls/ring TLS stack (isolated from
+# BoringSSL), so ADR-0007 binary-size caps need re-baselining for default/full.
+iroh = [
+    "meow-config/iroh",
+    "meow-proxy/iroh",
+    "meow-api/iroh",
+    "dep:meow-iroh",
+]
 
 # DNS
 dns-server = ["meow-dns/dns-server"]
@@ -178,6 +189,7 @@ meow-dns = { workspace = true, default-features = false }
 # — the app-side `api-tls` feature (in `full`) forwards it explicitly.
 meow-api = { workspace = true, default-features = false }
 meow-proxy = { workspace = true, default-features = false }
+meow-iroh = { workspace = true, optional = true }
 base64 = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }

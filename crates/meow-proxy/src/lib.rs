@@ -166,6 +166,10 @@ pub use hysteria2::ReceiveWindows as Hy2ReceiveWindows;
 pub use hysteria2::{DEFAULT_QUIC_CONNECTIONS, MAX_QUIC_CONNECTIONS};
 #[cfg(feature = "hysteria2")]
 pub use hysteria2_adapter::{Hy2Adapter, Hy2HopInterval, Hy2Obfs, Hy2Options};
+/// iroh-backed residential edge outbound (`type: iroh`); on in meow-app's
+/// `default`/`full`, off in `minimal`.
+#[cfg(feature = "iroh")]
+pub use meow_iroh::{IrohAdapter, IrohAdapterConfig};
 /// Cloudflare WARP MASQUE outbound (`type: masque`) — cf-connect-ip inner
 /// IP packets as QUIC DATAGRAM payloads; opt-in feature `masque`
 /// (issue #1043).

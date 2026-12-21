@@ -9484,6 +9484,7 @@ fn declared_group_type_buildable(group_type: &str) -> bool {
     matches!(
         group_type,
         "select" | "url-test" | "fallback" | "load-balance" | "relay"
+            | "residential-pool"
     )
 }
 

@@ -157,6 +157,18 @@ enum Command {
         /// Output file (default: the source path with `.txt`)
         target: Option<std::path::PathBuf>,
     },
+    /// Run a residential iroh edge agent: dials the gateway and tunnels flows
+    /// from NAT-ed desktops so the destination sees this host's IP.
+    #[cfg(feature = "iroh")]
+    IrohEdge {
+        /// Gateway's EndpointId (hex) — derived from its secret key.
+        #[arg(long = "gateway-id")]
+        gateway_id: String,
+        /// Path to the edge's persisted 32-byte secret key file (created on
+        /// first run). Its public key is the edge's stable EndpointId.
+        #[arg(long = "key", default_value = "iroh-edge.key")]
+        key: std::path::PathBuf,
+    },
     /// Uninstall the system service
     Uninstall,
     /// Show service status
@@ -1022,6 +1034,20 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
             source,
             target,
         } => convert_ruleset(behavior, format, source, target.as_deref()),
+        #[cfg(feature = "iroh")]
+        Command::IrohEdge { gateway_id, key } => {
+            let gateway = meow_iroh::parse_endpoint_id(gateway_id)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let config = meow_iroh::EdgeConfig::new(key.clone(), gateway);
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                meow_iroh::edge::run(config)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            })
+        }
         Command::Uninstall => uninstall_service(),
         Command::Status => service_status(),
         #[cfg(target_os = "windows")]
@@ -1729,6 +1755,18 @@ async fn run(
     // rebuild lane (API PUT, subscription/geodata republish) attaches
     // through it so groups share the startup store and enable epoch.
     tunnel.set_selection_backing(Arc::clone(&config.selection));
+
+    // iroh gateway: bind the endpoint eagerly at startup so edges can dial in
+    // before any proxied flow. Without this, the lazy first-dial bind deadlocks
+    // (an edge cannot connect to an unbound gateway, and the first dial finds
+    // no edge). Only present when the config declares `type: iroh` proxies.
+    #[cfg(feature = "iroh")]
+    if let Some(gateway) = meow_iroh::gateway_global() {
+        match gateway.ensure_bound().await {
+            Ok(id) => tracing::info!(gateway_id = %id.fmt_short(), "iroh gateway ready for edges"),
+            Err(e) => tracing::error!(%e, "iroh gateway failed to bind; edges cannot connect"),
+        }
+    }
     // The `ntp:` supervisor holds only a Weak at the tunnel so shutdown's
     // drop order can't strand it; the worker starts after TUN binding
     // settles below, and PUT reconciles it through the API lane

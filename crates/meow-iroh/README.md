@@ -1,0 +1,262 @@
+# meow-iroh — residential edge tunnel + pool
+
+Wire protocol + gateway adapter + edge agent + `residential-pool` group for the
+residential edge pool (spec: `docs/specs/residential-edge-pool.md`). Phases 0,
+1 and 2 are implemented.
+
+The core invariant (proven end to end in tests): **the gateway never dials the
+destination.** It opens an iroh stream to an edge; the edge opens the real TCP
+connection from its own host, so the destination sees the edge's residential
+IP.
+
+## What is implemented
+
+- `wire` — `meow-edge/1` frames: OPEN (domain/IPv4/IPv6 + port + trace) and
+  REPLY (ok/refused) for data streams; a HELLO control frame on a unidirectional
+  stream for edge identity + observed egress IP. All with read/write helpers and
+  unit tests.
+- `acl` — mandatory edge-side SSRF boundary (loopback, private, link-local,
+  CGNAT, cloud metadata, abuse ports). Production default is `StrictAcl`.
+- `conn` — `IrohStreamConn`: iroh 1.7's owned `SendStream`/`RecvStream` adapted
+  to `ProxyConn` (AsyncRead + AsyncWrite, `poll_shutdown` → QUIC `finish()`).
+- `gateway` — `IrohGateway`: one shared endpoint + edge registry. Edges dial
+  *in*; connections are filed by peer `EndpointId`. Includes:
+  - **admission allow-list** — only endpoint ids declared as `type: iroh`
+    proxies may connect (spec §5);
+  - **egress registry** — each edge's self-observed public IP, reported in
+    HELLO, recorded per edge (`edge_snapshot()`);
+  - **lifecycle** — a watcher removes a disconnected edge so url-test stops
+    selecting it;
+  - **eager bind at startup** (`ensure_bound`) so edges can connect before the
+    first proxied flow.
+- `adapter` — `IrohAdapter`: the `type: iroh` outbound. UDP unsupported in v1.
+- `edge` — the lightweight agent: persisted secret key (stable EndpointId),
+  dials the gateway, sends HELLO with its egress IP, serves data streams,
+  reconnects with exponential backoff.
+- `egress` — injectable egress probe. Default is a dependency-light plain-HTTP
+  GET to a text echo service (`http://api.ipify.org`); no TLS client or new
+  dependency. Tests inject a static value.
+- `targeting` — parse routing intent from the proxy username
+  (`acme-region-us-city-la-session-s123`) and filter edges by declared geo
+  tags (`region`/`city`/`isp`). Fail-closed: named geo with no matching edge
+  fails the dial instead of falling back to the pool.
+- `sticky` — `(credential, session)` → edge bindings with a sliding TTL.
+  Reaping is lazy on lookup; `start_reaper()` can be attached in async startup.
+- `pool` — `ResidentialPoolGroup` (`type: residential-pool`): the one new
+  routing layer — auth → targeting → sticky → pick → dial. Holds typed
+  `Arc<IrohAdapter>` members so it can read geo tags and live online state.
+
+## Build
+
+`iroh` is isolated from the kernel's BoringSSL TLS stack. It is enabled in
+meow-app's `default`/`full` bundles; `minimal` leaves it out:
+
+```bash
+cargo build --release                 # default: iroh included
+# explicit equivalent:
+cargo build --release --features full
+# size-capped minimal build (no iroh):
+cargo build --release --no-default-features --features minimal
+```
+
+> iroh brings its own rustls/ring TLS stack. Including it in `default`/`full`
+> raises the stripped binary size; ADR-0007 caps need re-baselining for those
+> profiles. `minimal` keeps the original budget.
+
+## Run
+
+### 1. Gateway (a normal meow instance)
+
+The gateway's stable identity comes from a 32-byte secret supplied via the
+environment as 64 hex characters. The gateway's EndpointId is the public key
+derived from it — hand that id to the edges.
+
+```bash
+export MEOW_IROH_GATEWAY_KEY=$(openssl rand -hex 32)
+```
+
+Config (`config.yaml`) — edges are ordinary proxies, so meow's existing
+`selector` / `url-test` / `fallback` groups, health checks, REST API and
+dashboard work unchanged. A `url-test` group gives you N-edge latency-based
+selection:
+
+```yaml
+mixed-port: 1080
+mode: rule
+rules:
+  - MATCH,residential
+
+proxies:
+  - name: edge-la-01
+    type: iroh
+    endpoint-id: <edge A's EndpointId, hex>
+  - name: edge-ny-02
+    type: iroh
+    endpoint-id: <edge B's EndpointId, hex>
+
+proxy-groups:
+  - name: residential
+    type: url-test
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 50
+    proxies: [edge-la-01, edge-ny-02]
+```
+
+Every `endpoint-id` listed is registered in the gateway's admission
+allow-list: an edge that is not declared here cannot connect. The gateway
+binds its endpoint at startup, so edges can dial in immediately. meow's
+health-check sweep probes each edge through the tunnel (`dial_tcp` + HTTP GET
+to the test URL), which derives the url-test ranking from real latency.
+
+#### Geo targeting + sticky sessions (`residential-pool`)
+
+For region/city selection and session stickiness, use `type: residential-pool`
+instead of `url-test`. Declare `region`/`city`/`isp` tags on every edge and
+encode intent in the client's proxy **username**:
+
+```yaml
+proxies:
+  - name: edge-la-01
+    type: iroh
+    endpoint-id: <edge A EndpointId>
+    region: us
+    city: la
+  - name: edge-ny-02
+    type: iroh
+    endpoint-id: <edge B EndpointId>
+    region: us
+    city: ny
+  - name: edge-tokyo-01
+    type: iroh
+    endpoint-id: <edge C EndpointId>
+    region: jp
+    city: tokyo
+
+proxy-groups:
+  - name: residential
+    type: residential-pool
+    targeting: true        # default true — fail-closed geo filtering
+    sticky-ttl: 600        # seconds, sliding; 0 disables stickiness
+    proxies: [edge-la-01, edge-ny-02, edge-tokyo-01]
+```
+
+Clash `proxies:` entry (the username carries targeting + session; any
+Clash/Mihomo/browser works):
+
+```yaml
+- name: residential
+  type: socks5
+  server: gw.example.com
+  port: 1080
+  username: "acme-region-us-city-la-session-s123"
+  password: "<credential>"
+```
+
+- `region-us-city-la` → only edges tagged `us`/`la` are candidates. No match
+  → the dial fails (fail-closed, never the whole pool).
+- `session-s123` → that `(credential, session)` is pinned to one edge with a
+  sliding 600s TTL, so a login/cart flow keeps one exit IP. Drop the session
+  segment for round-robin.
+- Compound values use `_`/`.` (`region-us_west`), not `-`.
+- Every member of a `residential-pool` **must** be a `type: iroh` edge with at
+  least one geo tag when `targeting: true`; the config loader rejects otherwise.
+
+```bash
+./target/debug/meow -f config.yaml
+```
+
+### 2. Edge (on each NAT-ed residential desktop)
+
+```bash
+./target/debug/meow iroh-edge \
+  --gateway-id <gateway's EndpointId, hex> \
+  --key /path/to/edge.key
+```
+
+On first run it generates and persists a 32-byte secret at `--key` (mode
+0600); its public key is the edge's stable EndpointId. Print that id and put it
+in the gateway's `endpoint-id` field above. The edge needs no public IP, no
+inbound port, and no port forwarding. It probes its own egress IP over plain
+HTTP and reports it in HELLO; use an internal echo endpoint if `api.ipify.org`
+is blocked.
+
+### 3. Verify
+
+```bash
+curl -fsS --proxy socks5h://127.0.0.1:1080 \
+  https://www.gstatic.com/generate_204 \
+  -w 'http_code=%{http_code}\n'
+```
+
+To confirm the exit IP is an edge's, compare `https://api.ipify.org` output
+from the Clash client vs. directly from an edge host. The gateway never dials
+the target, so the destination always sees an edge's address.
+
+### 4. REST diagnostics (`default`/`full` builds)
+
+A gateway built with the default or `full` feature set serves two read-only
+diagnostics on the normal `external-controller` (same Bearer secret / CORS as
+every other API route):
+
+```bash
+curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/edges
+curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/sticky
+```
+
+- `GET /api/iroh/edges` — gateway EndpointId, admission mode, connected edge
+  count, and each edge's `endpoint_id`, self-observed `egress_ip`, and
+  `connected_secs`. `enabled: false` means no gateway is configured in this
+  process (no `type: iroh` proxy was parsed).
+- `GET /api/iroh/sticky` — every live `residential-pool`'s `targeting`, TTL,
+  and `(credential, session) → edge` bindings with `expires_in_ms`. The view
+  is built from the tunnel's current route table, so a config reload removes
+  stale pools automatically.
+
+Both are pure snapshots: they never refresh a sliding TTL or re-pick an edge.
+Builds without the `iroh` feature do not register these routes (404).
+
+## Tests
+
+```bash
+cargo test -p meow-iroh
+```
+
+- `tests/e2e_tunnel.rs` — Phase 0: single edge, OPEN → local dial → echo →
+  half-close; plus the "unconnected edge rejected" case.
+- `tests/e2e_pool.rs` — Phase 1: two edges register concurrently, each reports
+  a distinct egress IP, traffic routes through each, a disconnected edge is
+  removed from the registry, and an unregistered edge is refused at admission.
+- `tests/e2e_pool_phase2.rs` — Phase 2: three tagged edges; `residential-pool`
+  picks by username targeting, carries a real tunnel through the selected edge,
+  keeps sticky sessions on one edge, and fails closed on an unmatched region.
+
+All are fully offline: relay-disabled endpoints over loopback UDP, a local
+echo server as the target, and injected static probe values.
+
+The REST views are covered in `meow-api` with the feature enabled:
+
+```bash
+cargo test -p meow-api --features iroh --lib iroh::tests
+```
+
+## Constraints / next phases
+
+- **UDP is unsupported** in v1 (`dial_udp` returns a typed error); DNS should
+  be handled specially. Full UDP ASSOCIATE is a later phase.
+- **Sticky on bound-edge loss**: if the edge a session is pinned to goes
+  offline, the pool drops that binding and re-picks (availability first). Spec
+  §6.2's stricter "fail with 502 rather than move the session" mode is a Phase 3
+  option.
+- **Not yet implemented** (spec §9 Phase 3): self-hosted authenticated relays,
+  auditing/metering/retry/circuit-breaker, and drift & exit-change alerts.
+  Read-only REST exposure of the edge registry and sticky table is implemented
+  (`/api/iroh/edges`, `/api/iroh/sticky`); write/invalidation endpoints are not.
+- **Allow-list semantics**: the admission set is process-global and grows as
+  configs are parsed; a config reload that removes an edge does not evict its
+  id from the in-memory list (restart the gateway to shrink it). Repeated ids
+  are idempotent.
+- **Secrets**: the gateway key stays in the environment; edge keys stay on
+  disk. Neither is written into config.
+- iroh API is pinned to `=1.7.0` (NodeId→EndpointId-style churn is real); all
+  iroh calls live in this crate so an upgrade is localized.

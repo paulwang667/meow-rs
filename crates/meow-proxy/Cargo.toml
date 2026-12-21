@@ -105,6 +105,12 @@ ech-tls-tunnel = ["ss"]
 # `full` bundle; excluded from `minimal` (ADR-0007 — the cipher suite,
 # reed-solomon and snappy deps are only reachable via `plugin: kcptun`).
 kcptun = ["ss", "mux", "dep:tokio-util", "meow-transport/kcptun"]
+# iroh-backed residential edge outbound (spec `residential-edge-pool.md`).
+# Feature-gated here; meow-app enables it in `default`/`full` (`minimal` leaves
+# it out). iroh brings its own rustls/ring TLS stack, isolated from the
+# BoringSSL used everywhere else. Re-exports meow-iroh's adapter so the config
+# layer can construct `type: iroh` nodes like any other outbound.
+iroh = ["dep:meow-iroh"]
 # WireGuard outbound (issue #899): the vendored, ring-free boringtun noise
 # module (`meow-wireguard`) encrypts packets for a smoltcp userspace TCP/IP
 # stack running on a dedicated actor thread. Opt-in — the app `full`
@@ -124,6 +130,7 @@ wireguard = [
 [dependencies]
 meow-common = { workspace = true }
 meow-dns = { workspace = true }
+meow-iroh = { workspace = true, optional = true }
 meow-transport = { workspace = true, features = ["tls", "ws"] }
 tokio = { workspace = true }
 tokio-util = { workspace = true, optional = true }
