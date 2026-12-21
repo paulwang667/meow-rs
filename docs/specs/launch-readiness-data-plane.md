@@ -1,0 +1,75 @@
+# 数据面 P0 验收标准（单独清单）
+
+Status: 从 `launch-readiness-checklist.md` 抽出，2026-12-21
+范围：仅 P0 数据面缺口，共 13 项验收标准，按 7 个主题归组。编号与合并清单一致，便于对照。
+
+不含：管控面项（CP-01~04、SEC-03/04、OBS-05）、合规收口（OBS-06）、P1 规模化项。
+
+---
+
+## A. 真机验证
+
+- [ ] **UP-01 真实住宅 PC 真机验证**
+  ≥2 台不同家庭的住宅 PC 跑 `meow iroh-edge`，gateway 配置其完整 EndpointId；curl 经 SOCKS5 的出口 IP == edge 本机 egress 探测 IP；覆盖重启后 id 稳定、断线重连、无需端口转发。当前只有模拟 edge + N0 relay 验证。
+
+- [ ] **UP-04 长稳与并发验证**
+  N edge × M 并发连接持续运行，无连接泄漏、无串线、出口 IP 与目标一致；覆盖 circuit open/half-open 恢复期。
+
+## B. 自建 relay 与 wss 回退
+
+- [ ] **UP-02 自建认证 relay（≥2 区域）**
+  独立部署 `iroh-relay`，TLS/ACME，认证只允许白名单 EndpointId；关闭公网 n0 relay 后 edge 仍能注册并承载流量。
+  代码侧入口已完成：`relay-urls:` / `MEOW_IROH_RELAY_URLS` / `--relay-url`；服务端部署与断网验证待真机阶段。
+
+- [ ] **UP-03 wss 回退**
+  在 UDP 443 被阻断的网络下，edge 仍能经 wss 连上 gateway 并跑通一条 SOCKS5 流量。
+  `wss://` URL 已被配置入口接受；阻断场景待真机验证。
+
+## C. 认证与身份
+
+- [x] **SEC-01 edge token 认证与撤销**
+  每 edge 独立 token，sha256 存储、constant-time 比对、HELLO 携带；revoke 后新连接被拒；token 不进日志。valid/bad/legacy 三态 e2e 已通过。
+
+- [x] **SEC-02 客户端 credential 加固**
+  argon2id hash、认证失败限速与临时封禁、源 CIDR allow-list 在 SOCKS5/HTTP 入口生效；配置测试与 `hash-password` CLI 已验证。
+
+## D. 审计与计量
+
+- [ ] **OBS-01 数据面审计日志（请求级）**
+  每请求 append-only 记录 `(credential, trace_id, edge, target, bytes, result, timestamp)`；订阅 URL / token 脱敏。
+  审计 ring + `GET /api/iroh/audit` 与 e2e 已实现；`trace_id`/`bytes` 字段与脱敏审查待补。
+
+- [ ] **OBS-02 计量与配额**
+  按 credential 汇总 bytes in/out，可导出作为配额/计费依据。
+  计数与 `GET /api/iroh/meters` 已实现；配额判定/导出待定。
+
+## E. 告警与出口漂移治理
+
+- [ ] **OBS-03 出口漂移与重复出口治理**
+  edge 周期性重探 egress IP；变化时记录 `duplicate_of`、失效旧 IP 的 sticky binding 并告警。
+  HELLO 观察 + 漂移/重复检测 + `GET /api/iroh/egress` 已实现；周期重探与 binding 失效待补。
+
+- [ ] **OBS-04 告警体系**
+  edge 离线、出口漂移、duplicate exit 峰值、relay 比例高、sticky 失败、auth 封禁均可触发告警。
+  前三类 + breaker open 已实现并有 `GET /api/iroh/alerts`；其余告警待补。
+
+## F. 路由与协议完整性
+
+- [x] **ROUTE-01 写 / 失效 REST 端点**
+  准入列表可增删（解决 config reload 不 evict 已移除 edge）、sticky 绑定可失效、可 KICK edge；四个端点已由 meow-api 测试覆盖。
+
+- [x] **ROUTE-02 严格 sticky 模式**
+  可配置绑定 edge 失败时返回 502 而非换边；`sticky-strict: true` 已由 e2e 覆盖。
+
+## G. 文档同步
+
+- [x] **ROUTE-03 文档同步**
+  `crates/meow-iroh/README.md` 约束段已更新为「已实现」并指向本清单。
+
+---
+
+## 验收顺序
+
+SEC-01/02 → UP-01/02/03 → OBS-01/02/03/04 → UP-04 → ROUTE-01/02 → ROUTE-03
+
+前 5 项完成后即可内部灰度；全部 13 项完成是数据面发布闸门。

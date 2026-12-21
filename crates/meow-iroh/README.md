@@ -138,6 +138,7 @@ proxy-groups:
     type: residential-pool
     targeting: true        # default true — fail-closed geo filtering
     sticky-ttl: 600        # seconds, sliding; 0 disables stickiness
+    sticky-strict: true    # fail closed if a bound edge dies (default false)
     retry-max: 2           # try up to 2 edges per non-sticky dial (default 1)
     cb-failure-threshold: 3  # dial failures before an edge's circuit opens (0 = off)
     cb-cooldown-secs: 30   # seconds before a half-open probe is allowed
@@ -219,13 +220,17 @@ the target, so the destination always sees an edge's address.
 
 ### 4. REST diagnostics (`default`/`full` builds)
 
-A gateway built with the default or `full` feature set serves two read-only
+A gateway built with the default or `full` feature set serves read-only
 diagnostics on the normal `external-controller` (same Bearer secret / CORS as
 every other API route):
 
 ```bash
 curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/edges
 curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/sticky
+curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/audit
+curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/meters
+curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/egress
+curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/alerts
 ```
 
 - `GET /api/iroh/edges` — gateway EndpointId, admission mode, configured
@@ -234,11 +239,31 @@ curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/sticky
   false` means no gateway is configured in this process (no `type: iroh` proxy
   was parsed).
 - `GET /api/iroh/sticky` — every live `residential-pool`'s `targeting`, TTL,
-  and `(credential, session) → edge` bindings with `expires_in_ms`. The view
-  is built from the tunnel's current route table, so a config reload removes
-  stale pools automatically.
+  `retry_max`, `sticky_strict`, `(credential, session) → edge` bindings with
+  `expires_in_ms`, and per-edge breaker state. Built from the tunnel's current
+  route table, so a config reload removes stale pools automatically.
+- `GET /api/iroh/audit` — bounded ring of recent dial attempts: timestamp,
+  credential, session, target, selected edge, outcome, and error class (never
+  a password, token, or payload).
+- `GET /api/iroh/meters` — per-credential `requests`, `bytes_out`, `bytes_in`.
+- `GET /api/iroh/egress` — each edge's self-observed public IP, observation and
+  change timestamps, drift count, and other edges sharing the same IP.
+- `GET /api/iroh/alerts` — bounded alert log: `edge_offline`, `exit_drift`,
+  `duplicate_exit`, `breaker_open`, `high_relay_ratio`.
 
-Both are pure snapshots: they never refresh a sliding TTL or re-pick an edge.
+The GET views are pure snapshots: they never refresh a sliding TTL or re-pick
+an edge. ROUTE-01 adds write endpoints (all inheriting the controller's Bearer
+policy; none persist to the config file — a restart falls back to YAML):
+
+```bash
+curl -X POST -H "Authorization: Bearer $SECRET" -H 'Content-Type: application/json' \
+  -d '{"endpoint_id":"<full-id>","label":"edge-la","token":"<secret>"}' \
+  http://127.0.0.1:9090/api/iroh/edges/allow
+curl -X POST -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/edges/<full-id>/kick
+curl -X DELETE -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/edges/<full-id>
+curl -X DELETE -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/sticky/residential/acme/s123
+```
+
 Builds without the `iroh` feature do not register these routes (404).
 
 ### 5. Self-hosted relay / wss fallback (UP-02/UP-03)
@@ -293,6 +318,11 @@ cargo test -p meow-iroh
 - `tests/e2e_pool_phase2.rs` — Phase 2: three tagged edges; `residential-pool`
   picks by username targeting, carries a real tunnel through the selected edge,
   keeps sticky sessions on one edge, and fails closed on an unmatched region.
+- `tests/e2e_pool_phase3.rs` — Phase 3: transparent retry, per-edge circuit
+  breaker, and strict sticky fail-closed under injected failures.
+- `tests/e2e_token_auth.rs` — SEC-01: valid/bad/legacy token admission.
+- `tests/e2e_observability.rs` — OBS-01/02: a real pool dial writes an audit
+  event and increments the per-credential byte/request meters.
 
 All are fully offline: relay-disabled endpoints over loopback UDP, a local
 echo server as the target, and injected static probe values.
@@ -307,14 +337,18 @@ cargo test -p meow-api --features iroh --lib iroh::tests
 
 - **UDP is unsupported** in v1 (`dial_udp` returns a typed error); DNS should
   be handled specially. Full UDP ASSOCIATE is a later phase.
-- **Sticky on bound-edge loss**: if the edge a session is pinned to goes
-  offline, the pool drops that binding and re-picks (availability first). Spec
-  §6.2's stricter "fail with 502 rather than move the session" mode is a Phase 3
-  option.
-- **Not yet implemented** (spec §9 Phase 3): self-hosted authenticated relays,
-  auditing/metering/retry/circuit-breaker, and drift & exit-change alerts.
-  Read-only REST exposure of the edge registry and sticky table is implemented
-  (`/api/iroh/edges`, `/api/iroh/sticky`); write/invalidation endpoints are not.
+- **Sticky on bound-edge loss**: by default the pool drops a dead binding and
+  re-picks (availability first). Set `sticky-strict: true` on the
+  `residential-pool` group to fail closed instead — the session stays pinned
+  to its edge and a dial on a dead/failing edge returns an error rather than
+  moving the session to a different exit IP (spec §6.2).
+- **Implemented** (spec §9 Phase 3): retry + per-edge circuit breaker, edge
+  token admission (SEC-01), client credential hardening (SEC-02), strict
+  sticky (ROUTE-02), read + write REST endpoints (ROUTE-01), auditing/metering,
+  drift/duplicate-exit detection, alert log, and relay/wss configuration
+  entries (UP-02/03). Still pending: deploying an authenticated relay server
+  and its WebSocket front, and the real-node/long-run validation — see
+  `docs/specs/launch-readiness-checklist.md`.
 - **Allow-list semantics**: the admission set is process-global and grows as
   configs are parsed; a config reload that removes an edge does not evict its
   id from the in-memory list (restart the gateway to shrink it). Repeated ids

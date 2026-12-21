@@ -1,0 +1,85 @@
+# 上线前置清单（Launch readiness checklist）
+
+Status: 汇总清单，2026-12-21
+来源：`residential-edge-pool.md` §9 Phase 3 的 P0 缺口 + `cluster-control-plane.md` §11 的 P2 管控面。
+
+范围说明：
+
+- 本清单 = **P0（数据面上线必须）+ P2（管控面上线必须）**，按依赖与主题重排为一份，而非两段拼接。
+- **P1 不在本清单内**：least-inflight/weighted/fastest 调度、UDP ASSOCIATE、edge 安装包产品化、多 gateway HA、trace_id/TSDB 指标，属于上线后规模化迭代。
+- 每项均已落地的能力不列入；状态统一为待办，完成一项勾选一项。
+
+---
+
+## 一、部署与网络就绪（数据面）
+
+- [ ] **UP-01 真实住宅 PC 真机验证**
+  验收：≥2 台不同家庭的住宅 PC 跑 `meow iroh-edge`，gateway 配置其完整 EndpointId；curl 经 SOCKS5 的出口 IP == edge 本机 egress 探测 IP；覆盖重启后 id 稳定、断线重连、无需端口转发。当前只有模拟 edge + N0 relay 验证。
+- [ ] **UP-02 自建认证 relay（≥2 区域）**
+  验收：独立部署 `iroh-relay`，TLS/ACME，认证只允许白名单 EndpointId；关闭公网 n0 relay 后 edge 仍能注册并承载流量（spec §4/§11）。
+  进展：客户端配置入口已实现（`relay-urls:` / `MEOW_IROH_RELAY_URLS` / `--relay-url`，非空即切 `RelayMode::custom`）；relay 服务端部署与端到端断网验证仍待真机阶段。
+- [ ] **UP-03 wss 回退**
+  验收：在 UDP 443 被阻断的网络下，edge 仍能经 wss 连上 gateway 并跑通一条 SOCKS5 流量（spec §4/§11）。
+  进展：`wss://` URL 已被配置入口接受并由 iroh 规范化为 `https://` 握手签名；UDP 443 阻断场景仍待真机验证。
+- [ ] **UP-04 长稳与并发验证**
+  验收：N edge × M 并发连接持续运行，无连接泄漏、无串线、出口 IP 与目标一致；覆盖 circuit open/half-open 恢复期。
+
+## 二、安全、准入与身份
+
+- [x] **SEC-01 edge token 认证与撤销**
+  验收：每 edge 独立 token，sha256 存储、constant-time 比对、HELLO 携带；revoke 后新连接被拒；token 不进日志。已由 `e2e_token_auth.rs` 覆盖 valid/bad/legacy 三态（spec §5）。
+- [x] **SEC-02 客户端 credential 加固**
+  验收：argon2id hash、认证失败限速与临时封禁、源 CIDR allow-list 在 SOCKS5/HTTP 入口生效（spec §6.1）；配置测试与 `hash-password` CLI 已验证。
+- [ ] **SEC-03 管控面 RBAC**
+  验收：viewer / operator / admin 三角色；所有变更操作要求 operator+ 并写入审计（cluster §8）。
+- [ ] **SEC-04 传输加密**
+  验收：管理 UI 与 direct-mode API 走 HTTPS；agent ↔ 控制面走 mTLS（cluster §8）。
+
+## 三、可观测、审计、计量与合规
+
+- [ ] **OBS-01 数据面审计日志（请求级）**
+  验收：每请求 append-only 记录 `(credential, trace_id, edge, target, bytes, result, timestamp)`；订阅 URL / token 脱敏（spec §8/§10）。
+  进展：审计 ring + `GET /api/iroh/audit` 与 e2e 已实现；`trace_id`/`bytes` 字段和端到端脱敏审查仍待补。
+- [ ] **OBS-02 计量与配额**
+  验收：按 credential 汇总 bytes in/out，可导出作为配额/计费依据（spec §8）。
+  进展：per-credential 请求/字节计数 + `GET /api/iroh/meters` 与 e2e 已实现；配额判定与导出格式待定。
+- [ ] **OBS-03 出口漂移与重复出口治理**
+  验收：edge 周期性重探 egress IP；变化时记录 `duplicate_of`、失效旧 IP 的 sticky binding 并告警（spec §6.3/§11）。
+  进展：HELLO 时观察 egress、漂移/重复出口检测 + `GET /api/iroh/egress` 已实现；周期性主动重探与失效旧 IP binding 待补。
+- [ ] **OBS-04 告警体系**
+  验收：edge 离线、出口漂移、duplicate exit 峰值、relay 比例高、sticky 失败、auth 封禁均可触发告警（spec §8）。
+  进展：edge 离线 / exit drift / duplicate exit / breaker open 告警与 `GET /api/iroh/alerts` 已实现；relay 比例、sticky 失败、auth 封禁告警待补。
+- [ ] **OBS-05 管控面 drift 与聚合监控**
+  验收：周期性 `GET /configs` 比对检测 drift（只报不覆盖）；canary 失败告警；fleet 流量/健康聚合基于 `/statistics` + `/traffic`（不依赖 501 的 `/metrics`）；时序数据留存（cluster §7/§11）。
+- [ ] **OBS-06 合规收口**
+  验收：edge 所有者显式授权流程；ISP 与目标站 ToS 评估；日志最小化；密钥不写入配置、不进日志（spec §10）。
+
+## 四、数据面路由与协议完整
+
+- [x] **ROUTE-01 写 / 失效 REST 端点**
+  验收：准入列表可增删（解决 config reload 不 evict 已移除 edge）、sticky 绑定可失效、可 KICK edge；四个端点已由 meow-api 测试覆盖。
+- [x] **ROUTE-02 严格 sticky 模式**
+  验收：可配置绑定 edge 失败时返回 502 而非换边；`sticky-strict: true` 已由 `strict_sticky_keeps_binding_after_failure` 覆盖（spec §6.2）。
+- [x] **ROUTE-03 文档同步**
+  验收：`crates/meow-iroh/README.md` 约束段已改为「已实现」并指向本清单。
+
+## 五、集群管控面
+
+- [ ] **CP-01 实例注册与健康**
+  验收：instance registry；`unknown → online → degraded → offline` 状态机；心跳 TTL；direct 与 agent 双模式（cluster §3/§4）。
+- [ ] **CP-02 配置中心**
+  验收：模板 + 变量渲染 + 内容 hash 版本 + diff + canary(1 实例) + 一键 rollback；`PUT /configs` 是冷重载，需按实例排队与维护窗口（cluster §5）。
+- [ ] **CP-03 批量操作引擎**
+  验收：`(action, target group, payload, concurrency, stop-on-error)` 扇出，逐实例 ok/error 结果，不假设跨实例原子性（cluster §6）。
+- [ ] **CP-04 agent 模式**
+  验收：mTLS 长连接，heartbeat / command / metrics 三通道；密钥留在本机；NAT 后实例可注册并接受命令（cluster §3.2）。
+
+---
+
+## 六、上线顺序建议
+
+1. **数据面可信**：SEC-01/02 → UP-01/02/03/04 → OBS-01/02/03/04 → ROUTE-01/02 → ROUTE-03
+2. **管控面补齐**：SEC-04 → CP-01 → CP-02 → CP-03 → CP-04 → SEC-03 → OBS-05
+3. **合规收口**：OBS-06 → 全量勾验
+
+内部灰度可在第 1 步完成后启动；对外商业化需第 1、2 步全部完成；第 3 步是发布闸门。

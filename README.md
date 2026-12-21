@@ -212,7 +212,15 @@ Built-in web UI served at `http://<api-addr>/ui` with:
 | `/api/proxy-groups/{name}` | PUT/DELETE | Update or delete proxy group |
 | `/api/proxy-groups/{name}/select` | PUT | Switch selector proxy |
 | `/api/iroh/edges` | GET | iroh gateway + live edge registry snapshot (default/full; not in `minimal`) |
-| `/api/iroh/sticky` | GET | Live `residential-pool` sticky bindings with remaining TTL (default/full; not in `minimal`) |
+| `/api/iroh/edges/allow` | POST | Admit an edge id at runtime (body: `endpoint_id`, optional `label`/`token`) |
+| `/api/iroh/edges/{id}/kick` | POST | Close a live edge connection (it may reconnect) |
+| `/api/iroh/edges/{id}` | DELETE | Revoke an edge's admission and close its connection |
+| `/api/iroh/sticky` | GET | Live `residential-pool` sticky bindings + breaker state (default/full; not in `minimal`) |
+| `/api/iroh/sticky/{group}/{cred}/{session}` | DELETE | Invalidate one sticky binding so the next dial re-picks |
+| `/api/iroh/audit` | GET | Recent dial audit events (credential, target, edge, outcome) |
+| `/api/iroh/meters` | GET | Per-credential request/byte counters |
+| `/api/iroh/egress` | GET | Per-edge self-observed public IP, drift and duplicate-exit data |
+| `/api/iroh/alerts` | GET | Recent operational alerts (offline, exit drift, duplicate exit, breaker) |
 | `/ui` | GET | Web dashboard |
 
 ### Tunnel
