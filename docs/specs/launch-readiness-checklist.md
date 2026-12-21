@@ -72,8 +72,9 @@ Status: 汇总清单，2026-12-21
 - [x] **CP-02 配置中心**
   验收：模板 + 变量渲染 + 内容 hash 版本 + diff + canary(1 实例) + 一键 rollback；`PUT /configs` 是冷重载，需按实例排队与维护窗口（cluster §5）。
   实现：`meow-control-plane` 的 `config`（模板/变量渲染 fail-closed/content-hash 版本/LCS diff）+ `rollout`（Actuator 抽象、canary→observe→full 状态机、last-known-good rollback、per-instance 串行队列、UTC 维护窗口）+ `server`（`/api/v1/templates` 保存/渲染/版本、`/api/v1/rollouts` 启动/进度/回滚）。实际下发经 `Actuator` trait 抽象，默认 `RecordingActuator` 便于真机延后；真实 `PUT /configs` 下发属后续接线。
-- [ ] **CP-03 批量操作引擎**
+- [x] **CP-03 批量操作引擎**
   验收：`(action, target group, payload, concurrency, stop-on-error)` 扇出，逐实例 ok/error 结果，不假设跨实例原子性（cluster §6）。
+  实现：`meow-control-plane` 的 `operation`（9 种 action + kernel endpoint 映射、tokio Semaphore 有界并发扇出、stop-on-error 不取消在途实例、逐实例 ok/error + message、peak_concurrency 可观测）+ `server`（`POST/GET /api/v1/operations`、`GET /{id}`，operator 触发、viewer 读，payload 脱敏审计）。下发经 `OperationActuator` 抽象，默认 `RecordingOperationActuator` 便于真机延后；真实 REST 下发属后续接线。
 - [ ] **CP-04 agent 模式**
   验收：mTLS 长连接，heartbeat / command / metrics 三通道；密钥留在本机；NAT 后实例可注册并接受命令（cluster §3.2）。
 
