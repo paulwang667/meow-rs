@@ -75,8 +75,9 @@ Status: 汇总清单，2026-12-21
 - [x] **CP-03 批量操作引擎**
   验收：`(action, target group, payload, concurrency, stop-on-error)` 扇出，逐实例 ok/error 结果，不假设跨实例原子性（cluster §6）。
   实现：`meow-control-plane` 的 `operation`（9 种 action + kernel endpoint 映射、tokio Semaphore 有界并发扇出、stop-on-error 不取消在途实例、逐实例 ok/error + message、peak_concurrency 可观测）+ `server`（`POST/GET /api/v1/operations`、`GET /{id}`，operator 触发、viewer 读，payload 脱敏审计）。下发经 `OperationActuator` 抽象，默认 `RecordingOperationActuator` 便于真机延后；真实 REST 下发属后续接线。
-- [ ] **CP-04 agent 模式**
+- [x] **CP-04 agent 模式**
   验收：mTLS 长连接，heartbeat / command / metrics 三通道；密钥留在本机；NAT 后实例可注册并接受命令（cluster §3.2）。
+  实现：`meow-control-plane` 的 `agent`（单条外连多路复用 hello/heartbeat/command/metrics，`request_id` 关联命令响应，controller secret 仅在 agent 侧经 `CommandExecutor` 本机使用、协议帧无 secret 字段，`AgentHub` 注册会话并把心跳喂入 CP-01 状态机）+ `server`（`GET /api/v1/agents` + 心跳/指标快照、`POST /{id}/command`，operator 触发、viewer 读、payload 脱敏审计）。`AgentLink` 抽象传输，`duplex` 提供进程内 e2e；`TlsConfig` 承载 mTLS 材料，真实 TLS socket / HTTPS 属 SEC-04 且随真机验证延后。
 
 ---
 
