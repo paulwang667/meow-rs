@@ -268,6 +268,19 @@ impl ResidentialPoolGroup {
         obs.meter(&credential)
             .requests
             .fetch_add(1, Ordering::Relaxed);
+        // OBS-04: a sticky-bound edge failing to dial is operator-visible,
+        // whether strict mode pinned it or availability-first cleared it.
+        if outcome == crate::observability::DialOutcome::StickyFailClosed {
+            if let Some(edge) = edge {
+                obs.emit(crate::observability::Alert {
+                    ts_ms: crate::observability::observability_now_ms(),
+                    kind: crate::observability::AlertKind::StickyFailClosed {
+                        edge,
+                        credential: credential.clone(),
+                    },
+                });
+            }
+        }
         obs.record_audit(crate::observability::AuditEvent {
             ts_ms: crate::observability::observability_now_ms(),
             credential,

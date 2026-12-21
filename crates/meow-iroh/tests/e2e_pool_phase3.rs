@@ -371,6 +371,18 @@ async fn strict_sticky_keeps_binding_after_failure() {
     // The dial fails because the bound edge refuses OPEN.
     assert!(group.dial_tcp(&m).await.is_err());
 
+    // OBS-04: the strict fail-closed dial raises an operator-visible alert
+    // carrying the affected edge and credential (never a token/payload).
+    let alerts = meow_iroh::observability().alert_snapshot();
+    assert!(
+        alerts.iter().any(|a| matches!(
+            &a.kind,
+            meow_iroh::AlertKind::StickyFailClosed { credential, .. }
+                if credential == "tenant"
+        )),
+        "strict sticky failure must emit a StickyFailClosed alert"
+    );
+
     // Strict mode retains the binding: a subsequent unwrap_proxy must still
     // resolve to the SAME edge, not re-pick to b-good.
     let rebound = group

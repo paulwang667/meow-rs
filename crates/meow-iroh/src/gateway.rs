@@ -347,7 +347,7 @@ impl IrohGateway {
                                 }
                             },
                             Err(e) => {
-                                debug!(peer = %id.fmt_short(), "iroh: no control stream: {e}")
+                                debug!(peer = %id.fmt_short(), "iroh: no control stream: {e}");
                             }
                         }
                     });

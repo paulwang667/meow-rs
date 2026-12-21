@@ -128,6 +128,13 @@ pub enum AlertKind {
     BreakerOpen { edge: EndpointId },
     /// The relay-fallback ratio for an edge crossed a threshold.
     HighRelayRatio { edge: EndpointId, ratio: f64 },
+    /// A sticky-bound edge failed to dial. In strict mode the session stays
+    /// pinned (fail-closed); in availability-first mode the binding is cleared
+    /// for a later re-pick. Either way an operator should see it.
+    StickyFailClosed {
+        edge: EndpointId,
+        credential: String,
+    },
 }
 
 /// One alert event.
@@ -395,5 +402,28 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(obs_a.duplicate_of, vec![b]);
+    }
+
+    #[test]
+    fn sticky_fail_closed_alert_reaches_log_and_subscribers() {
+        let obs = Observability::default();
+        let mut rx = obs.subscribe_alerts();
+        let e = edge(4);
+        obs.emit(Alert {
+            ts_ms: now_ms(),
+            kind: AlertKind::StickyFailClosed {
+                edge: e,
+                credential: "tenant".into(),
+            },
+        });
+        let live = rx.try_recv().expect("subscriber got the alert");
+        assert!(matches!(live.kind, AlertKind::StickyFailClosed { .. }));
+        let snapshot = obs.alert_snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert!(matches!(
+            &snapshot[0].kind,
+            AlertKind::StickyFailClosed { edge, credential }
+                if *edge == e && credential == "tenant"
+        ));
     }
 }

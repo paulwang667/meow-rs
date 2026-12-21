@@ -320,6 +320,11 @@ fn alert_kind_json(kind: &meow_iroh::AlertKind) -> serde_json::Value {
         HighRelayRatio { edge, ratio } => serde_json::json!({
             "kind": "high_relay_ratio", "edge": edge.to_string(), "ratio": ratio
         }),
+        StickyFailClosed { edge, credential } => serde_json::json!({
+            "kind": "sticky_fail_closed",
+            "edge": edge.to_string(),
+            "credential": credential
+        }),
     }
 }
 
