@@ -453,9 +453,25 @@ async fn start_rollout(
         .map(|i| i.id)
         .collect();
 
-    let result = state
-        .rollout
-        .start(&version, &group, strategy, targets, now_ms());
+    // The actuator may perform blocking HTTP I/O (HttpActuator). Run the
+    // synchronous rollout on a blocking worker so a slow instance cannot
+    // stall a tokio worker. RecordingActuator tests are unaffected — they
+    // simply resolve on the pool as well.
+    let engine = Arc::clone(&state.rollout);
+    let version_for_rollout = version.clone();
+    let group_for_rollout = group.clone();
+    let started_at = now_ms();
+    let result = tokio::task::spawn_blocking(move || {
+        engine.start(
+            &version_for_rollout,
+            &group_for_rollout,
+            strategy,
+            targets,
+            started_at,
+        )
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "rollout task failed"))?;
     match result {
         Ok(rollout) => {
             // OBS-05: a canary failure raises an alert. The rollout result is
@@ -548,7 +564,12 @@ async fn rollback_rollout(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require(&actor, Role::Operator)?;
-    match state.rollout.rollback(&id, now_ms()) {
+    let engine = Arc::clone(&state.rollout);
+    let rollback_id = id.clone();
+    let result = tokio::task::spawn_blocking(move || engine.rollback(&rollback_id, now_ms()))
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "rollback task failed"))?;
+    match result {
         Ok(rollout) => {
             audit_ok(&state, &actor.id, "config.rollout.rollback", &id, None);
             Ok(Json(serde_json::to_value(rollout).unwrap()))
