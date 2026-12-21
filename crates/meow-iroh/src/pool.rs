@@ -29,7 +29,7 @@ use async_trait::async_trait;
 use iroh::EndpointId;
 use meow_common::{
     AdapterType, DelayHistory, GroupDisplay, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn,
-    ProxyHealth, ProxyPacketConn, Result,
+    ProxyHealth, ProxyPacketConn, Result, TrafficFlow,
 };
 use smol_str::SmolStr;
 
@@ -249,8 +249,11 @@ impl ResidentialPoolGroup {
         }
     }
 
-    /// OBS-01/02: append one audit event and bump the credential's request
-    /// counter. `error` carries only an error class, never a token/payload.
+    /// OBS-01/02: append one audit event, bump the credential's request
+    /// counter, and return the per-request byte flow to stamp on the tunnel.
+    /// `error` carries only an error class, never a token/payload. The caller
+    /// attaches the returned flow to a successful conn via
+    /// [`ProxyConn::set_traffic_flow`]; failed dials simply drop it (bytes=0).
     fn audit(
         &self,
         targeting: &Targeting,
@@ -258,7 +261,7 @@ impl ResidentialPoolGroup {
         edge: Option<EndpointId>,
         outcome: crate::observability::DialOutcome,
         error: Option<String>,
-    ) {
+    ) -> Arc<TrafficFlow> {
         let obs = crate::observability::observability();
         let credential = if targeting.credential.is_empty() {
             "anonymous".to_owned()
@@ -281,15 +284,21 @@ impl ResidentialPoolGroup {
                 });
             }
         }
+        // OBS-01: one process-unique trace id per dial; the shared flow lets
+        // the audit REST view report live byte totals for the whole tunnel.
+        let flow = Arc::new(TrafficFlow::default());
         obs.record_audit(crate::observability::AuditEvent {
             ts_ms: crate::observability::observability_now_ms(),
+            trace_id: crate::observability::new_trace_id(),
             credential,
             session: targeting.session.as_ref().map(ToString::to_string),
             target: format!("{}:{}", metadata.host, metadata.dst_port),
             edge,
             outcome,
             error,
+            flow: Arc::clone(&flow),
         });
+        flow
     }
 
     /// Validate at config-load time that every member carries tags when
@@ -347,13 +356,14 @@ impl ProxyAdapter for ResidentialPoolGroup {
                             }
                             self.breaker.record_success(&bound);
                             self.health().set_alive(true);
-                            self.audit(
+                            let flow = self.audit(
                                 &targeting,
                                 metadata,
                                 Some(bound),
                                 crate::observability::DialOutcome::Established,
                                 None,
                             );
+                            conn.set_traffic_flow(flow);
                             Ok(conn)
                         }
                         Err(e) => {
@@ -441,13 +451,14 @@ impl ProxyAdapter for ResidentialPoolGroup {
                     }
                     self.breaker.record_success(&id);
                     self.health().set_alive(true);
-                    self.audit(
+                    let flow = self.audit(
                         &targeting,
                         metadata,
                         Some(id),
                         crate::observability::DialOutcome::Established,
                         None,
                     );
+                    conn.set_traffic_flow(flow);
                     return Ok(conn);
                 }
                 Err(e) => {

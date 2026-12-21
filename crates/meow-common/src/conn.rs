@@ -2,6 +2,7 @@ use crate::error::Result;
 use bytes::{Bytes, BytesMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -54,6 +55,37 @@ pub trait WriteBytes: Unpin {
     }
 }
 
+/// Per-request byte counters shared between an audit record and the live
+/// tunnel it describes. The audit record keeps an `Arc` and snapshots the
+/// current values when the REST view is read; the connection adds to the
+/// same counters on every read/write. This keeps the audit ring append-only
+/// (no back-fill on tunnel close) while still reporting final byte totals.
+#[derive(Debug, Default)]
+pub struct TrafficFlow {
+    pub bytes_out: AtomicU64,
+    pub bytes_in: AtomicU64,
+}
+
+impl TrafficFlow {
+    /// Add bytes flowing gateway → edge (upload) / edge → gateway (download).
+    pub fn add_io(&self, bytes_out: usize, bytes_in: usize) {
+        if bytes_out > 0 {
+            self.bytes_out
+                .fetch_add(bytes_out as u64, Ordering::Relaxed);
+        }
+        if bytes_in > 0 {
+            self.bytes_in.fetch_add(bytes_in as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn totals(&self) -> (u64, u64) {
+        (
+            self.bytes_out.load(Ordering::Relaxed),
+            self.bytes_in.load(Ordering::Relaxed),
+        )
+    }
+}
+
 pub trait ProxyConn: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     fn remote_destination(&self) -> String {
         String::new()
@@ -62,6 +94,11 @@ pub trait ProxyConn: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     /// Associate a credential with this connection for byte metering.
     /// Implementations that do not meter traffic keep the default no-op.
     fn set_credential(&mut self, _credential: &str) {}
+
+    /// OBS-01: attach a per-request [`TrafficFlow`] so the audit entry for
+    /// this dial can report live byte totals without back-filling the ring.
+    /// Implementations that do not audit traffic keep the default no-op.
+    fn set_traffic_flow(&mut self, _flow: Arc<TrafficFlow>) {}
 
     /// The kernel TCP socket this connection reads and writes byte for
     /// byte, if there is one. The relay then moves bulk traffic with
@@ -96,6 +133,18 @@ impl<T: ProxyConn + ?Sized> ProxyConn for Box<T> {
 
     fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
         (**self).write_bytes()
+    }
+
+    // Forward the metering/audit hooks to the inner conn. Without these,
+    // calling them on a `Box<dyn ProxyConn>` silently hits the trait defaults
+    // (no-op) instead of the concrete implementation — e.g. the residential
+    // pool's per-request audit flow would never be attached.
+    fn set_credential(&mut self, credential: &str) {
+        (**self).set_credential(credential);
+    }
+
+    fn set_traffic_flow(&mut self, flow: Arc<TrafficFlow>) {
+        (**self).set_traffic_flow(flow);
     }
 }
 

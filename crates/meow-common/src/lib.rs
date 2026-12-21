@@ -74,7 +74,7 @@ pub use chain_health::{
     CLOSED_BEFORE_REPLY,
 };
 pub use conn::{
-    PollPacketConn, ProxyConn, ProxyPacketConn, UdpPacket, WriteBytes, WritePermit,
+    PollPacketConn, ProxyConn, ProxyPacketConn, TrafficFlow, UdpPacket, WriteBytes, WritePermit,
     WritePermitBatch, WriteTracker,
 };
 pub use dial::{with_dial_timeout, DIAL_TIMEOUT};

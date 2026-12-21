@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use iroh::endpoint::{RecvStream, SendStream};
-use meow_common::ProxyConn;
+use meow_common::{ProxyConn, TrafficFlow};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// One tunneled TCP session over an iroh bidirectional QUIC stream.
@@ -25,6 +25,9 @@ pub struct IrohStreamConn {
     /// OBS-02: optional per-credential meter. The pool stamps it on every
     /// successful dial so byte counters cover the whole tunnel lifetime.
     pub(crate) meter: Option<Arc<crate::observability::MeterCounters>>,
+    /// OBS-01: optional per-request flow shared with the audit record so its
+    /// REST view can report live byte totals without back-filling the ring.
+    pub(crate) flow: Option<Arc<TrafficFlow>>,
 }
 
 impl IrohStreamConn {
@@ -34,11 +37,17 @@ impl IrohStreamConn {
             recv,
             remote,
             meter: None,
+            flow: None,
         }
     }
 
     pub fn with_meter(mut self, meter: Arc<crate::observability::MeterCounters>) -> Self {
         self.meter = Some(meter);
+        self
+    }
+
+    pub fn with_flow(mut self, flow: Arc<TrafficFlow>) -> Self {
+        self.flow = Some(flow);
         self
     }
 }
@@ -55,6 +64,9 @@ impl AsyncRead for IrohStreamConn {
             let n = buf.filled().len().saturating_sub(before);
             if let Some(meter) = &self.meter {
                 meter.add_io(0, n);
+            }
+            if let Some(flow) = &self.flow {
+                flow.add_io(0, n);
             }
         }
         poll
@@ -73,6 +85,9 @@ impl AsyncWrite for IrohStreamConn {
         if let Poll::Ready(Ok(n)) = &poll {
             if let Some(meter) = &self.meter {
                 meter.add_io(*n, 0);
+            }
+            if let Some(flow) = &self.flow {
+                flow.add_io(*n, 0);
             }
         }
         poll
@@ -96,5 +111,9 @@ impl ProxyConn for IrohStreamConn {
 
     fn set_credential(&mut self, credential: &str) {
         self.meter = Some(crate::observability::observability().meter(credential));
+    }
+
+    fn set_traffic_flow(&mut self, flow: Arc<TrafficFlow>) {
+        self.flow = Some(flow);
     }
 }

@@ -192,12 +192,15 @@ pub async fn get_sticky(State(state): State<Arc<AppState>>) -> Json<StickyRespon
 #[derive(Debug, Serialize)]
 pub struct AuditEventState {
     pub ts_ms: u64,
+    pub trace_id: String,
     pub credential: String,
     pub session: Option<String>,
     pub target: String,
     pub edge: Option<String>,
     pub outcome: &'static str,
     pub error: Option<String>,
+    pub bytes_out: u64,
+    pub bytes_in: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -212,12 +215,15 @@ pub async fn get_audit(State(_state): State<Arc<AppState>>) -> Json<AuditRespons
         .into_iter()
         .map(|e| AuditEventState {
             ts_ms: e.ts_ms,
+            trace_id: e.trace_id,
             credential: e.credential,
             session: e.session,
             target: e.target,
             edge: e.edge.map(|id| id.to_string()),
             outcome: e.outcome.as_str(),
             error: e.error,
+            bytes_out: e.bytes_out,
+            bytes_in: e.bytes_in,
         })
         .collect();
     Json(AuditResponse {
@@ -494,7 +500,7 @@ mod tests {
     use axum::http::StatusCode;
     use dashmap::DashMap;
     use http_body_util::BodyExt;
-    use meow_common::DnsMode;
+    use meow_common::{DnsMode, TrafficFlow};
     use parking_lot::RwLock;
     use smol_str::SmolStr;
     use tokio::sync::broadcast;
@@ -640,12 +646,14 @@ mod tests {
         let marker = "obs-rest-marker";
         obs.record_audit(AuditEvent {
             ts_ms: 1,
+            trace_id: "test-1".into(),
             credential: marker.into(),
             session: Some("s1".into()),
             target: "example.com:443".into(),
             edge: None,
             outcome: DialOutcome::Established,
             error: None,
+            flow: Arc::new(TrafficFlow::default()),
         });
         obs.meter(marker).requests.fetch_add(1, Ordering::Relaxed);
         obs.meter(marker).bytes_out.fetch_add(12, Ordering::Relaxed);
@@ -666,7 +674,11 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .any(|e| e["credential"] == marker && e["outcome"] == "established"));
+            .any(|e| e["credential"] == marker
+                && e["outcome"] == "established"
+                && e["trace_id"] == "test-1"
+                && e["bytes_out"] == 0
+                && e["bytes_in"] == 0));
 
         let meters = get_json(&state, "/api/iroh/meters").await;
         assert_eq!(meters["enabled"], true);

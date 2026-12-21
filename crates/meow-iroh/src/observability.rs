@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use meow_common::TrafficFlow;
+
 use dashmap::DashMap;
 use iroh::EndpointId;
 use tokio::sync::broadcast;
@@ -55,6 +57,9 @@ impl DialOutcome {
 pub struct AuditEvent {
     /// Unix milliseconds when the dial was attempted.
     pub ts_ms: u64,
+    /// Process-unique id correlating this audit record with the live tunnel's
+    /// byte counters. Format `{boot_ms:hex}-{seq:hex}`.
+    pub trace_id: String,
     /// Credential username (targeting/session suffix stripped).
     pub credential: String,
     /// Sticky session id, when present.
@@ -66,6 +71,45 @@ pub struct AuditEvent {
     pub outcome: DialOutcome,
     /// Human-readable error class (no secrets), if failed.
     pub error: Option<String>,
+    /// Live byte counters for this dial. Shared with the tunnel so the REST
+    /// snapshot reports final totals without mutating the append-only ring.
+    pub flow: Arc<TrafficFlow>,
+}
+
+/// An audit record with the live byte counters materialized into plain
+/// fields. This is the REST-facing shape; the ring itself keeps the `Arc`
+/// so totals stay current for the whole tunnel lifetime.
+#[derive(Debug, Clone)]
+pub struct AuditView {
+    pub ts_ms: u64,
+    pub trace_id: String,
+    pub credential: String,
+    pub session: Option<String>,
+    pub target: String,
+    pub edge: Option<EndpointId>,
+    pub outcome: DialOutcome,
+    pub error: Option<String>,
+    pub bytes_out: u64,
+    pub bytes_in: u64,
+}
+
+impl AuditEvent {
+    /// Materialize the current byte totals into a REST-facing view.
+    pub fn view(&self) -> AuditView {
+        let (bytes_out, bytes_in) = self.flow.totals();
+        AuditView {
+            ts_ms: self.ts_ms,
+            trace_id: self.trace_id.clone(),
+            credential: self.credential.clone(),
+            session: self.session.clone(),
+            target: self.target.clone(),
+            edge: self.edge,
+            outcome: self.outcome,
+            error: self.error.clone(),
+            bytes_out,
+            bytes_in,
+        }
+    }
 }
 
 /// Per-credential byte counters.
@@ -181,6 +225,19 @@ pub fn observability_now_ms() -> u64 {
     now_ms()
 }
 
+// Process-unique trace id: boot timestamp fixes a stable prefix, the atomic
+// sequence guarantees uniqueness within the process. No new dependency and
+// no coordination across threads is needed.
+static TRACE_BOOT_MS: OnceLock<u64> = OnceLock::new();
+static TRACE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Generate a process-unique trace id of the form `{boot_ms:hex}-{seq:hex}`.
+pub fn new_trace_id() -> String {
+    let boot = *TRACE_BOOT_MS.get_or_init(now_ms);
+    let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{boot:x}-{seq:x}")
+}
+
 impl Observability {
     /// Record one dial attempt in the audit ring.
     pub fn record_audit(&self, event: AuditEvent) {
@@ -191,9 +248,10 @@ impl Observability {
         ring.push(event);
     }
 
-    /// Snapshot of the audit ring, oldest first.
-    pub fn audit_snapshot(&self) -> Vec<AuditEvent> {
-        self.audit.lock().clone()
+    /// Snapshot of the audit ring, oldest first, with live byte totals
+    /// materialized into plain fields.
+    pub fn audit_snapshot(&self) -> Vec<AuditView> {
+        self.audit.lock().iter().map(AuditEvent::view).collect()
     }
 
     /// Fetch (creating if needed) the meter counters for a credential.
@@ -343,12 +401,14 @@ mod tests {
         for i in 0..AUDIT_CAPACITY + 10 {
             obs.record_audit(AuditEvent {
                 ts_ms: i as u64,
+                trace_id: new_trace_id(),
                 credential: format!("u{i}"),
                 session: None,
                 target: "example.com:443".into(),
                 edge: None,
                 outcome: DialOutcome::Established,
                 error: None,
+                flow: Arc::new(TrafficFlow::default()),
             });
         }
         let snap = obs.audit_snapshot();
@@ -358,6 +418,40 @@ mod tests {
             snap.last().unwrap().credential,
             format!("u{}", AUDIT_CAPACITY + 9)
         );
+    }
+
+    #[test]
+    fn audit_view_exposes_trace_id_and_live_bytes() {
+        let obs = Observability::default();
+        let flow = Arc::new(TrafficFlow::default());
+        obs.record_audit(AuditEvent {
+            ts_ms: 7,
+            trace_id: "abc-1".into(),
+            credential: "u".into(),
+            session: None,
+            target: "example.com:443".into(),
+            edge: None,
+            outcome: DialOutcome::Established,
+            error: None,
+            flow: Arc::clone(&flow),
+        });
+        flow.add_io(11, 22);
+        let snap = obs.audit_snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].trace_id, "abc-1");
+        assert_eq!(snap[0].bytes_out, 11);
+        assert_eq!(snap[0].bytes_in, 22);
+        // Bytes are live: a later write is reflected without re-appending.
+        flow.add_io(3, 0);
+        assert_eq!(obs.audit_snapshot()[0].bytes_out, 14);
+    }
+
+    #[test]
+    fn trace_ids_are_process_unique() {
+        let a = super::new_trace_id();
+        let b = super::new_trace_id();
+        assert_ne!(a, b);
+        assert!(a.contains('-') && b.contains('-'));
     }
 
     #[test]

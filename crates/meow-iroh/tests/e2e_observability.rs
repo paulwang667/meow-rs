@@ -158,6 +158,18 @@ async fn pool_dial_records_audit_and_meters_bytes() {
         .expect("audit event recorded");
     assert_eq!(audit.outcome, meow_iroh::DialOutcome::Established);
     assert_eq!(audit.edge, Some(edge_id));
+    // OBS-01: every dial carries a process-unique trace id, and the audit
+    // view reports the tunnel's live byte totals without back-filling.
+    assert!(audit.trace_id.contains('-'), "trace id present");
+    assert_eq!(audit.target, format!("127.0.0.1:{target_port}"));
+    assert!(
+        audit.bytes_out >= payload.len() as u64,
+        "audit view upload bytes counted"
+    );
+    assert!(
+        audit.bytes_in >= payload.len() as u64,
+        "audit view download bytes counted"
+    );
 
     let meter = obs
         .meter_snapshot()
