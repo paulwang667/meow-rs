@@ -3,7 +3,7 @@
 Status: 从 `launch-readiness-checklist.md` 抽出，2026-12-21
 范围：仅 P0 数据面缺口，共 13 项验收标准，按 7 个主题归组。编号与合并清单一致，便于对照。
 
-不含：管控面项（CP-01~04、SEC-03/04、OBS-05）、合规收口（OBS-06）、P1 规模化项。
+不含：管控面项（CP-01~04、SEC-03/04、OBS-05）、合规收口（OBS-06）、可观测增强（OBS-07/08）、P1 规模化项。OBS-06~08 的实现与验收见合并清单 `launch-readiness-checklist.md` 与计划 `obs-06-08-plan.md`。
 
 ---
 

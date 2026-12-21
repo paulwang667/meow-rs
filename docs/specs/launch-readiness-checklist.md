@@ -54,8 +54,15 @@ Status: 汇总清单，2026-12-21
 - [x] **OBS-05 管控面 drift 与聚合监控**
   验收：周期性 `GET /configs` 比对检测 drift（只报不覆盖）；canary 失败告警；fleet 流量/健康聚合基于 `/statistics` + `/traffic`（不依赖 501 的 `/metrics`）；时序数据留存（cluster §7/§11）。
   实现：`meow-control-plane` 的 `observability`（`AlertLog` 有界 append-only + broadcast 订阅，覆盖 instance_offline / drift_detected / canary_failure / node_delay_spike / subscription_expiry；`DriftDetector` 用 `ConfigFetcher` 抽象读回比对、**只报不覆盖**；`FleetAggregator` 有界时序留存 + totals/per_instance，源为 `/statistics`+`/traffic` 样本、不依赖 501 `/metrics`）+ `server`（`GET /api/v1/alerts`、`GET/POST /api/v1/metrics/fleet`、`POST /api/v1/drift/check`、`POST /api/v1/health/sweep`，canary 失败与 offline 在 handler 层注入告警，均写脱敏审计）。59 单测 + 6 e2e 覆盖告警/drift/fleet/审计/RBAC。**遗留**：真实 `/configs` 读回与 agent 指标上报由 `ConfigFetcher`/fleet 端点接线，随真机验证延后；时序留存为内存有界环形缓冲，接 Prometheus/VictoriaMetrics 属部署配置。
-- [ ] **OBS-06 合规收口**
+- [x] **OBS-06 合规收口**
   验收：edge 所有者显式授权流程；ISP 与目标站 ToS 评估；日志最小化；密钥不写入配置、不进日志（spec §10）。
+  实现：新增 `meow-iroh` 的 `compliance` 模块。生产 edge CLI 强制 `--owner-consent`（或 `MEOW_IROH_OWNER_CONSENT`）与 `--accepts-tos`（或 `MEOW_IROH_ACCEPTS_TOS=1`），`edge::run()` 在触碰密钥/网络前 fail-closed；授权只留一条最小化 append-only 审计标记（布尔 + trace_id，不采集身份/位置）。提供 `scan_plaintext_secret`（识别 `$ENV`/`secret:`/`env:`/argon2id/sha256 引用）、`redact_url_userinfo`（去订阅 URL userinfo）、`key_file_is_private`（0600 校验）工具函数与日志最小化不变量测试。库内构建的 edge 将门禁设为 opt-in，e2e 不受影响。**遗留**：ISP/ToS 的法律评估是流程工作，代码只提供声明入口与留痕；配置层静态明文密钥拦截以工具函数提供，未在通用 Clash 配置解析中强制以免误伤。
+- [x] **OBS-07 指标导出与时序留存**（本轮新增，由 OBS-05 遗留扩展）
+  验收：可抓取的指标端点；时序留存明确；接 TSDB 的路径清晰（cluster §11）。
+  实现：数据面 `GET /api/iroh/metrics/prometheus` 暴露 per-credential bytes/requests、配额用量、告警计数、egress 变化、relay 比例；管控面 `GET /api/v1/metrics/prometheus`（viewer 可读）暴露 fleet totals/per-instance 流量与告警计数。均为 Prometheus v0.0.4 纯文本，`text/plain; version=0.0.4`，由纯函数渲染、不阻塞数据路径。凭证哈希为 `cred_<8hex>`、edge/实例 id 缩短或作不透明标签，无 token/用户名/完整 id/配置 hash 泄漏。两端均声明内存有界留存窗口；长期留存明确为用 Prometheus/VictoriaMetrics 抓取该端点（部署配置）。单测 + 两端 e2e 覆盖 content-type、指标行与脱敏。
+- [x] **OBS-08 trace 贯通与日志最小化**（本轮新增，由 OBS-01/05 遗留扩展）
+  验收：告警可回查同一 trace 的审计请求；日志最小化规则统一且有回归断言（spec §8/§10、cluster §7）。
+  实现：数据面 `Alert` 增加可选 `trace_id`；dial 路径的 sticky 失败与配额告警与对应审计共用同一 trace id，其余告警保持无关联；`GET /api/iroh/alerts` 输出 `trace_id`。新增 `Alert::new`/`with_trace` 辅助。日志最小化不变量测试一次性钉死凭证/IP（`/24`、`/64` 掩码）/URL userinfo/明文密钥规则。管控面告警为实例级事件、无请求 trace，结构上不强行关联。
 
 ## 四、数据面路由与协议完整
 
@@ -87,6 +94,6 @@ Status: 汇总清单，2026-12-21
 
 1. **数据面可信**：SEC-01/02 → UP-01/02/03/04 → OBS-01/02/03/04 → ROUTE-01/02 → ROUTE-03
 2. **管控面补齐**：SEC-04 → CP-01 → CP-02 → CP-03 → CP-04 → SEC-03 → OBS-05
-3. **合规收口**：OBS-06 → 全量勾验
+3. **合规收口与可观测增强**：OBS-06 → OBS-07 → OBS-08 → 全量勾验
 
 内部灰度可在第 1 步完成后启动；对外商业化需第 1、2 步全部完成；第 3 步是发布闸门。
