@@ -126,6 +126,14 @@ async fn handle_socks5_inner(
     read_exact_before(stream, &mut methods_buf[..nmethods], deadline).await?;
     let methods = &methods_buf[..nmethods];
 
+    // SEC-02: a configured source allow-list is fail-closed and is checked
+    // before method negotiation — a disallowed source never gets as far as
+    // credential exchange.
+    if let Some(h) = auth.and_then(|a| a.hardening.as_ref()) {
+        if !h.allow_list.is_allowed(&src_addr.ip()) {
+            return Err("SOCKS5 source not allowed".into());
+        }
+    }
     let in_user: Option<String> = if let Some(auth) = auth
         .filter(|a| !a.credentials.is_empty())
         .filter(|a| !a.should_skip(&src_addr.ip()))
@@ -164,7 +172,13 @@ async fn handle_socks5_inner(
             return Err("invalid SOCKS5 password encoding".into());
         };
 
-        if !auth.credentials.verify(username, password) {
+        // SEC-02: when hardening is configured, the gate enforces source
+        // allow-list + failure ban + Argon2id/plaintext verification together.
+        let ok = match auth.hardening.as_ref() {
+            Some(h) => h.authenticate(&src_addr.ip(), username, password),
+            None => auth.credentials.verify(username, password),
+        };
+        if !ok {
             stream.write_all(&[0x01, 0x01]).await?;
             return Err(format!("SOCKS5 auth failed for user {username:?}").into());
         }

@@ -35,6 +35,10 @@ pub struct AuthConfig {
     pub credentials: Arc<Credentials>,
     /// Source IP ranges that bypass auth. Always includes 127.0.0.1/32 and ::1/128.
     pub skip_prefixes: Vec<IpNet>,
+    /// Optional hardened gate (Argon2id + failure ban + source allow-list).
+    /// `None` keeps the legacy plaintext-credential path. Attached by the
+    /// config parser only when the corresponding top-level keys are set.
+    pub hardening: Option<Arc<crate::auth_hardening::AuthHardening>>,
 }
 
 impl AuthConfig {
@@ -42,7 +46,15 @@ impl AuthConfig {
         Self {
             credentials,
             skip_prefixes,
+            hardening: None,
         }
+    }
+
+    /// Attach a hardened auth gate. Kept as a builder so all existing
+    /// `AuthConfig::new` call sites stay source-compatible.
+    pub fn with_hardening(mut self, hardening: Arc<crate::auth_hardening::AuthHardening>) -> Self {
+        self.hardening = Some(hardening);
+        self
     }
 
     pub fn should_skip(&self, src_ip: &IpAddr) -> bool {

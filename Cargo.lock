@@ -3150,6 +3150,7 @@ dependencies = [
  "meow-tunnel",
  "mimalloc",
  "parking_lot",
+ "rand 0.9.5",
  "rcgen 0.13.2",
  "same-file",
  "serde-saphyr",
@@ -3218,6 +3219,7 @@ dependencies = [
 name = "meow-common"
 version = "0.30.0"
 dependencies = [
+ "argon2",
  "async-trait",
  "bytes",
  "futures",

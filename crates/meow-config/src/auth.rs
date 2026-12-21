@@ -1,16 +1,37 @@
 use ipnet::IpNet;
 use meow_common::auth::{AuthConfig, Credentials};
+use meow_common::auth_hardening::{
+    AuthHardening, FailureLimiter, HardenedCredentials, SourceAllowList,
+};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::warn;
 
 /// Parse `authentication:` and `skip-auth-prefixes:` from raw config values
 /// into an `AuthConfig`. Loopback prefixes (127.0.0.1/32 and ::1/128) are
 /// always included in the skip list regardless of configuration.
+///
+/// SEC-02: `allow_prefixes`, `failure_limit`, and `ban_secs` are optional;
+/// when any is present a hardened gate is attached. Credentials are always
+/// stored through [`HardenedCredentials`], which recognizes `argon2id$`
+/// digests while remaining compatible with legacy plaintext entries.
+/// Backward-compatible 2-argument form (no SEC-02 hardening).
 pub fn parse_auth_config(
     authentication: Option<&[String]>,
     skip_auth_prefixes: Option<&[String]>,
+) -> Result<AuthConfig, String> {
+    parse_auth_config_full(authentication, skip_auth_prefixes, None, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn parse_auth_config_full(
+    authentication: Option<&[String]>,
+    skip_auth_prefixes: Option<&[String]>,
+    allow_prefixes: Option<&[String]>,
+    failure_limit: Option<u32>,
+    ban_secs: Option<u64>,
 ) -> Result<AuthConfig, String> {
     let mut cred_map: HashMap<String, String> = HashMap::new();
 
@@ -68,10 +89,36 @@ pub fn parse_auth_config(
         }
     }
 
-    Ok(AuthConfig::new(
-        Arc::new(Credentials::new(cred_map)),
-        skip_prefixes,
-    ))
+    let hardened_creds = Arc::new(HardenedCredentials::new(cred_map.clone()));
+
+    // SEC-02 allow-list: fail-closed when non-empty.
+    let mut allow_nets: Vec<IpNet> = Vec::new();
+    for cidr in allow_prefixes.unwrap_or(&[]) {
+        match IpNet::from_str(cidr) {
+            Ok(net) => allow_nets.push(net),
+            Err(e) => return Err(format!("auth-allow-prefixes: invalid CIDR {cidr:?}: {e}")),
+        }
+    }
+
+    // A hardened gate is attached whenever any SEC-02 knob is set. The
+    // limiter defaults are conservative (5 failures → 60s ban) so setting
+    // only `auth-allow-prefixes` still gets guessing protection.
+    let hardening_requested = allow_prefixes.is_some()
+        || failure_limit.is_some()
+        || ban_secs.is_some()
+        || cred_map.values().any(|v| v.starts_with("argon2id$"));
+    let config = AuthConfig::new(Arc::new(Credentials::new(cred_map)), skip_prefixes);
+    if !hardening_requested {
+        return Ok(config);
+    }
+
+    let limit = failure_limit.unwrap_or(5);
+    let ban = Duration::from_secs(ban_secs.unwrap_or(60));
+    Ok(config.with_hardening(Arc::new(AuthHardening::new(
+        hardened_creds,
+        Arc::new(FailureLimiter::new(limit, ban)),
+        SourceAllowList::new(allow_nets),
+    ))))
 }
 
 #[cfg(test)]
@@ -190,5 +237,46 @@ mod tests {
     fn parse_skip_auth_prefixes_invalid_cidr() {
         let err = parse_auth_config(None, Some(&["not-a-cidr".to_string()])).unwrap_err();
         assert!(err.contains("invalid CIDR"), "got: {err}");
+    }
+
+    #[test]
+    fn sec02_allow_list_is_attached_and_fail_closed() {
+        let cfg = parse_auth_config_full(
+            Some(&["alice:pass".to_string()]),
+            None,
+            Some(&["203.0.113.0/24".to_string()]),
+            None,
+            None,
+        )
+        .unwrap();
+        let h = cfg.hardening.as_ref().expect("hardening attached");
+        assert!(h.allow_list.is_allowed(&"203.0.113.9".parse().unwrap()));
+        assert!(!h.allow_list.is_allowed(&"198.51.100.9".parse().unwrap()));
+        // Plaintext credentials still verify through the hardened store.
+        assert!(h.credentials.verify("alice", "pass"));
+    }
+
+    #[test]
+    fn sec02_argon2_digest_credential_verifies() {
+        use meow_common::auth_hardening::hash_password_argon2id;
+        let salt = [0x33u8; 16];
+        let digest = hash_password_argon2id("s3cret", &salt);
+        let cfg = parse_auth_config(Some(&[format!("bob:{digest}")]), None).unwrap();
+        let h = cfg.hardening.as_ref().expect("argon2id implies hardening");
+        assert!(h.credentials.verify("bob", "s3cret"));
+        assert!(!h.credentials.verify("bob", "nope"));
+    }
+
+    #[test]
+    fn sec02_no_hardening_when_no_knobs_set() {
+        let cfg = parse_auth_config(Some(&["alice:pass".to_string()]), None).unwrap();
+        assert!(cfg.hardening.is_none());
+    }
+
+    #[test]
+    fn sec02_invalid_allow_cidr_is_hard_error() {
+        let err = parse_auth_config_full(None, None, Some(&["not-a-cidr".to_string()]), None, None)
+            .unwrap_err();
+        assert!(err.contains("auth-allow-prefixes"), "got: {err}");
     }
 }

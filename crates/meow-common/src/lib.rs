@@ -25,6 +25,7 @@ pub mod adapter_type;
 pub mod anytls_padding;
 pub mod atomic;
 pub mod auth;
+pub mod auth_hardening;
 pub mod backoff;
 pub mod chain_health;
 pub mod conn;
@@ -64,6 +65,9 @@ pub use adapter::{
 };
 pub use adapter_type::{AdapterType, ConnType};
 pub use auth::{AuthConfig, Credentials};
+pub use auth_hardening::{
+    hash_password_argon2id, AuthHardening, FailureLimiter, HardenedCredentials, SourceAllowList,
+};
 pub use backoff::ErrorBackoff;
 pub use chain_health::{
     failure_reason, Blame, CarrierChange, ChainHealth, ChainTarget, ChainVerdict,

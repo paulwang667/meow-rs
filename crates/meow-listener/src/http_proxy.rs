@@ -142,6 +142,12 @@ async fn handle_http_inner(
         }
     };
 
+    // SEC-02: fail-closed source allow-list, checked before credential exchange.
+    if let Some(h) = auth.and_then(|a| a.hardening.as_ref()) {
+        if !h.allow_list.is_allowed(&src_addr.ip()) {
+            return Err("HTTP proxy source not allowed".into());
+        }
+    }
     // Auth check: verify Proxy-Authorization before dispatching.
     let in_user: Option<String> = if let Some(auth) = auth
         .filter(|a| !a.credentials.is_empty())
@@ -160,7 +166,11 @@ async fn handle_http_inner(
                 return Err("proxy authentication required".into());
             }
             Some((username, password)) => {
-                if !auth.credentials.verify(&username, &password) {
+                let ok = match auth.hardening.as_ref() {
+                    Some(h) => h.authenticate(&src_addr.ip(), &username, &password),
+                    None => auth.credentials.verify(&username, &password),
+                };
+                if !ok {
                     stream
                         .write_all(
                             b"HTTP/1.1 407 Proxy Authentication Required\r\n\

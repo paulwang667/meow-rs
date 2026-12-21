@@ -178,6 +178,15 @@ enum Command {
         #[arg(long = "relay-url")]
         relay_url: Vec<String>,
     },
+    /// Hash a plaintext password into an `argon2id$...` credential for the
+    /// top-level `authentication:` config. The plaintext is never written to
+    /// disk or logged; a fresh random salt is used each run.
+    HashPassword {
+        /// Plaintext password to hash. Prefer omitting this and piping via
+        /// stdin so the password does not appear in shell history.
+        #[arg(long = "password")]
+        password: Option<String>,
+    },
     /// Print the full EndpointId of an edge key without dialing the gateway.
     /// Paste the printed value into the gateway's `endpoint-id` field.
     #[cfg(feature = "iroh")]
@@ -1051,6 +1060,25 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
             source,
             target,
         } => convert_ruleset(behavior, format, source, target.as_deref()),
+        Command::HashPassword { password } => {
+            use std::io::Read as _;
+            let plaintext = match password {
+                Some(p) => p.clone(),
+                None => {
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    buf.trim_end_matches(['\n', '\r']).to_owned()
+                }
+            };
+            if plaintext.is_empty() {
+                anyhow::bail!("password must not be empty");
+            }
+            let mut salt = [0u8; 16];
+            rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt);
+            let digest = meow_common::hash_password_argon2id(&plaintext, &salt);
+            println!("{digest}");
+            Ok(())
+        }
         #[cfg(feature = "iroh")]
         Command::IrohEdge {
             gateway_id,

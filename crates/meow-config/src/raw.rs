@@ -1031,6 +1031,16 @@ pub struct RawConfig {
     pub listeners: Option<Vec<RawListener>>,
     pub authentication: Option<Vec<String>>,
     pub skip_auth_prefixes: Option<Vec<String>>,
+    /// SEC-02: source CIDRs admitted to the proxy entry. `None` / empty =
+    /// allow all (legacy); a non-empty list is fail-closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_allow_prefixes: Option<Vec<String>>,
+    /// SEC-02: consecutive auth failures before a source IP is banned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_failure_limit: Option<u32>,
+    /// SEC-02: ban duration in seconds after `auth-failure-limit` is reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_ban_secs: Option<u64>,
     /// mihomo's top-level `lan-allowed-ips`: CIDRs the mixed/HTTP/SOCKS
     /// TCP accept loops admit remote addresses from. `None` = omitted →
     /// the allow-all default; `Some([])` admits nobody. Explicit `null`

@@ -10355,9 +10355,12 @@ async fn build_config_inner(
     let tun = parse_tun_config(raw.tun.as_ref(), raw.max_connections, raw.fake_ip_range())?;
     let sniffer = parse_sniffer_config(&raw, raw.strict.unwrap_or(false))?;
     let auth = Arc::new(
-        auth::parse_auth_config(
+        auth::parse_auth_config_full(
             raw.authentication.as_deref(),
             raw.skip_auth_prefixes.as_deref(),
+            raw.auth_allow_prefixes.as_deref(),
+            raw.auth_failure_limit,
+            raw.auth_ban_secs,
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?,
     );
