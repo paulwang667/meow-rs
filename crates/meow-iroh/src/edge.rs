@@ -43,6 +43,12 @@ pub struct EdgeConfig {
     /// Per-edge admission token sent in HELLO (SEC-01). The gateway stores
     /// only a SHA-256 digest; the cleartext never leaves this process.
     pub token: Option<String>,
+    /// OBS-06: explicit owner-consent declaration + ToS acceptance. When
+    /// `compliance_required` is set, `run()` fails closed if either is missing.
+    /// The declaration text is never logged or transmitted.
+    pub owner_consent: Option<String>,
+    pub accepts_tos: bool,
+    pub compliance_required: bool,
     /// Reconnect backoff bounds.
     pub reconnect_min: Duration,
     pub reconnect_max: Duration,
@@ -57,6 +63,9 @@ impl EdgeConfig {
             egress_probe_url: Some(DEFAULT_EGRESS_URL.to_owned()),
             egress_reprobe_interval: Some(Duration::from_secs(300)),
             token: None,
+            owner_consent: None,
+            accepts_tos: false,
+            compliance_required: false,
             reconnect_min: Duration::from_secs(1),
             reconnect_max: Duration::from_secs(30),
         }
@@ -105,6 +114,13 @@ pub fn endpoint_id_from_key(path: &Path) -> Result<EndpointId> {
 
 /// Run the edge agent forever, reconnecting with exponential backoff.
 pub async fn run(config: EdgeConfig) -> Result<()> {
+    // OBS-06: fail closed before touching any key or network when the caller
+    // (the production CLI) requires explicit owner consent + ToS acceptance.
+    if config.compliance_required {
+        let gate =
+            crate::compliance::ConsentGate::new(config.owner_consent.clone(), config.accepts_tos);
+        crate::compliance::enforce_edge_compliance(&gate)?;
+    }
     let secret = load_or_create_secret(&config.key_path)?;
     let sk = SecretKey::from_bytes(&secret);
     let endpoint_id = sk.public();

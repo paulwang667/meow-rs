@@ -177,6 +177,15 @@ enum Command {
         /// (comma-separated); when both are empty the n0 default fleet is used.
         #[arg(long = "relay-url")]
         relay_url: Vec<String>,
+        /// OBS-06: explicit owner-consent declaration (e.g. "self-owned").
+        /// Required to start; the text is never logged or transmitted. Also
+        /// read from MEOW_IROH_OWNER_CONSENT when omitted.
+        #[arg(long = "owner-consent")]
+        owner_consent: Option<String>,
+        /// OBS-06: accept the ISP terms and each target site's ToS. Required
+        /// to start. Also set via MEOW_IROH_ACCEPTS_TOS=1.
+        #[arg(long = "accepts-tos")]
+        accepts_tos: bool,
     },
     /// Hash a plaintext password into an `argon2id$...` credential for the
     /// top-level `authentication:` config. The plaintext is never written to
@@ -1085,6 +1094,8 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
             key,
             token,
             relay_url,
+            owner_consent,
+            accepts_tos,
         } => {
             // Subcommands run before run_application() installs the subscriber,
             // so do it here — otherwise edge::run()'s info! events (including
@@ -1101,6 +1112,14 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
             } else {
                 relay_url.clone()
             };
+            // OBS-06: the production CLI always enforces the consent/ToS gate.
+            config.owner_consent = owner_consent
+                .clone()
+                .or_else(|| std::env::var("MEOW_IROH_OWNER_CONSENT").ok());
+            config.accepts_tos = *accepts_tos
+                || std::env::var("MEOW_IROH_ACCEPTS_TOS")
+                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            config.compliance_required = true;
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;

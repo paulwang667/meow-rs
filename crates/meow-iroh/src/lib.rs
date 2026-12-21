@@ -16,6 +16,7 @@
 pub mod acl;
 pub mod adapter;
 pub mod breaker;
+pub mod compliance;
 pub mod conn;
 pub mod edge;
 pub mod egress;
@@ -32,6 +33,7 @@ pub use adapter::{
     IrohAdapterConfig, SharedAdapter,
 };
 pub use breaker::{BreakerConfig, BreakerInfo, BreakerPhase, EdgeBreaker};
+pub use compliance::{redact_url_userinfo, scan_plaintext_secret, ConsentGate};
 pub use conn::IrohStreamConn;
 pub use edge::{endpoint_id_from_key, EdgeConfig, EdgeConfig as EdgeAgentConfig};
 pub use egress::{EgressProbe, HttpEgressProbe, StaticEgressProbe, DEFAULT_EGRESS_URL};
