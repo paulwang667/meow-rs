@@ -290,7 +290,19 @@ impl OperationEngine {
                 peak.fetch_max(now, Ordering::SeqCst);
                 // Yield so concurrent tasks overlap and the bound is observable.
                 tokio::task::yield_now().await;
-                let outcome = actuator.execute(&target, action, &payload);
+                // The actuator may perform blocking HTTP I/O (the real
+                // HttpOperationActuator). Run it on a blocking worker so a slow
+                // instance cannot stall a tokio worker. A panicked worker is
+                // recorded as a failed outcome instead of aborting the fleet.
+                let exec_target = target.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    actuator.execute(&exec_target, action, &payload)
+                })
+                .await
+                .unwrap_or_else(|_| OpOutcome {
+                    ok: false,
+                    message: "actuator task panicked".into(),
+                });
                 active.fetch_sub(1, Ordering::SeqCst);
                 if !outcome.ok && stop_on_error {
                     stop.store(true, Ordering::SeqCst);
