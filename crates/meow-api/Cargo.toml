@@ -44,6 +44,8 @@ dashmap = { workspace = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }
 subtle = "2"
+sha2 = { workspace = true }
+hex = { workspace = true }
 uuid = { workspace = true }
 time = { workspace = true }
 base64 = "0.22"

@@ -20,10 +20,11 @@ use meow_config::{
 use meow_tunnel::{TrackedTcp, Tunnel};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, Mutex};
 use tower::Layer;
@@ -571,6 +572,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/configs",
             get(get_configs).put(put_configs).patch(update_configs),
         )
+        .route("/configs/hash", get(get_config_hash))
         .route("/metrics", get(get_metrics))
         .route(
             "/traffic",
@@ -1304,6 +1306,44 @@ struct ConfigResponse {
     tun: TunFields,
     /// The resolved `ntp:` section (issue #974).
     ntp: NtpFields,
+}
+
+/// Applied-config content hashes, keyed by the backing config path (OBS-05).
+///
+/// A meow kernel is a single controller instance; the map is keyed by
+/// `config_path` only so that in-process tests with independent states do not
+/// observe each other's hash. The value is the SHA-256 of the exact YAML bytes
+/// accepted by `PUT /configs`, matching the control-plane `content_hash` used
+/// for rollout versions, so drift detection compares like for like.
+static APPLIED_CONFIG_HASHES: OnceLock<DashMap<String, String>> = OnceLock::new();
+
+fn applied_config_hashes() -> &'static DashMap<String, String> {
+    APPLIED_CONFIG_HASHES.get_or_init(DashMap::new)
+}
+
+/// Record the hash of a YAML document that `PUT /configs` committed.
+/// `config_path` is the storage key; an in-memory/string-loaded kernel uses
+/// the empty key. Kept crate-visible so tests can seed a baseline directly.
+pub(crate) fn record_applied_config_hash(config_path: Option<&str>, yaml: &str) {
+    let digest = Sha256::digest(yaml.as_bytes());
+    let hash = hex::encode(digest);
+    applied_config_hashes().insert(config_path.unwrap_or_default().to_owned(), hash);
+}
+
+fn applied_config_hash(config_path: Option<&str>) -> Option<String> {
+    applied_config_hashes()
+        .get(config_path.unwrap_or_default())
+        .map(|h| h.value().clone())
+}
+
+/// `GET /configs/hash` — the content hash of the last accepted config, for
+/// control-plane drift detection (OBS-05). Returns `{ "hash": null }` when no
+/// config has been committed through `PUT /configs` yet (e.g. a kernel loaded
+/// from a file at startup). The hash is a digest, never config content or a
+/// secret.
+async fn get_config_hash(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let hash = applied_config_hash(state.config_path.as_deref());
+    Json(serde_json::json!({ "hash": hash }))
 }
 
 async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse> {
@@ -6463,6 +6503,11 @@ async fn put_configs(
     let reloaded = reload_succeeded(reload_counts, &forced, receipt.dropped);
     reloaded.record();
 
+    // Record the accepted document's content hash for control-plane drift
+    // detection (OBS-05). `yaml` is the exact decoded bytes the kernel just
+    // committed, so this matches the control-plane rollout version hash.
+    record_applied_config_hash(state.config_path.as_deref(), &yaml);
+
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -8745,7 +8790,7 @@ mod listener_dead_target_tests {
     use meow_common::{Metadata, Network};
     use tower::ServiceExt as _;
 
-    fn test_state() -> Arc<AppState> {
+    fn test_state_with_key(config_path: Option<String>) -> Arc<AppState> {
         let resolver = Arc::new(meow_dns::Resolver::new(
             vec![],
             vec![],
@@ -8767,7 +8812,7 @@ mod listener_dead_target_tests {
         Arc::new(AppState {
             tunnel,
             secret: None,
-            config_path: None,
+            config_path,
             raw_config: Arc::new(RwLock::new(raw)),
             log_tx: broadcast::channel(16).0,
             proxy_providers: Arc::new(DashMap::new()),
@@ -8784,6 +8829,10 @@ mod listener_dead_target_tests {
             listener_gate: None,
             cors: Default::default(),
         })
+    }
+
+    fn test_state() -> Arc<AppState> {
+        test_state_with_key(None)
     }
 
     async fn put(state: &Arc<AppState>, yaml: &str) -> (StatusCode, String) {
@@ -8806,6 +8855,56 @@ mod listener_dead_target_tests {
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// OBS-05: a successful PUT records the exact YAML's content hash and
+    /// `GET /configs/hash` reads it back for control-plane drift detection.
+    /// A rejected PUT must not move the recorded hash.
+    #[tokio::test]
+    async fn successful_put_records_config_hash_and_rejected_put_does_not() {
+        use http_body_util::BodyExt as _;
+        // Use a unique config_path key so sibling tests (which PUT under the
+        // empty key) cannot clobber this test's hash in the process-global map.
+        let state = test_state_with_key(Some("obs05-hash-readback-test".into()));
+        let key = state.config_path.as_deref();
+        // Baseline: nothing committed through PUT in this test's key yet.
+        let before = applied_config_hash(key);
+
+        let good = "mode: rule\nrules:\n  - MATCH,DIRECT\n";
+        let (status, body) = put(&state, good).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+        let resp = create_router(Arc::clone(&state))
+            .oneshot(
+                Request::builder()
+                    .uri("/configs/hash")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let expected = hex::encode(Sha256::digest(good.as_bytes()));
+        assert_eq!(json["hash"], serde_json::Value::String(expected.clone()));
+
+        // A malformed candidate is rejected; the recorded hash is unchanged.
+        let (status, _) = put(
+            &state,
+            "mode: rule\nlisteners:\n  - name: x\n    type: bogus\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(applied_config_hash(key).as_deref(), Some(expected.as_str()));
+
+        // Restore the pre-test baseline so this test does not leak via the
+        // process-global map keyed by config_path.
+        match before {
+            Some(h) => record_applied_config_hash(key, &h),
+            None => {
+                applied_config_hashes().remove(key.unwrap_or_default());
+            }
+        }
     }
 
     #[tokio::test]
@@ -9086,5 +9185,52 @@ mod anytls_listeners_api_tests {
         // `addresses` only disambiguates multi-address entries — a
         // single-address item stays byte-identical to other listeners.
         assert!(item.get("addresses").is_none(), "{item}");
+    }
+}
+
+#[cfg(test)]
+mod applied_config_hash_tests {
+    use super::*;
+
+    #[test]
+    fn hash_matches_content_digest_and_is_isolated_by_config_path() {
+        let yaml = "mode: rule\nrules:\n  - MATCH,DIRECT\n";
+        let expected = hex::encode(Sha256::digest(yaml.as_bytes()));
+
+        record_applied_config_hash(Some("/tmp/obs05-a.yaml"), yaml);
+        assert_eq!(
+            applied_config_hash(Some("/tmp/obs05-a.yaml")).as_deref(),
+            Some(expected.as_str())
+        );
+
+        // A different path (a different in-process kernel) is unaffected.
+        assert_eq!(applied_config_hash(Some("/tmp/obs05-b.yaml")), None);
+        record_applied_config_hash(Some("/tmp/obs05-b.yaml"), "mode: global\n");
+        assert_ne!(
+            applied_config_hash(Some("/tmp/obs05-b.yaml")),
+            applied_config_hash(Some("/tmp/obs05-a.yaml"))
+        );
+
+        // String-loaded kernels use the empty key.
+        assert_eq!(applied_config_hash(None), None);
+        record_applied_config_hash(None, yaml);
+        assert_eq!(
+            applied_config_hash(None).as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn overwriting_a_config_updates_the_hash() {
+        let key = Some("/tmp/obs05-overwrite.yaml");
+        record_applied_config_hash(key, "v1");
+        let h1 = applied_config_hash(key);
+        record_applied_config_hash(key, "v2");
+        let h2 = applied_config_hash(key);
+        assert_ne!(h1, h2);
+        assert_eq!(
+            h2.as_deref(),
+            Some(hex::encode(Sha256::digest(b"v2")).as_str())
+        );
     }
 }
