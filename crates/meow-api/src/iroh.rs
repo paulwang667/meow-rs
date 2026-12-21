@@ -598,6 +598,10 @@ mod tests {
             .get("enabled")
             .and_then(serde_json::Value::as_bool)
             .is_some());
+        assert!(body
+            .get("relay_urls")
+            .and_then(serde_json::Value::as_array)
+            .is_some());
     }
 
     #[tokio::test]

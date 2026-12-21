@@ -337,3 +337,54 @@ async fn sticky_bound_edge_failure_does_not_move_to_other_edge() {
     }
     gateway.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strict_sticky_keeps_binding_after_failure() {
+    let _ = tracing_subscriber::fmt::try_init();
+    // Strict mode: a bound edge that fails to dial must keep the session
+    // pinned (never silently move to another geo), even though the dial fails.
+    let (group, gateway, tasks, port) = setup(
+        0xA4,
+        0xB4,
+        PoolConfig {
+            name: "residential".into(),
+            targeting: false,
+            retry_max: 2,
+            sticky_strict: true,
+            breaker: BreakerConfig {
+                failure_threshold: 0,
+                cooldown: Duration::from_secs(1),
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let m = meta("tenant-session-strict1", "127.0.0.1", port);
+    let bound = group
+        .unwrap_proxy(&m, true)
+        .expect("pick")
+        .name()
+        .to_string();
+    assert_eq!(bound, "a-bad", "precondition: bound to the failing edge");
+
+    // The dial fails because the bound edge refuses OPEN.
+    assert!(group.dial_tcp(&m).await.is_err());
+
+    // Strict mode retains the binding: a subsequent unwrap_proxy must still
+    // resolve to the SAME edge, not re-pick to b-good.
+    let rebound = group
+        .unwrap_proxy(&m, true)
+        .expect("pick")
+        .name()
+        .to_string();
+    assert_eq!(
+        rebound, "a-bad",
+        "strict sticky must keep the session pinned after a failure"
+    );
+
+    for t in tasks {
+        t.abort();
+    }
+    gateway.shutdown().await;
+}
