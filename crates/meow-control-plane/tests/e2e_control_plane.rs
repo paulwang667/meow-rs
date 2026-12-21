@@ -11,6 +11,7 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use meow_control_plane::config::ConfigStore;
+use meow_control_plane::operation::{OperationEngine, RecordingOperationActuator};
 use meow_control_plane::rbac::{AuthStore, Principal, Role};
 use meow_control_plane::registry::{InstanceRegistry, Transport};
 use meow_control_plane::rollout::{MaintenanceWindow, RecordingActuator, RolloutEngine};
@@ -54,6 +55,9 @@ fn test_state() -> AppState {
             Arc::new(RecordingActuator::new()),
             MaintenanceWindow::new(0, 0), // always allowed
         )),
+        operation: Arc::new(OperationEngine::new(Arc::new(
+            RecordingOperationActuator::new(),
+        ))),
         heartbeat_ttl_ms: DEFAULT_HEARTBEAT_TTL_MS,
     }
 }

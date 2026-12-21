@@ -11,6 +11,7 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use meow_control_plane::config::ConfigStore;
+use meow_control_plane::operation::{OperationEngine, RecordingOperationActuator};
 use meow_control_plane::rbac::{AuthStore, Principal, Role};
 use meow_control_plane::registry::{InstanceRegistry, InstanceTags, Transport};
 use meow_control_plane::rollout::{MaintenanceWindow, RecordingActuator, RolloutEngine};
@@ -74,6 +75,9 @@ fn fixture() -> Fixture {
             Arc::clone(&actuator),
             MaintenanceWindow::new(0, 0),
         )),
+        operation: Arc::new(OperationEngine::new(Arc::new(
+            RecordingOperationActuator::new(),
+        ))),
         heartbeat_ttl_ms: DEFAULT_HEARTBEAT_TTL_MS,
     };
     Fixture {

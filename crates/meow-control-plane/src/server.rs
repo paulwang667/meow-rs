@@ -1,4 +1,4 @@
-//! CP-01 / CP-02 / SEC-03 HTTP surface (spec §10).
+//! CP-01 / CP-02 / CP-03 / SEC-03 HTTP surface (spec §10).
 //!
 //! Routes are mounted under `/api/v1`. Every request passes through a Bearer
 //! auth middleware that resolves a [`Principal`]; handlers then enforce the
@@ -19,6 +19,7 @@ use axum::{Json, Router};
 
 use crate::audit::{redact_json, AuditEntry, AuditLog};
 use crate::config::{self, ConfigStore, RenderContext, SaveTemplate};
+use crate::operation::{OperationEngine, OperationRequest};
 use crate::rbac::{AuthStore, Principal, Role};
 use crate::registry::{Heartbeat, Instance, InstanceRegistry, RegisterInstance};
 use crate::rollout::{RolloutEngine, RolloutError, RolloutStrategy};
@@ -34,6 +35,7 @@ pub struct AppState {
     pub audit: Arc<AuditLog>,
     pub config: Arc<ConfigStore>,
     pub rollout: Arc<RolloutEngine>,
+    pub operation: Arc<OperationEngine>,
     /// Heartbeat freshness window in milliseconds.
     pub heartbeat_ttl_ms: u64,
 }
@@ -521,6 +523,74 @@ async fn rollback_rollout(
     }
 }
 
+// ─── CP-03: bulk operation handlers ───────────────────────────────────────
+
+/// `POST /api/v1/operations` — start a bulk operation (operator+).
+/// Body: an [`OperationRequest`]. Fans out over eligible online instances,
+/// optionally filtered by group. The payload is redacted before auditing
+/// (subscription URLs / secrets must never reach the audit log).
+async fn start_operation(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Json(req): Json<OperationRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Operator)?;
+    let action = req.action;
+    let group = req.group.clone();
+    let targets: Vec<String> = state
+        .registry
+        .eligible(false)
+        .into_iter()
+        .filter(|i| {
+            group.is_empty()
+                || i.tags.region.as_deref() == Some(group.as_str())
+                || i.tags.role.as_deref() == Some(group.as_str())
+        })
+        .map(|i| i.id)
+        .collect();
+
+    let operation = state.operation.execute(req, targets, now_ms()).await;
+    let op_id = operation.id.clone();
+    audit_ok(
+        &state,
+        &actor.id,
+        "operation.start",
+        &op_id,
+        Some(redact_json(&serde_json::json!({
+            "action": action.as_str(),
+            "group": group,
+            "results": operation.results,
+        }))),
+    );
+    Ok(Json(serde_json::to_value(operation).unwrap()))
+}
+
+/// `GET /api/v1/operations/{id}` — operation progress + results (viewer+).
+async fn get_operation(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Viewer)?;
+    state
+        .operation
+        .get(&id)
+        .map(|o| Json(serde_json::to_value(o).unwrap()))
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "operation not found"))
+}
+
+/// `GET /api/v1/operations` — list operations (viewer+).
+async fn list_operations(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Viewer)?;
+    let operations = state.operation.list();
+    Ok(Json(
+        serde_json::json!({"operations": operations, "count": operations.len()}),
+    ))
+}
+
 /// Build the control-plane router.
 pub fn build_router(state: AppState) -> Router {
     let instances = Router::new()
@@ -541,10 +611,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/{id}", get(get_rollout))
         .route("/{id}/rollback", post(rollback_rollout));
 
+    let operations = Router::new()
+        .route("/", get(list_operations).post(start_operation))
+        .route("/{id}", get(get_operation));
+
     Router::new()
         .nest("/api/v1/instances", instances)
         .nest("/api/v1/templates", templates)
         .nest("/api/v1/rollouts", rollouts)
+        .nest("/api/v1/operations", operations)
         .route("/api/v1/audit", get(get_audit))
         .layer(middleware::from_fn_with_state(
             state.clone(),
