@@ -533,8 +533,7 @@ mod tests {
         proxies.insert(SmolStr::from("residential"), pool);
         tunnel.update_routing(proxies, vec![], HashMap::new(), Default::default());
 
-        let raw =
-            meow_config::parse_raw_yaml("mode: rule\nrules:\n  - MATCH,DIRECT\n").unwrap();
+        let raw = meow_config::parse_raw_yaml("mode: rule\nrules:\n  - MATCH,DIRECT\n").unwrap();
         Arc::new(AppState {
             tunnel,
             secret: None,

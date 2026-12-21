@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use iroh::endpoint::presets::Minimal;
 use iroh::{Endpoint, EndpointId, RelayMode, SecretKey};
-use meow_iroh::egress::StaticEgressProbe;
 use meow_iroh::edge::{AclPolicy, StrictAcl};
+use meow_iroh::egress::StaticEgressProbe;
 use meow_iroh::gateway::IrohGateway;
 use meow_iroh::wire::{self, Target};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -2433,8 +2433,7 @@ fn parse_iroh(
         .get("endpoint-id")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| format!("iroh[{name}]: missing endpoint-id"))?;
-    let endpoint_id = parse_endpoint_id(endpoint_hex)
-        .map_err(|e| format!("iroh[{name}]: {e}"))?;
+    let endpoint_id = parse_endpoint_id(endpoint_hex).map_err(|e| format!("iroh[{name}]: {e}"))?;
 
     // SEC-01: resolve the optional per-edge token. `token-ref: env/NAME`
     // reads a secret from the environment so it never lives in the config

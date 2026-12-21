@@ -213,11 +213,15 @@ pub async fn read_open<S: AsyncRead + Unpin>(stream: &mut S) -> Result<OpenReque
             Target::Domain(domain.to_owned())
         }
         ADDR_IPV4 => {
-            let b: [u8; 4] = addr.try_into().map_err(|_| WireError::AddrType(addr_type))?;
+            let b: [u8; 4] = addr
+                .try_into()
+                .map_err(|_| WireError::AddrType(addr_type))?;
             Target::Ipv4(b)
         }
         ADDR_IPV6 => {
-            let b: [u8; 16] = addr.try_into().map_err(|_| WireError::AddrType(addr_type))?;
+            let b: [u8; 16] = addr
+                .try_into()
+                .map_err(|_| WireError::AddrType(addr_type))?;
             Target::Ipv6(b)
         }
         other => return Err(WireError::AddrType(other)),
@@ -413,8 +417,8 @@ mod tests {
             target,
             port: 443,
             trace_id: [
-                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89,
-                0xab, 0xcd, 0xef,
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+                0xcd, 0xef,
             ],
             flags: 0,
         }
@@ -433,9 +437,7 @@ mod tests {
     async fn open_ipv4_ipv6_round_trip() {
         for target in [
             Target::Ipv4([203, 0, 113, 7]),
-            Target::Ipv6([
-                0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-            ]),
+            Target::Ipv6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
         ] {
             let req = sample_req(target);
             let (mut a, mut b) = tokio::io::duplex(256);

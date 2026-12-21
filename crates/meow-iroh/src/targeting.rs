@@ -46,7 +46,10 @@ impl Targeting {
     /// The sticky key `(credential, session)` — only meaningful when
     /// `session` is present.
     pub fn sticky_key(&self) -> Option<(SmolStr, SmolStr)> {
-        match (&self.session, self.session.as_ref().is_some_and(|s| !s.is_empty())) {
+        match (
+            &self.session,
+            self.session.as_ref().is_some_and(|s| !s.is_empty()),
+        ) {
             (Some(s), true) => Some((self.credential.clone(), s.clone())),
             _ => None,
         }
@@ -146,7 +149,10 @@ pub fn tags_match(tags: &EdgeTags, targeting: &Targeting) -> bool {
 
 /// Validate that a group declared with `targeting: true` has enough tag
 /// coverage to make filtering meaningful. Called at config load time.
-pub fn validate_edge_tags(tags: &EdgeTags, group_has_targeting: bool) -> std::result::Result<(), MeowError> {
+pub fn validate_edge_tags(
+    tags: &EdgeTags,
+    group_has_targeting: bool,
+) -> std::result::Result<(), MeowError> {
     if group_has_targeting && tags.region.is_none() && tags.city.is_none() && tags.isp.is_none() {
         return Err(MeowError::Config(
             "residential-pool with targeting: true has an edge with no region/city/isp tags; \
@@ -242,7 +248,10 @@ mod tests {
         let empty = EdgeTags::default();
         assert!(validate_edge_tags(&empty, true).is_err());
         assert!(validate_edge_tags(&empty, false).is_ok());
-        let tagged = EdgeTags { region: Some("us".into()), ..Default::default() };
+        let tagged = EdgeTags {
+            region: Some("us".into()),
+            ..Default::default()
+        };
         assert!(validate_edge_tags(&tagged, true).is_ok());
     }
 }

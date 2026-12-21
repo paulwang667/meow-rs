@@ -1090,8 +1090,8 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
             // so do it here — otherwise edge::run()'s info! events (including
             // the full EndpointId needed to configure the gateway) are dropped.
             let _logging = init_logging(&LogTarget::Console)?;
-            let gateway = meow_iroh::parse_endpoint_id(gateway_id)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let gateway =
+                meow_iroh::parse_endpoint_id(gateway_id).map_err(|e| anyhow::anyhow!("{e}"))?;
             let mut config = meow_iroh::EdgeConfig::new(key.clone(), gateway);
             config.token = token
                 .clone()

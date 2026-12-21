@@ -132,7 +132,9 @@ mod tests {
 
     #[test]
     fn rejects_https_and_garbage() {
-        assert!(HttpEgressProbe::new("https://api.ipify.org").parse().is_none());
+        assert!(HttpEgressProbe::new("https://api.ipify.org")
+            .parse()
+            .is_none());
         assert!(HttpEgressProbe::new("not a url").parse().is_none());
     }
 

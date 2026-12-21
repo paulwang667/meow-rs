@@ -21,6 +21,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::adapter::IrohAdapter;
+use crate::breaker::{BreakerConfig, BreakerInfo, EdgeBreaker};
+use crate::sticky::{StickyBindingInfo, StickyStore};
+use crate::targeting::{self, Targeting};
 use async_trait::async_trait;
 use iroh::EndpointId;
 use meow_common::{
@@ -28,10 +32,6 @@ use meow_common::{
     ProxyHealth, ProxyPacketConn, Result,
 };
 use smol_str::SmolStr;
-use crate::adapter::IrohAdapter;
-use crate::breaker::{BreakerConfig, BreakerInfo, EdgeBreaker};
-use crate::sticky::{StickyBindingInfo, StickyStore};
-use crate::targeting::{self, Targeting};
 
 /// Configuration of a `residential-pool` group.
 #[derive(Debug, Clone)]
@@ -639,10 +639,7 @@ mod tests {
 
     #[test]
     fn validate_rejects_untagged_member_when_targeting() {
-        let g = ResidentialPoolGroup::new(
-            PoolConfig::default(),
-            vec![adapter("a", 1, None, None)],
-        );
+        let g = ResidentialPoolGroup::new(PoolConfig::default(), vec![adapter("a", 1, None, None)]);
         assert!(g.validate().is_err());
     }
 
@@ -650,7 +647,10 @@ mod tests {
     fn member_proxies_and_members_agree() {
         let g = ResidentialPoolGroup::new(
             PoolConfig::default(),
-            vec![adapter("a", 1, Some("us"), None), adapter("b", 2, Some("jp"), None)],
+            vec![
+                adapter("a", 1, Some("us"), None),
+                adapter("b", 2, Some("jp"), None),
+            ],
         );
         let names: Vec<String> = g.members().unwrap();
         assert_eq!(names, vec!["a", "b"]);

@@ -4674,10 +4674,10 @@ async fn tun_phase_a(
         .dns
         .as_ref()
         .is_some_and(|dns| tun_fake_ip_changed(prior_resolver, &dns.resolver));
-    let setup_resolver = publish
-        .dns
-        .as_ref()
-        .map_or_else(|| state.tunnel.resolver(), |dns| std::sync::Arc::clone(&dns.resolver));
+    let setup_resolver = publish.dns.as_ref().map_or_else(
+        || state.tunnel.resolver(),
+        |dns| std::sync::Arc::clone(&dns.resolver),
+    );
 
     let result: Result<(), String> = if old_enable == new_enable {
         // on → on with changed fake-IP inputs or any real `tun:` parameter
@@ -4740,7 +4740,6 @@ async fn tun_phase_a(
         let binding = preinstalled.take_binding();
         let adopted = binding.is_some();
         match spawn_tun_from_raw(&state.tunnel, candidate, binding, setup_resolver.as_ref()).await {
-
             Ok(Some(handle)) => {
                 tun_handle = Some(handle);
                 adopted_binding = adopted.then(|| preinstalled.interface_changed());

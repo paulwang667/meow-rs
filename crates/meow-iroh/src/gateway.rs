@@ -346,7 +346,9 @@ impl IrohGateway {
                                     debug!(peer = %id.fmt_short(), "iroh: bad HELLO: {e}");
                                 }
                             },
-                            Err(e) => debug!(peer = %id.fmt_short(), "iroh: no control stream: {e}"),
+                            Err(e) => {
+                                debug!(peer = %id.fmt_short(), "iroh: no control stream: {e}")
+                            }
                         }
                     });
 
@@ -525,9 +527,9 @@ pub fn gateway_global() -> Option<&'static Arc<IrohGateway>> {
 
 /// Parse a hex-encoded EndpointId (the edge's stable identity).
 pub fn parse_endpoint_id(text: &str) -> Result<EndpointId> {
-    text.trim().parse::<EndpointId>().map_err(|e| {
-        MeowError::Config(format!("invalid iroh endpoint-id '{text}': {e}"))
-    })
+    text.trim()
+        .parse::<EndpointId>()
+        .map_err(|e| MeowError::Config(format!("invalid iroh endpoint-id '{text}': {e}")))
 }
 
 /// Parse a 64-char hex secret key into bytes.

@@ -122,7 +122,11 @@ async fn targeting_sticky_and_fail_closed() {
     let gateway_addr = gateway_ep.addr();
 
     // Three edges with distinct tags.
-    let edges = [(0xA1u8, "us", "la"), (0xB1, "us", "ny"), (0xC1, "jp", "tokyo")];
+    let edges = [
+        (0xA1u8, "us", "la"),
+        (0xB1, "us", "ny"),
+        (0xC1, "jp", "tokyo"),
+    ];
     let mut allowed = HashMap::new();
     for (b, _, _) in edges {
         allowed.insert(sk(b).public(), Arc::from(format!("edge-{b:x}").as_str()));
@@ -177,7 +181,11 @@ async fn targeting_sticky_and_fail_closed() {
     // 1. Targeting: a `region-jp` flow must pick the Tokyo edge.
     let jp_meta = meta("acme-region-jp-session-s1", "127.0.0.1", target_port);
     let pick = group.unwrap_proxy(&jp_meta, true).expect("jp pick");
-    assert_eq!(pick.name(), "edge-c1", "jp targeting must select the Tokyo edge");
+    assert_eq!(
+        pick.name(),
+        "edge-c1",
+        "jp targeting must select the Tokyo edge"
+    );
 
     // 2. Real tunnel: dial via the group through the selected edge to the echo
     // server. This proves the pool's pick is an actually connected edge.
@@ -198,9 +206,17 @@ async fn targeting_sticky_and_fail_closed() {
     // 3. Sticky: same credential+session keeps the same edge even when a
     // competing edge also matches. Use an unrestricted flow with a session.
     let sticky_meta = meta("tenant-session-sticky1", "127.0.0.1", target_port);
-    let s1 = group.unwrap_proxy(&sticky_meta, true).unwrap().name().to_string();
+    let s1 = group
+        .unwrap_proxy(&sticky_meta, true)
+        .unwrap()
+        .name()
+        .to_string();
     for _ in 0..5 {
-        let s = group.unwrap_proxy(&sticky_meta, true).unwrap().name().to_string();
+        let s = group
+            .unwrap_proxy(&sticky_meta, true)
+            .unwrap()
+            .name()
+            .to_string();
         assert_eq!(s, s1, "sticky session must keep the same edge");
     }
 
@@ -241,7 +257,12 @@ async fn sticky_survives_tls_style_repeat_with_distinct_credentials() {
         let ep = bind_endpoint(b).await;
         let addr = gateway_addr.clone();
         tasks.push(tokio::spawn(async move {
-            let _ = meow_iroh::edge::connect_and_serve_with_acl(&ep, addr, Arc::new(TestAcl(StrictAcl))).await;
+            let _ = meow_iroh::edge::connect_and_serve_with_acl(
+                &ep,
+                addr,
+                Arc::new(TestAcl(StrictAcl)),
+            )
+            .await;
         }));
     }
     wait_for_edges(&gateway, 2).await;

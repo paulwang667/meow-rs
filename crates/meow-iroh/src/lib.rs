@@ -17,8 +17,8 @@ pub mod acl;
 pub mod adapter;
 pub mod breaker;
 pub mod conn;
-pub mod egress;
 pub mod edge;
+pub mod egress;
 pub mod gateway;
 pub mod observability;
 pub mod pool;
@@ -28,16 +28,16 @@ pub mod targeting;
 pub mod wire;
 
 pub use adapter::{
-    adapter_by_name, all_adapters, register_adapter, shared_adapter, IrohAdapter, IrohAdapterConfig,
-    SharedAdapter,
+    adapter_by_name, all_adapters, register_adapter, shared_adapter, IrohAdapter,
+    IrohAdapterConfig, SharedAdapter,
 };
 pub use breaker::{BreakerConfig, BreakerInfo, BreakerPhase, EdgeBreaker};
 pub use conn::IrohStreamConn;
-pub use egress::{EgressProbe, HttpEgressProbe, StaticEgressProbe, DEFAULT_EGRESS_URL};
 pub use edge::{endpoint_id_from_key, EdgeConfig, EdgeConfig as EdgeAgentConfig};
+pub use egress::{EgressProbe, HttpEgressProbe, StaticEgressProbe, DEFAULT_EGRESS_URL};
 pub use gateway::{
     gateway_global, hash_token, parse_endpoint_id, parse_secret_hex, set_global_gateway,
-    EdgeAdmission, EdgeInfo, IrohGateway, TokenHash, GATEWAY_KEY_ENV, SecretKeyBytes,
+    EdgeAdmission, EdgeInfo, IrohGateway, SecretKeyBytes, TokenHash, GATEWAY_KEY_ENV,
 };
 pub use observability::{
     observability, observability_now_ms, Alert, AlertKind, AuditEvent, DialOutcome,

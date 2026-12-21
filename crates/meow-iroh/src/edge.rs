@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 
 use crate::acl;
 use crate::egress::{EgressProbe, HttpEgressProbe, DEFAULT_EGRESS_URL};
-use crate::wire::{self, HelloFrame, OpenRequest, OpenReply, WireError};
+use crate::wire::{self, HelloFrame, OpenReply, OpenRequest, WireError};
 
 /// Edge configuration for a single run.
 #[derive(Debug, Clone)]
@@ -173,7 +173,9 @@ async fn send_hello(
         version: wire::WIRE_VERSION,
         egress_ip: egress_ip.clone(),
         capabilities: 0,
-        proto: std::str::from_utf8(wire::ALPN).unwrap_or("meow-edge").to_owned(),
+        proto: std::str::from_utf8(wire::ALPN)
+            .unwrap_or("meow-edge")
+            .to_owned(),
         token: token.unwrap_or_default().to_owned(),
     };
     match conn.open_uni().await {
@@ -211,7 +213,10 @@ impl AclPolicy for StrictAcl {
 
 /// Connect an already-bound endpoint to `gateway_addr` and serve data streams
 /// until the connection closes, using the mandatory [`StrictAcl`].
-pub async fn connect_and_serve(endpoint: &Endpoint, gateway_addr: iroh::EndpointAddr) -> Result<()> {
+pub async fn connect_and_serve(
+    endpoint: &Endpoint,
+    gateway_addr: iroh::EndpointAddr,
+) -> Result<()> {
     connect_and_serve_with_acl(endpoint, gateway_addr, Arc::new(StrictAcl)).await
 }
 
@@ -345,9 +350,8 @@ async fn handle_open(
         ));
     }
 
-    let addr = resolve_target(&open.target, open.port).map_err(|e| {
-        OpenReply::refused(wire::REPLY_DIAL_FAILED, format!("resolve failed: {e}"))
-    })?;
+    let addr = resolve_target(&open.target, open.port)
+        .map_err(|e| OpenReply::refused(wire::REPLY_DIAL_FAILED, format!("resolve failed: {e}")))?;
 
     // Authoritative check on the exact address we will dial (defeats DNS
     // rebinding to a private IP).

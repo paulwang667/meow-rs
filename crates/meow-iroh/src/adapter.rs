@@ -67,12 +67,14 @@ impl IrohAdapter {
     /// Force this adapter's reported online state (tests/advanced callers).
     /// `None` restores the default registry-backed check.
     pub fn set_online_override(&self, online: Option<bool>) {
-        self.online_override
-            .store(match online {
+        self.online_override.store(
+            match online {
                 None => 0,
                 Some(false) => 1,
                 Some(true) => 2,
-            }, Ordering::Relaxed);
+            },
+            Ordering::Relaxed,
+        );
     }
 
     /// Whether this edge is currently reachable.
@@ -88,7 +90,8 @@ impl IrohAdapter {
     pub fn with_global(config: IrohAdapterConfig) -> Result<Self> {
         let gateway = crate::gateway::gateway_global().ok_or_else(|| {
             MeowError::Config(
-                "iroh gateway is not configured; set MEOW_IROH_GATEWAY_KEY to a 64-char hex secret".into(),
+                "iroh gateway is not configured; set MEOW_IROH_GATEWAY_KEY to a 64-char hex secret"
+                    .into(),
             )
         })?;
         Ok(Self::new(config, Arc::clone(gateway)))

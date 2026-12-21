@@ -26,11 +26,11 @@ impl AclDecision {
 /// Ports that are routinely abused from residential proxies (mail relay,
 /// Windows file sharing, Redis). Refused even for public destinations.
 const BLOCKED_PORTS: &[u16] = &[
-    25,  // SMTP submission (open relay / spam)
-    135, // Windows RPC
-    139, // NetBIOS
-    445, // SMB
-    6379, // Redis
+    25,    // SMTP submission (open relay / spam)
+    135,   // Windows RPC
+    139,   // NetBIOS
+    445,   // SMB
+    6379,  // Redis
     11211, // Memcached
 ];
 
@@ -87,12 +87,7 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     let s = ip.segments();
     // IPv4-mapped: apply the v4 rules to the embedded address.
     if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
-        let v4 = Ipv4Addr::new(
-            (s[6] >> 8) as u8,
-            s[6] as u8,
-            (s[7] >> 8) as u8,
-            s[7] as u8,
-        );
+        let v4 = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
         return is_public_v4(v4);
     }
     // fc00::/7 unique local
@@ -169,7 +164,14 @@ mod tests {
 
     #[test]
     fn denies_ipv6_ula_linklocal_and_mapped_private() {
-        for ip in ["::1", "fc00::1", "fd12::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1"] {
+        for ip in [
+            "::1",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+        ] {
             let ip: IpAddr = ip.parse().unwrap();
             assert_eq!(check_ip(ip, 443), AclDecision::Deny, "{ip}");
         }

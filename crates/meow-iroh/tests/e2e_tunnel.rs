@@ -123,7 +123,10 @@ async fn curl_equivalent_flow_exits_via_edge() {
     // Wait for the edge to register with the gateway.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while !gateway.has_edge(&edge_id) {
-        assert!(tokio::time::Instant::now() < deadline, "edge did not register");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "edge did not register"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(gateway.edge_count(), 1);
@@ -150,9 +153,15 @@ async fn curl_equivalent_flow_exits_via_edge() {
         .await
         .expect("read did not time out")
         .expect("read echoed bytes");
-    assert_eq!(&echo, payload, "echoed bytes must round-trip through the edge");
+    assert_eq!(
+        &echo, payload,
+        "echoed bytes must round-trip through the edge"
+    );
 
-    assert_eq!(conn.remote_destination(), format!("127.0.0.1:{target_port}"));
+    assert_eq!(
+        conn.remote_destination(),
+        format!("127.0.0.1:{target_port}")
+    );
 
     // Half-close: finishing the send side must not break the read side.
     conn.shutdown().await.unwrap();
