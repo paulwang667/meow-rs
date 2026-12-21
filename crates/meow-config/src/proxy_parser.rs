@@ -6169,6 +6169,18 @@ fn parse_proxy_group_inner(
                 },
                 display: group_display(config),
             };
+            // OBS-02: install the byte-quota policy on the process-global
+            // observability recorder before the pool starts routing.
+            if config.quota_bytes.is_some()
+                || config.quota_enforce.is_some()
+                || config.quota_overrides.is_some()
+            {
+                meow_iroh::observability().set_quota(meow_iroh::QuotaConfig {
+                    default_limit: config.quota_bytes,
+                    per_credential: config.quota_overrides.clone().unwrap_or_default(),
+                    enforce: config.quota_enforce.unwrap_or(false),
+                });
+            }
             let group = meow_iroh::ResidentialPoolGroup::new(pool_config, members);
             group
                 .validate()

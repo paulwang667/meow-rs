@@ -1792,6 +1792,17 @@ pub struct RawProxyGroup {
     /// giving up (default 1 = no transparent retry).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_max: Option<usize>,
+    /// `residential-pool` only: OBS-02 default byte quota per credential
+    /// (`bytes_out + bytes_in`). `None` means unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_bytes: Option<u64>,
+    /// `residential-pool` only: refuse dials once a credential exceeds quota
+    /// (default false = warn-only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_enforce: Option<bool>,
+    /// `residential-pool` only: per-credential byte quota overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_overrides: Option<std::collections::HashMap<String, u64>>,
     /// `residential-pool` only: consecutive dial failures before an edge's
     /// circuit opens (default 3; 0 disables the breaker).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -9,12 +9,13 @@
 //! These views are diagnostics, not control surface: taking a snapshot never
 //! refreshes a sticky TTL, reaps an expired binding, or re-picks an edge.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
-    response::Json,
+    response::{IntoResponse, Json, Response},
 };
 use serde::{Deserialize, Serialize};
 
@@ -264,6 +265,73 @@ pub async fn get_meters(State(_state): State<Arc<AppState>>) -> Json<MeterRespon
     })
 }
 
+/// `GET /api/iroh/meters/export?format=csv|json` — export per-credential
+/// byte totals with the effective quota for billing/capacity analysis.
+#[derive(Debug, Deserialize)]
+pub struct ExportQuery {
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExportRow {
+    pub credential: String,
+    pub bytes_out: u64,
+    pub bytes_in: u64,
+    pub requests: u64,
+    pub used: u64,
+    pub limit: Option<u64>,
+}
+
+fn export_rows() -> Vec<ExportRow> {
+    let obs = meow_iroh::observability();
+    let quota = obs.quota_snapshot();
+    obs.meter_snapshot()
+        .into_iter()
+        .map(|m| {
+            let limit = quota
+                .per_credential
+                .get(&m.credential)
+                .copied()
+                .or(quota.default_limit);
+            let used = m.bytes_out.saturating_add(m.bytes_in);
+            ExportRow {
+                credential: m.credential,
+                bytes_out: m.bytes_out,
+                bytes_in: m.bytes_in,
+                requests: m.requests,
+                used,
+                limit,
+            }
+        })
+        .collect()
+}
+
+pub async fn export_meters(Query(query): Query<ExportQuery>) -> Response {
+    let rows = export_rows();
+    if query.format.as_deref() == Some("csv") {
+        let mut csv = String::from("credential,bytes_out,bytes_in,requests,used,limit\n");
+        for r in rows {
+            // Credentials are sanitized usernames (no commas/newlines by the
+            // targeting parser); quote defensively anyway.
+            let cred = r.credential.replace('"', "\"\"");
+            let limit = r.limit.map_or_else(String::new, |v| v.to_string());
+            let _ = writeln!(
+                csv,
+                "\"{cred}\",{},{},{},{},{}",
+                r.bytes_out, r.bytes_in, r.requests, r.used, limit
+            );
+        }
+        (
+            StatusCode::OK,
+            [("content-type", "text/csv; charset=utf-8")],
+            csv,
+        )
+            .into_response()
+    } else {
+        Json(rows).into_response()
+    }
+}
+
 /// `GET /api/iroh/egress` — self-observed public IP per edge, with drift and
 /// duplicate-exit metadata.
 #[derive(Debug, Serialize)]
@@ -330,6 +398,16 @@ fn alert_kind_json(kind: &meow_iroh::AlertKind) -> serde_json::Value {
             "kind": "sticky_fail_closed",
             "edge": edge.to_string(),
             "credential": credential
+        }),
+        QuotaExceeded {
+            credential,
+            used,
+            limit,
+        } => serde_json::json!({
+            "kind": "quota_exceeded",
+            "credential": credential,
+            "used": used,
+            "limit": limit
         }),
     }
 }
@@ -691,6 +769,17 @@ mod tests {
         assert_eq!(meter["requests"], 1);
         assert_eq!(meter["bytes_out"], 12);
         assert_eq!(meter["bytes_in"], 34);
+
+        // OBS-02: CSV export carries the credential and its byte totals.
+        let csv_resp = export_meters(Query(ExportQuery {
+            format: Some("csv".into()),
+        }))
+        .await;
+        assert_eq!(csv_resp.status(), StatusCode::OK);
+        let csv_body = csv_resp.into_body().collect().await.unwrap().to_bytes();
+        let csv = String::from_utf8(csv_body.to_vec()).unwrap();
+        assert!(csv.starts_with("credential,bytes_out,bytes_in,requests,used,limit"));
+        assert!(csv.contains(&format!("\"{marker}\",12,34,1,46,")));
 
         let egress = get_json(&state, "/api/iroh/egress").await;
         assert_eq!(egress["enabled"], true);

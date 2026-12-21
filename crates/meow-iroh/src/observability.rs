@@ -39,6 +39,9 @@ pub enum DialOutcome {
     NoCandidate,
     /// Sticky-bound edge failed in strict mode (fail-closed, no move).
     StickyFailClosed,
+    /// Credential exceeded its byte quota. With `enforce=false` this is
+    /// recorded as an alert/audit but the dial proceeds (warn-only).
+    QuotaExceeded,
 }
 
 impl DialOutcome {
@@ -48,6 +51,7 @@ impl DialOutcome {
             Self::Failed => "failed",
             Self::NoCandidate => "no_candidate",
             Self::StickyFailClosed => "sticky_fail_closed",
+            Self::QuotaExceeded => "quota_exceeded",
         }
     }
 }
@@ -144,6 +148,29 @@ pub struct MeterInfo {
     pub requests: u64,
 }
 
+/// OBS-02: byte quota policy. A credential's observed traffic is
+/// `bytes_out + bytes_in` from its [`MeterCounters`]. `default_limit` applies
+/// to every credential without an explicit override; `None` means unlimited.
+/// `enforce=false` (the default) makes a breach warn-only (alert + audit,
+/// dial proceeds); `enforce=true` makes the pool refuse the dial.
+#[derive(Debug, Clone, Default)]
+pub struct QuotaConfig {
+    pub default_limit: Option<u64>,
+    pub per_credential: HashMap<String, u64>,
+    pub enforce: bool,
+}
+
+/// Result of checking one credential against the quota policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaDecision {
+    /// Whether the dial may proceed under the current policy.
+    pub allowed: bool,
+    /// Whether the credential is over its byte limit (independent of policy).
+    pub exceeded: bool,
+    pub used: u64,
+    pub limit: Option<u64>,
+}
+
 /// Observed egress history for drift detection.
 #[derive(Debug, Clone)]
 pub struct EgressObservation {
@@ -179,6 +206,12 @@ pub enum AlertKind {
         edge: EndpointId,
         credential: String,
     },
+    /// A credential exceeded its byte quota (OBS-02).
+    QuotaExceeded {
+        credential: String,
+        used: u64,
+        limit: u64,
+    },
 }
 
 /// One alert event.
@@ -198,6 +231,8 @@ pub struct Observability {
     /// Bounded history so REST snapshots can show recent alerts even when
     /// nobody was subscribed at the time they fired.
     alert_log: parking_lot::Mutex<Vec<Alert>>,
+    /// OBS-02: byte quota policy, replaceable at runtime.
+    quota: parking_lot::RwLock<QuotaConfig>,
 }
 
 impl Default for Observability {
@@ -209,6 +244,7 @@ impl Default for Observability {
             egress: DashMap::new(),
             alerts,
             alert_log: parking_lot::Mutex::new(Vec::with_capacity(ALERT_CAPACITY)),
+            quota: parking_lot::RwLock::new(QuotaConfig::default()),
         }
     }
 }
@@ -260,6 +296,42 @@ impl Observability {
             .entry(credential.to_owned())
             .or_insert_with(|| Arc::new(MeterCounters::default()))
             .clone()
+    }
+
+    /// Replace the byte quota policy wholesale.
+    pub fn set_quota(&self, config: QuotaConfig) {
+        *self.quota.write() = config;
+    }
+
+    /// Snapshot of the current quota policy (per-credential limits included).
+    pub fn quota_snapshot(&self) -> QuotaConfig {
+        self.quota.read().clone()
+    }
+
+    /// OBS-02: check a credential's observed traffic against the quota policy.
+    /// Pure decision: the caller emits alerts / refuses the dial as policy
+    /// dictates. `used` is `bytes_out + bytes_in` (saturating).
+    pub fn check_quota(&self, credential: &str) -> QuotaDecision {
+        let (limit, enforce) = {
+            let q = self.quota.read();
+            let limit = q
+                .per_credential
+                .get(credential)
+                .copied()
+                .or(q.default_limit);
+            (limit, q.enforce)
+        };
+        let m = self.meter(credential);
+        let bytes_out = m.bytes_out.load(Ordering::Relaxed);
+        let bytes_in = m.bytes_in.load(Ordering::Relaxed);
+        let used = bytes_out.saturating_add(bytes_in);
+        let exceeded = limit.is_some_and(|limit| used > limit);
+        QuotaDecision {
+            allowed: !(exceeded && enforce),
+            exceeded,
+            used,
+            limit,
+        }
     }
 
     /// Snapshot of all credential meters, sorted by credential.
@@ -466,6 +538,43 @@ mod tests {
         assert_eq!(snap[0].bytes_out, 100);
         assert_eq!(snap[0].bytes_in, 50);
         assert_eq!(snap[0].requests, 1);
+    }
+
+    #[test]
+    fn quota_checks_default_override_and_enforce() {
+        let obs = Observability::default();
+        // Unlimited by default.
+        let d = obs.check_quota("u");
+        assert!(d.allowed && !d.exceeded && d.limit.is_none());
+        obs.meter("u").bytes_out.fetch_add(60, Ordering::Relaxed);
+        obs.meter("u").bytes_in.fetch_add(40, Ordering::Relaxed);
+
+        // Default limit 200: not exceeded (used=100).
+        obs.set_quota(QuotaConfig {
+            default_limit: Some(200),
+            enforce: true,
+            ..Default::default()
+        });
+        let d = obs.check_quota("u");
+        assert!(d.allowed && !d.exceeded && d.used == 100 && d.limit == Some(200));
+
+        // Per-credential override 80: exceeded and enforced → refused.
+        obs.set_quota(QuotaConfig {
+            default_limit: Some(200),
+            per_credential: HashMap::from([("u".to_owned(), 80)]),
+            enforce: true,
+        });
+        let d = obs.check_quota("u");
+        assert!(!d.allowed && d.exceeded && d.limit == Some(80));
+
+        // Warn-only: exceeded but still allowed.
+        obs.set_quota(QuotaConfig {
+            default_limit: Some(80),
+            enforce: false,
+            ..Default::default()
+        });
+        let d = obs.check_quota("u");
+        assert!(d.allowed && d.exceeded);
     }
 
     #[test]

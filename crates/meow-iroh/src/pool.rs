@@ -336,6 +336,59 @@ impl ProxyAdapter for ResidentialPoolGroup {
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         let targeting = self.targeting_of(metadata);
 
+        // OBS-02: byte-quota gate before any edge is dialed. Warn-only by
+        // default (alert + audit, dial proceeds); `enforce=true` refuses the
+        // dial with a 502-class error. Unmetered/anonymous flows use the
+        // "anonymous" bucket so a shared default limit still applies.
+        let obs = crate::observability::observability();
+        let quota_credential = if targeting.credential.is_empty() {
+            "anonymous"
+        } else {
+            targeting.credential.as_str()
+        };
+        let decision = obs.check_quota(quota_credential);
+        if decision.exceeded {
+            if !decision.allowed {
+                // enforce=true: refuse the dial. limit is guaranteed Some
+                // when exceeded is true.
+                let limit = decision.limit.unwrap_or(0);
+                obs.record_audit(crate::observability::AuditEvent {
+                    ts_ms: crate::observability::observability_now_ms(),
+                    trace_id: crate::observability::new_trace_id(),
+                    credential: quota_credential.to_owned(),
+                    session: targeting.session.as_ref().map(ToString::to_string),
+                    target: format!("{}:{}", metadata.host, metadata.dst_port),
+                    edge: None,
+                    outcome: crate::observability::DialOutcome::QuotaExceeded,
+                    error: Some(format!("quota {limit} exceeded (used {})", decision.used)),
+                    flow: Arc::new(TrafficFlow::default()),
+                });
+                obs.emit(crate::observability::Alert {
+                    ts_ms: crate::observability::observability_now_ms(),
+                    kind: crate::observability::AlertKind::QuotaExceeded {
+                        credential: quota_credential.to_owned(),
+                        used: decision.used,
+                        limit,
+                    },
+                });
+                return Err(MeowError::Proxy(format!(
+                    "residential-pool '{}': credential quota exceeded (used {} > {})",
+                    self.config.name, decision.used, limit
+                )));
+            }
+            // Warn-only: alert once per dial but keep the request flowing.
+            if let Some(limit) = decision.limit {
+                obs.emit(crate::observability::Alert {
+                    ts_ms: crate::observability::observability_now_ms(),
+                    kind: crate::observability::AlertKind::QuotaExceeded {
+                        credential: quota_credential.to_owned(),
+                        used: decision.used,
+                        limit,
+                    },
+                });
+            }
+        }
+
         // STICKY flows: a bound session must keep its exit IP. If the bound
         // edge exists but fails to dial, return the error — do NOT silently
         // move the session to another edge (spec §6.2, avoids breaking

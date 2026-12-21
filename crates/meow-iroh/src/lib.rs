@@ -41,7 +41,8 @@ pub use gateway::{
 };
 pub use observability::{
     new_trace_id, observability, observability_now_ms, Alert, AlertKind, AuditEvent, AuditView,
-    DialOutcome, EgressObservation, MeterCounters, MeterInfo, Observability,
+    DialOutcome, EgressObservation, MeterCounters, MeterInfo, Observability, QuotaConfig,
+    QuotaDecision,
 };
 pub use pool::{PoolBreakerInfo, PoolConfig, PoolStickyInfo, ResidentialPoolGroup};
 pub use relay::{parse_relay_urls, relay_mode, relay_urls_from_env, RELAY_URLS_ENV};
