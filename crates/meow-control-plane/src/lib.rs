@@ -9,6 +9,8 @@
 //! - **CP-04**: agent mode — outbound long-lived connection, multiplexed
 //!   heartbeat/command/metrics channels, edge-held secrets (`agent`).
 //! - **SEC-03**: RBAC and append-only audit (`rbac`, `audit`).
+//! - **SEC-04**: transport-encryption configuration layer (`tls`) — HTTPS
+//!   and agent mTLS config with fail-closed validation; real sockets deferred.
 //!
 //! The meow kernel is unchanged; the control plane is a standalone service
 //! that talks to each instance's `external-controller` as an actuator.
@@ -21,6 +23,7 @@ pub mod rbac;
 pub mod registry;
 pub mod rollout;
 pub mod server;
+pub mod tls;
 
 pub use agent::{
     duplex, Agent, AgentError, AgentHeartbeat, AgentHub, AgentLink, AgentMessage, CommandExecutor,
@@ -46,3 +49,7 @@ pub use rollout::{
     Rollout, RolloutEngine, RolloutError, RolloutStatus, RolloutStrategy,
 };
 pub use server::{build_router, AppState, DEFAULT_HEARTBEAT_TTL_MS};
+pub use tls::{
+    validate, AgentMtlsConfig, HttpsConfig, SecurityStore, TlsVersion, TransportSecurityConfig,
+    TransportStatus,
+};

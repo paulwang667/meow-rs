@@ -1,4 +1,4 @@
-//! CP-01 / CP-02 / CP-03 / CP-04 / SEC-03 HTTP surface (spec §10).
+//! CP-01 / CP-02 / CP-03 / CP-04 / SEC-03 / SEC-04 HTTP surface (spec §10).
 //!
 //! Routes are mounted under `/api/v1`. Every request passes through a Bearer
 //! auth middleware that resolves a [`Principal`]; handlers then enforce the
@@ -24,6 +24,7 @@ use crate::operation::{OperationEngine, OperationRequest};
 use crate::rbac::{AuthStore, Principal, Role};
 use crate::registry::{Heartbeat, Instance, InstanceRegistry, RegisterInstance};
 use crate::rollout::{RolloutEngine, RolloutError, RolloutStrategy};
+use crate::tls::{SecurityStore, TransportSecurityConfig};
 
 /// Default heartbeat TTL: 30 seconds.
 pub const DEFAULT_HEARTBEAT_TTL_MS: u64 = 30_000;
@@ -41,6 +42,8 @@ pub struct AppState {
     pub rollout: Arc<RolloutEngine>,
     pub operation: Arc<OperationEngine>,
     pub agent: Arc<AgentHub>,
+    /// SEC-04 transport-encryption configuration store.
+    pub security: Arc<SecurityStore>,
     /// Heartbeat freshness window in milliseconds.
     pub heartbeat_ttl_ms: u64,
     /// Default timeout for a command dispatched to an agent.
@@ -718,6 +721,65 @@ async fn get_agent_metrics(
     })))
 }
 
+// ─── SEC-04 transport encryption ───────────────────────────────────────────
+
+/// `GET /api/v1/security/transport` — redacted transport-encryption status
+/// (viewer+). Key paths and material are never exposed.
+async fn get_transport_security(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Viewer)?;
+    let status = state.security.status();
+    let (_, updated_at_ms, updated_by) = state.security.changelog();
+    Ok(Json(serde_json::json!({
+        "status": status,
+        "updated_at_ms": updated_at_ms,
+        "updated_by": updated_by,
+    })))
+}
+
+/// `PUT /api/v1/security/transport` — replace transport-encryption config
+/// (admin). Validation is fail-closed: an incomplete enabled transport is
+/// rejected with the full list of problems and the stored config is unchanged.
+async fn put_transport_security(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Json(config): Json<TransportSecurityConfig>,
+) -> Response {
+    if let Err(e) = require(&actor, Role::Admin) {
+        return e.into_response();
+    }
+    match state.security.apply(config, &actor.id, now_ms()) {
+        Ok(status) => {
+            // The status view is already redacted (no key paths/material).
+            let diff = serde_json::to_value(&status).unwrap_or(serde_json::Value::Null);
+            audit_ok(
+                &state,
+                &actor.id,
+                "security.transport.update",
+                "transport",
+                Some(diff),
+            );
+            Json(serde_json::to_value(status).unwrap_or_default()).into_response()
+        }
+        Err(issues) => {
+            audit_err(
+                &state,
+                &actor.id,
+                "security.transport.update",
+                "transport",
+                "invalid",
+            );
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "invalid transport config", "issues": issues })),
+            )
+                .into_response()
+        }
+    }
+}
+
 /// Build the control-plane router.
 pub fn build_router(state: AppState) -> Router {
     let instances = Router::new()
@@ -748,12 +810,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/{id}/heartbeat", get(get_agent_heartbeat))
         .route("/{id}/metrics", get(get_agent_metrics));
 
+    let security = Router::new().route(
+        "/transport",
+        get(get_transport_security).put(put_transport_security),
+    );
+
     Router::new()
         .nest("/api/v1/instances", instances)
         .nest("/api/v1/templates", templates)
         .nest("/api/v1/rollouts", rollouts)
         .nest("/api/v1/operations", operations)
         .nest("/api/v1/agents", agents)
+        .nest("/api/v1/security", security)
         .route("/api/v1/audit", get(get_audit))
         .layer(middleware::from_fn_with_state(
             state.clone(),

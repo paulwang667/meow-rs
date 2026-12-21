@@ -19,7 +19,7 @@ use meow_control_plane::rollout::{MaintenanceWindow, RecordingActuator, RolloutE
 use meow_control_plane::server::{
     build_router, AppState, DEFAULT_AGENT_COMMAND_TIMEOUT_MS, DEFAULT_HEARTBEAT_TTL_MS,
 };
-use meow_control_plane::{AuditLog, Heartbeat, RegisterInstance};
+use meow_control_plane::{AuditLog, Heartbeat, RegisterInstance, SecurityStore};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -82,6 +82,7 @@ fn fixture() -> Fixture {
         operation: Arc::new(OperationEngine::new(Arc::new(
             RecordingOperationActuator::new(),
         ))),
+        security: Arc::new(SecurityStore::new()),
         heartbeat_ttl_ms: DEFAULT_HEARTBEAT_TTL_MS,
         agent_command_timeout_ms: DEFAULT_AGENT_COMMAND_TIMEOUT_MS,
     };
