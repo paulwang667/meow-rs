@@ -444,6 +444,19 @@ pub async fn get_alerts(State(_state): State<Arc<AppState>>) -> Json<AlertRespon
     })
 }
 
+/// OBS-07: `GET /api/iroh/metrics/prometheus` — Prometheus text exposition of
+/// the data-plane diagnostic surface. Credentials are hashed and edge ids
+/// shortened; no token, username, or full endpoint id is exposed.
+pub async fn get_prometheus_metrics(State(_state): State<Arc<AppState>>) -> Response {
+    let body = meow_iroh::observability().prometheus_text();
+    (
+        StatusCode::OK,
+        [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
 // ─── ROUTE-01: write / invalidation endpoints ───────────────────────────────
 //
 // These mutate process state (gateway admission + live sticky bindings). They
@@ -785,6 +798,29 @@ mod tests {
         let csv = String::from_utf8(csv_body.to_vec()).unwrap();
         assert!(csv.starts_with("credential,bytes_out,bytes_in,requests,used,limit"));
         assert!(csv.contains(&format!("\"{marker}\",12,34,1,46,")));
+
+        // OBS-07: Prometheus text endpoint is scrapeable and redacted.
+        let prom_resp = create_router(Arc::clone(&state))
+            .oneshot(
+                Request::builder()
+                    .uri("/api/iroh/metrics/prometheus")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prom_resp.status(), StatusCode::OK);
+        assert_eq!(
+            prom_resp.headers()["content-type"],
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+        let prom_body = prom_resp.into_body().collect().await.unwrap().to_bytes();
+        let prom = String::from_utf8(prom_body.to_vec()).unwrap();
+        assert!(prom.contains("# TYPE meow_credential_bytes_out counter"));
+        assert!(
+            !prom.contains(marker),
+            "credential must not leak via metrics"
+        );
 
         let egress = get_json(&state, "/api/iroh/egress").await;
         assert_eq!(egress["enabled"], true);

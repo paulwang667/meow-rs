@@ -220,6 +220,22 @@ pub enum AlertKind {
     AuthBanned { source: String, ban_secs: u64 },
 }
 
+impl AlertKind {
+    /// Stable Prometheus label value for this alert category (OBS-07).
+    pub fn metric_name(&self) -> &'static str {
+        match self {
+            Self::EdgeOffline { .. } => "edge_offline",
+            Self::ExitDrift { .. } => "exit_drift",
+            Self::DuplicateExit { .. } => "duplicate_exit",
+            Self::BreakerOpen { .. } => "breaker_open",
+            Self::HighRelayRatio { .. } => "high_relay_ratio",
+            Self::StickyFailClosed { .. } => "sticky_fail_closed",
+            Self::QuotaExceeded { .. } => "quota_exceeded",
+            Self::AuthBanned { .. } => "auth_banned",
+        }
+    }
+}
+
 /// One alert event.
 #[derive(Debug, Clone)]
 pub struct Alert {
@@ -637,6 +653,131 @@ impl Observability {
     pub fn subscribe_alerts(&self) -> broadcast::Receiver<Alert> {
         self.alerts.subscribe()
     }
+
+    /// OBS-07: render the data-plane diagnostic surface as Prometheus text
+    /// exposition (v0.0.4). Credentials are hashed to an opaque short label
+    /// and edge ids are shortened, so no token, username, or full endpoint
+    /// id leaves the process via the metrics endpoint.
+    pub fn prometheus_text(&self) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+
+        fn cred_label(credential: &str) -> String {
+            let digest = Sha256::digest(credential.as_bytes());
+            let hex = hex::encode(digest);
+            format!("cred_{}", &hex[..8])
+        }
+        fn esc(s: &str) -> String {
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+        }
+
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "# HELP meow_credential_bytes_out Bytes uploaded by a credential (gateway direction)."
+        );
+        let _ = writeln!(out, "# TYPE meow_credential_bytes_out counter");
+        let _ = writeln!(
+            out,
+            "# HELP meow_credential_bytes_in Bytes downloaded by a credential (edge direction)."
+        );
+        let _ = writeln!(out, "# TYPE meow_credential_bytes_in counter");
+        let _ = writeln!(
+            out,
+            "# HELP meow_credential_requests Dial requests by a credential."
+        );
+        let _ = writeln!(out, "# TYPE meow_credential_requests counter");
+        for m in self.meter_snapshot() {
+            let label = esc(&cred_label(&m.credential));
+            let _ = writeln!(
+                out,
+                "meow_credential_bytes_out{{credential=\"{label}\"}} {}",
+                m.bytes_out
+            );
+            let _ = writeln!(
+                out,
+                "meow_credential_bytes_in{{credential=\"{label}\"}} {}",
+                m.bytes_in
+            );
+            let _ = writeln!(
+                out,
+                "meow_credential_requests{{credential=\"{label}\"}} {}",
+                m.requests
+            );
+        }
+
+        let quota = self.quota_snapshot();
+        let _ = writeln!(
+            out,
+            "# HELP meow_quota_used Observed bytes (out+in) for quota evaluation."
+        );
+        let _ = writeln!(out, "# TYPE meow_quota_used gauge");
+        let _ = writeln!(
+            out,
+            "# HELP meow_quota_limit Effective byte limit for a credential (0 = unlimited)."
+        );
+        let _ = writeln!(out, "# TYPE meow_quota_limit gauge");
+        for m in self.meter_snapshot() {
+            let label = esc(&cred_label(&m.credential));
+            let limit = quota
+                .per_credential
+                .get(&m.credential)
+                .copied()
+                .or(quota.default_limit)
+                .unwrap_or(0);
+            let _ = writeln!(
+                out,
+                "meow_quota_used{{credential=\"{label}\"}} {}",
+                m.bytes_out.saturating_add(m.bytes_in)
+            );
+            let _ = writeln!(out, "meow_quota_limit{{credential=\"{label}\"}} {limit}");
+        }
+
+        let mut alert_counts: HashMap<&'static str, usize> = HashMap::new();
+        for a in self.alert_snapshot() {
+            *alert_counts.entry(a.kind.metric_name()).or_insert(0) += 1;
+        }
+        let _ = writeln!(
+            out,
+            "# HELP meow_alert_total Alerts observed by kind (bounded in-memory window)."
+        );
+        let _ = writeln!(out, "# TYPE meow_alert_total counter");
+        let mut kinds: Vec<_> = alert_counts.into_iter().collect();
+        kinds.sort_by_key(|(k, _)| *k);
+        for (kind, count) in kinds {
+            let _ = writeln!(out, "meow_alert_total{{kind=\"{kind}\"}} {count}");
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP meow_egress_changes Observed egress IP changes for an edge."
+        );
+        let _ = writeln!(out, "# TYPE meow_egress_changes counter");
+        for (edge, obs) in self.egress_snapshot() {
+            let _ = writeln!(
+                out,
+                "meow_egress_changes{{edge=\"{}\"}} {}",
+                edge.fmt_short(),
+                obs.changes
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP meow_relay_ratio Recent relay-link ratio for an edge (0-1)."
+        );
+        let _ = writeln!(out, "# TYPE meow_relay_ratio gauge");
+        for (edge, ratio, _samples) in self.relay_ratio_snapshot() {
+            let _ = writeln!(
+                out,
+                "meow_relay_ratio{{edge=\"{}\"}} {ratio:.6}",
+                edge.fmt_short()
+            );
+        }
+        out
+    }
 }
 
 // ─── Process-global recorder ────────────────────────────────────────────────
@@ -876,5 +1017,30 @@ mod tests {
             AlertKind::StickyFailClosed { edge, credential }
                 if *edge == e && credential == "tenant"
         ));
+    }
+
+    #[test]
+    fn prometheus_text_is_scrapeable_and_redacted() {
+        let obs = Observability::default();
+        obs.meter("tenant-secret-user").add_io(12, 34);
+        obs.meter("tenant-secret-user")
+            .requests
+            .store(2, Ordering::Relaxed);
+        obs.emit(Alert {
+            ts_ms: 1,
+            kind: AlertKind::QuotaExceeded {
+                credential: "tenant-secret-user".into(),
+                used: 46,
+                limit: 40,
+            },
+        });
+        let text = obs.prometheus_text();
+        assert!(text.contains("# TYPE meow_credential_bytes_out counter"));
+        assert!(text.contains("meow_credential_bytes_out{credential=\"cred_"));
+        assert!(text.contains("# TYPE meow_alert_total counter"));
+        assert!(text.contains("meow_alert_total{kind=\"quota_exceeded\"} 1"));
+        // No raw credential or secret material may appear in the exposition.
+        assert!(!text.contains("tenant-secret-user"));
+        assert!(!text.contains("secret"));
     }
 }

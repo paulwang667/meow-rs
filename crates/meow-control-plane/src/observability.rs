@@ -18,7 +18,7 @@
 //! No alert payload ever carries a secret: drift carries only content hashes,
 //! and delay/expiry carry only ids and numbers.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -74,6 +74,19 @@ pub enum AlertKind {
         provider: String,
         expires_in_secs: u64,
     },
+}
+
+impl AlertKind {
+    /// Stable Prometheus label value for this alert category (OBS-07).
+    pub fn metric_name(&self) -> &'static str {
+        match self {
+            Self::InstanceOffline { .. } => "instance_offline",
+            Self::DriftDetected { .. } => "drift_detected",
+            Self::CanaryFailure { .. } => "canary_failure",
+            Self::NodeDelaySpike { .. } => "node_delay_spike",
+            Self::SubscriptionExpiry { .. } => "subscription_expiry",
+        }
+    }
 }
 
 /// One alert record.
@@ -385,6 +398,96 @@ impl FleetAggregator {
     }
 }
 
+/// OBS-07: render control-plane fleet diagnostics as Prometheus text
+/// exposition (v0.0.4). Inputs are snapshots taken by the caller; this
+/// function is pure and never blocks the data path. Instance ids are treated
+/// as opaque labels and alert payloads are reduced to their category only —
+/// no config hashes, provider names, or secrets are emitted.
+pub fn render_prometheus(
+    alerts: &[Alert],
+    totals: &FleetTotals,
+    per_instance: &[FleetNode],
+    history_len: usize,
+) -> String {
+    use std::fmt::Write as _;
+    fn esc(s: &str) -> String {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# HELP meow_fleet_instances Instances reporting in the latest sample window."
+    );
+    let _ = writeln!(out, "# TYPE meow_fleet_instances gauge");
+    let _ = writeln!(out, "meow_fleet_instances {}", totals.instances);
+    let _ = writeln!(
+        out,
+        "# HELP meow_fleet_traffic_up Fleet bytes uploaded (latest per instance)."
+    );
+    let _ = writeln!(out, "# TYPE meow_fleet_traffic_up gauge");
+    let _ = writeln!(out, "meow_fleet_traffic_up {}", totals.traffic_up);
+    let _ = writeln!(
+        out,
+        "# HELP meow_fleet_traffic_down Fleet bytes downloaded (latest per instance)."
+    );
+    let _ = writeln!(out, "# TYPE meow_fleet_traffic_down gauge");
+    let _ = writeln!(out, "meow_fleet_traffic_down {}", totals.traffic_down);
+    let _ = writeln!(
+        out,
+        "# HELP meow_fleet_active_connections Active connections across the fleet."
+    );
+    let _ = writeln!(out, "# TYPE meow_fleet_active_connections gauge");
+    let _ = writeln!(
+        out,
+        "meow_fleet_active_connections {}",
+        totals.active_connections
+    );
+
+    let _ = writeln!(out, "# HELP meow_fleet_node_traffic_up Per-instance bytes uploaded (summed over retained history).");
+    let _ = writeln!(out, "# TYPE meow_fleet_node_traffic_up counter");
+    let _ = writeln!(out, "# HELP meow_fleet_node_traffic_down Per-instance bytes downloaded (summed over retained history).");
+    let _ = writeln!(out, "# TYPE meow_fleet_node_traffic_down counter");
+    for node in per_instance {
+        let label = esc(&node.instance_id);
+        let _ = writeln!(
+            out,
+            "meow_fleet_node_traffic_up{{instance=\"{label}\"}} {}",
+            node.traffic_up
+        );
+        let _ = writeln!(
+            out,
+            "meow_fleet_node_traffic_down{{instance=\"{label}\"}} {}",
+            node.traffic_down
+        );
+    }
+
+    let mut counts: HashMap<&'static str, usize> = HashMap::new();
+    for a in alerts {
+        *counts.entry(a.kind.metric_name()).or_insert(0) += 1;
+    }
+    let _ = writeln!(
+        out,
+        "# HELP meow_cp_alert_total Control-plane alerts by kind (bounded in-memory window)."
+    );
+    let _ = writeln!(out, "# TYPE meow_cp_alert_total counter");
+    let mut kinds: Vec<_> = counts.into_iter().collect();
+    kinds.sort_by_key(|(k, _)| *k);
+    for (kind, count) in kinds {
+        let _ = writeln!(out, "meow_cp_alert_total{{kind=\"{kind}\"}} {count}");
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP meow_fleet_history_len Retained fleet samples (in-memory bounded ring)."
+    );
+    let _ = writeln!(out, "# TYPE meow_fleet_history_len gauge");
+    let _ = writeln!(out, "meow_fleet_history_len {history_len}");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,5 +587,34 @@ mod tests {
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].traffic_up, 40);
         assert_eq!(nodes[0].samples, 2);
+    }
+
+    #[test]
+    fn render_prometheus_contains_fleet_and_alert_metrics() {
+        let agg = FleetAggregator::new();
+        agg.record(sample(100, "node-1", 10, 20));
+        let alerts = vec![Alert {
+            id: 1,
+            ts_ms: 100,
+            severity: Severity::Warning,
+            kind: AlertKind::DriftDetected {
+                instance_id: "node-1".into(),
+                expected_hash: "deadbeef".into(),
+                actual_hash: "cafebabe".into(),
+            },
+        }];
+        let text = render_prometheus(
+            &alerts,
+            &agg.totals(),
+            &agg.per_instance(),
+            agg.history().len(),
+        );
+        assert!(text.contains("# TYPE meow_fleet_instances gauge"));
+        assert!(text.contains("meow_fleet_traffic_up 10"));
+        assert!(text.contains("meow_fleet_node_traffic_up{instance=\"node-1\"} 10"));
+        assert!(text.contains("meow_cp_alert_total{kind=\"drift_detected\"} 1"));
+        // Alert payloads (hashes) must not be emitted, only the category.
+        assert!(!text.contains("deadbeef"));
+        assert!(!text.contains("cafebabe"));
     }
 }

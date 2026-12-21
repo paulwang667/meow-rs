@@ -345,3 +345,44 @@ async fn canary_failure_raises_alert() {
     let alerts = f.alerts.snapshot();
     assert!(has_kind(&alerts, "canary_failure"), "canary alert emitted");
 }
+
+#[tokio::test]
+async fn prometheus_endpoint_is_text_and_viewer_readable() {
+    let f = fixture();
+    let sample = json!({"ts_ms": 100, "instance_id": "edge-1", "traffic_up": 10, "traffic_down": 20, "active_connections": 2});
+    let (status, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/metrics/fleet",
+        Some("operator-token"),
+        Some(sample),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let req = Request::builder()
+        .uri("/api/v1/metrics/prometheus")
+        .header(header::AUTHORIZATION, "Bearer viewer-token")
+        .body(Body::empty())
+        .unwrap();
+    let resp = f.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()[header::CONTENT_TYPE],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(text.contains("# TYPE meow_fleet_instances gauge"));
+    assert!(text.contains("meow_fleet_traffic_up 10"));
+
+    // No token required is rejected; viewer+ is enforced.
+    let req = Request::builder()
+        .uri("/api/v1/metrics/prometheus")
+        .body(Body::empty())
+        .unwrap();
+    let resp = f.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}

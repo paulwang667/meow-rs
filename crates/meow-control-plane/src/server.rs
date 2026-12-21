@@ -21,7 +21,7 @@ use crate::agent::AgentHub;
 use crate::audit::{redact_json, AuditEntry, AuditLog};
 use crate::config::{self, ConfigStore, RenderContext, SaveTemplate};
 use crate::observability::{
-    AlertKind, AlertLog, DriftDetector, FleetAggregator, FleetSample, Severity,
+    render_prometheus, AlertKind, AlertLog, DriftDetector, FleetAggregator, FleetSample, Severity,
 };
 use crate::operation::{OperationEngine, OperationRequest};
 use crate::rbac::{AuthStore, Principal, Role};
@@ -842,6 +842,32 @@ async fn get_fleet_metrics(
     })))
 }
 
+/// `GET /api/v1/metrics/prometheus` — Prometheus text exposition of the
+/// control-plane fleet surface (viewer+). Scraping this endpoint with
+/// Prometheus/VictoriaMetrics provides long-term retention; the in-process
+/// history is a bounded ring only.
+async fn get_prometheus_metrics(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Response, ApiError> {
+    require(&actor, Role::Viewer)?;
+    let body = render_prometheus(
+        &state.alerts.snapshot(),
+        &state.fleet.totals(),
+        &state.fleet.per_instance(),
+        state.fleet.history().len(),
+    );
+    Ok((
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response())
+}
+
 /// `POST /api/v1/metrics/fleet` — record one batched sample (operator+).
 /// Real deployments feed this from the agent metrics path; the endpoint lets
 /// the aggregation be validated in-process until real nodes are available.
@@ -969,6 +995,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/metrics/fleet",
             get(get_fleet_metrics).post(record_fleet_sample),
         )
+        .route("/api/v1/metrics/prometheus", get(get_prometheus_metrics))
         .route("/api/v1/drift/check", post(check_drift))
         .route("/api/v1/health/sweep", post(health_sweep))
         .route("/api/v1/audit", get(get_audit))

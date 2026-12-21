@@ -665,6 +665,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/iroh/meters/export", get(crate::iroh::export_meters))
         .route("/api/iroh/egress", get(crate::iroh::get_egress))
         .route("/api/iroh/alerts", get(crate::iroh::get_alerts))
+        .route(
+            "/api/iroh/metrics/prometheus",
+            get(crate::iroh::get_prometheus_metrics),
+        )
         .route("/api/iroh/edges/allow", post(crate::iroh::allow_edge))
         .route("/api/iroh/edges/{id}/kick", post(crate::iroh::kick_edge))
         .route("/api/iroh/edges/{id}", delete(crate::iroh::revoke_edge))
