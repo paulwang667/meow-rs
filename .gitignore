@@ -1,4 +1,6 @@
 /target
+# WorkBuddy local session data (memory/logs) — not project source.
+.workbuddy/
 config.yaml
 config.yaml.bak
 config.yaml.tmp
