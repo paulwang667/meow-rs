@@ -10,8 +10,10 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
+use meow_control_plane::config::ConfigStore;
 use meow_control_plane::rbac::{AuthStore, Principal, Role};
 use meow_control_plane::registry::{InstanceRegistry, Transport};
+use meow_control_plane::rollout::{MaintenanceWindow, RecordingActuator, RolloutEngine};
 use meow_control_plane::server::{build_router, AppState, DEFAULT_HEARTBEAT_TTL_MS};
 use meow_control_plane::{AuditLog, Heartbeat, RegisterInstance};
 use serde_json::{json, Value};
@@ -47,6 +49,11 @@ fn test_state() -> AppState {
         registry: Arc::new(InstanceRegistry::new()),
         auth: Arc::new(auth),
         audit: Arc::new(AuditLog::new()),
+        config: Arc::new(ConfigStore::new()),
+        rollout: Arc::new(RolloutEngine::new(
+            Arc::new(RecordingActuator::new()),
+            MaintenanceWindow::new(0, 0), // always allowed
+        )),
         heartbeat_ttl_ms: DEFAULT_HEARTBEAT_TTL_MS,
     }
 }

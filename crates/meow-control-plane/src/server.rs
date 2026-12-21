@@ -1,4 +1,4 @@
-//! CP-01 / SEC-03 HTTP surface (spec §10).
+//! CP-01 / CP-02 / SEC-03 HTTP surface (spec §10).
 //!
 //! Routes are mounted under `/api/v1`. Every request passes through a Bearer
 //! auth middleware that resolves a [`Principal`]; handlers then enforce the
@@ -18,8 +18,10 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 
 use crate::audit::{redact_json, AuditEntry, AuditLog};
+use crate::config::{self, ConfigStore, RenderContext, SaveTemplate};
 use crate::rbac::{AuthStore, Principal, Role};
 use crate::registry::{Heartbeat, Instance, InstanceRegistry, RegisterInstance};
+use crate::rollout::{RolloutEngine, RolloutError, RolloutStrategy};
 
 /// Default heartbeat TTL: 30 seconds.
 pub const DEFAULT_HEARTBEAT_TTL_MS: u64 = 30_000;
@@ -30,6 +32,8 @@ pub struct AppState {
     pub registry: Arc<InstanceRegistry>,
     pub auth: Arc<AuthStore>,
     pub audit: Arc<AuditLog>,
+    pub config: Arc<ConfigStore>,
+    pub rollout: Arc<RolloutEngine>,
     /// Heartbeat freshness window in milliseconds.
     pub heartbeat_ttl_ms: u64,
 }
@@ -274,6 +278,249 @@ async fn get_audit(
     ))
 }
 
+// ─── CP-02: config center handlers ────────────────────────────────────────
+
+/// `GET /api/v1/templates` — list templates (viewer+).
+async fn list_templates(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Viewer)?;
+    Ok(Json(
+        serde_json::json!({"templates": state.config.list_templates()}),
+    ))
+}
+
+/// `POST /api/v1/templates` — save a template (operator+).
+async fn save_template(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Json(input): Json<SaveTemplate>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    require(&actor, Role::Operator)?;
+    let id = input.id.clone().unwrap_or_else(|| input.name.clone());
+    let template = state.config.save_template(input);
+    audit_ok(
+        &state,
+        &actor.id,
+        "config.template.save",
+        &id,
+        Some(serde_json::to_value(&template).unwrap_or(serde_json::Value::Null)),
+    );
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(template).unwrap()),
+    ))
+}
+
+/// `POST /api/v1/templates/{id}/render` — render a template for one instance.
+/// Body: `{"instance_id": "...", "attributes": {"listen_port": "7890"}}`.
+/// Stores the rendered YAML as an immutable content-hash version and returns
+/// it together with a diff against the template's latest version (viewer+).
+async fn render_template(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Viewer)?;
+    let template = state
+        .config
+        .get_template(&id)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "template not found"))?;
+    let instance_id = body
+        .get("instance_id")
+        .and_then(|v| v.as_str())
+        .ok_or(ApiError(StatusCode::BAD_REQUEST, "instance_id required"))?;
+    let instance = state
+        .registry
+        .get(instance_id)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "instance not found"))?;
+
+    let ctx = RenderContext::from_instance(&instance);
+    if let Some(extras) = body.get("attributes").and_then(|v| v.as_object()) {
+        let pairs: Vec<(String, String)> = extras
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned()))
+            .collect();
+        ctx.extend(pairs);
+    }
+
+    let rendered = config::render(&template.body, &ctx)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, render_error_message(&e)))?;
+    let latest = state.config.latest_version(&id);
+    let version = state
+        .config
+        .put_version(&id, &rendered, &actor.id, now_ms());
+    let diff = latest
+        .as_ref()
+        .map(|old| config::diff(&old.rendered_yaml, &rendered));
+
+    Ok(Json(serde_json::json!({
+        "version": version,
+        "diff": diff,
+    })))
+}
+
+/// `GET /api/v1/templates/{id}/versions` — version history (viewer+).
+async fn template_versions(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Viewer)?;
+    let versions = state.config.versions_for(&id);
+    Ok(Json(
+        serde_json::json!({"versions": versions, "count": versions.len()}),
+    ))
+}
+
+/// Map a render error to a static HTTP message (ApiError needs &'static str).
+fn render_error_message(e: &config::RenderError) -> &'static str {
+    match e {
+        config::RenderError::UnresolvedVariables(_) => "unresolved template variables",
+        config::RenderError::MalformedPlaceholder => "malformed template placeholder",
+        config::RenderError::SecretInConfig => "rendered config contains a secret",
+        config::RenderError::TemplateNotFound(_) => "template not found",
+    }
+}
+
+/// `POST /api/v1/rollouts` — start a rollout (operator+).
+/// Body: `{"template_id":"...", "version_hash":"...(optional)", "group":"ap-east",
+/// "strategy":"canary"|"full"}`.
+async fn start_rollout(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Operator)?;
+    let template_id = body
+        .get("template_id")
+        .and_then(|v| v.as_str())
+        .ok_or(ApiError(StatusCode::BAD_REQUEST, "template_id required"))?;
+    let version = match body.get("version_hash").and_then(|v| v.as_str()) {
+        Some(hash) => state
+            .config
+            .get_version(hash)
+            .ok_or(ApiError(StatusCode::NOT_FOUND, "version not found"))?,
+        None => state
+            .config
+            .latest_version(template_id)
+            .ok_or(ApiError(StatusCode::NOT_FOUND, "no version for template"))?,
+    };
+    let group = body
+        .get("group")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let strategy = match body.get("strategy").and_then(|v| v.as_str()) {
+        Some("canary") => RolloutStrategy::Canary,
+        Some("full") | None => RolloutStrategy::Full,
+        Some(_) => return Err(ApiError(StatusCode::BAD_REQUEST, "invalid strategy")),
+    };
+
+    // Eligible = online instances, optionally filtered by region/role tag.
+    let targets: Vec<String> = state
+        .registry
+        .eligible(false)
+        .into_iter()
+        .filter(|i| {
+            group.is_empty()
+                || i.tags.region.as_deref() == Some(group.as_str())
+                || i.tags.role.as_deref() == Some(group.as_str())
+        })
+        .map(|i| i.id)
+        .collect();
+
+    let result = state
+        .rollout
+        .start(&version, &group, strategy, targets, now_ms());
+    match result {
+        Ok(rollout) => {
+            audit_ok(
+                &state,
+                &actor.id,
+                "config.rollout.start",
+                &rollout.id,
+                Some(serde_json::json!({
+                    "version": version.hash,
+                    "group": group,
+                    "strategy": format!("{strategy:?}"),
+                })),
+            );
+            Ok(Json(serde_json::to_value(rollout).unwrap()))
+        }
+        Err(e) => {
+            let msg = match e {
+                RolloutError::OutsideMaintenanceWindow => "outside maintenance window",
+                RolloutError::NoTargets => "no eligible targets",
+                RolloutError::VersionNotFound(_) => "version not found",
+            };
+            audit_err(&state, &actor.id, "config.rollout.start", template_id, msg);
+            Err(ApiError(StatusCode::CONFLICT, rollout_error_message(&e)))
+        }
+    }
+}
+
+fn rollout_error_message(e: &RolloutError) -> &'static str {
+    match e {
+        RolloutError::OutsideMaintenanceWindow => "outside maintenance window",
+        RolloutError::NoTargets => "no eligible targets",
+        RolloutError::VersionNotFound(_) => "version not found",
+    }
+}
+
+/// `GET /api/v1/rollouts` — list rollouts (viewer+).
+async fn list_rollouts(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Viewer)?;
+    let rollouts = state.rollout.list();
+    Ok(Json(
+        serde_json::json!({"rollouts": rollouts, "count": rollouts.len()}),
+    ))
+}
+
+/// `GET /api/v1/rollouts/{id}` — progress + results (viewer+).
+async fn get_rollout(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Viewer)?;
+    state
+        .rollout
+        .get(&id)
+        .map(|r| Json(serde_json::to_value(r).unwrap()))
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "rollout not found"))
+}
+
+/// `POST /api/v1/rollouts/{id}/rollback` — one-click rollback (operator+).
+async fn rollback_rollout(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Operator)?;
+    match state.rollout.rollback(&id, now_ms()) {
+        Ok(rollout) => {
+            audit_ok(&state, &actor.id, "config.rollout.rollback", &id, None);
+            Ok(Json(serde_json::to_value(rollout).unwrap()))
+        }
+        Err(e) => {
+            audit_err(
+                &state,
+                &actor.id,
+                "config.rollout.rollback",
+                &id,
+                "not_found",
+            );
+            Err(ApiError(StatusCode::NOT_FOUND, rollout_error_message(&e)))
+        }
+    }
+}
+
 /// Build the control-plane router.
 pub fn build_router(state: AppState) -> Router {
     let instances = Router::new()
@@ -284,8 +531,20 @@ pub fn build_router(state: AppState) -> Router {
         .route("/{id}/degraded", post(mark_degraded))
         .route("/{id}", delete(remove_instance));
 
+    let templates = Router::new()
+        .route("/", get(list_templates).post(save_template))
+        .route("/{id}/render", post(render_template))
+        .route("/{id}/versions", get(template_versions));
+
+    let rollouts = Router::new()
+        .route("/", get(list_rollouts).post(start_rollout))
+        .route("/{id}", get(get_rollout))
+        .route("/{id}/rollback", post(rollback_rollout));
+
     Router::new()
         .nest("/api/v1/instances", instances)
+        .nest("/api/v1/templates", templates)
+        .nest("/api/v1/rollouts", rollouts)
         .route("/api/v1/audit", get(get_audit))
         .layer(middleware::from_fn_with_state(
             state.clone(),
