@@ -40,9 +40,9 @@ pub use gateway::{
     EdgeAdmission, EdgeInfo, IrohGateway, SecretKeyBytes, TokenHash, GATEWAY_KEY_ENV,
 };
 pub use observability::{
-    new_trace_id, observability, observability_now_ms, Alert, AlertKind, AuditEvent, AuditView,
-    DialOutcome, EgressObservation, MeterCounters, MeterInfo, Observability, QuotaConfig,
-    QuotaDecision,
+    emit_auth_banned, mask_ip, new_trace_id, observability, observability_now_ms, Alert, AlertKind,
+    AuditEvent, AuditView, DialOutcome, EgressObservation, MeterCounters, MeterInfo, Observability,
+    QuotaConfig, QuotaDecision, RelayPolicy,
 };
 pub use pool::{PoolBreakerInfo, PoolConfig, PoolStickyInfo, ResidentialPoolGroup};
 pub use relay::{parse_relay_urls, relay_mode, relay_urls_from_env, RELAY_URLS_ENV};

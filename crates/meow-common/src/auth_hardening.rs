@@ -162,11 +162,14 @@ impl HardenedCredentials {
 }
 
 /// Per-source-IP failure counter with a temporary ban window.
-#[derive(Debug)]
 pub struct FailureLimiter {
     max_failures: u32,
     ban: Duration,
     state: Mutex<HashMap<IpAddr, FailureState>>,
+    /// OBS-04: optional hook fired when a source first crosses the ban
+    /// threshold. Kept as a plain callback so `meow-common` does not depend
+    /// on the observability crate; the app layer wires it to an alert emit.
+    on_ban: Option<Arc<dyn Fn(IpAddr, Duration) + Send + Sync>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -176,13 +179,35 @@ struct FailureState {
     banned_until: Option<std::time::Instant>,
 }
 
+impl std::fmt::Debug for FailureLimiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FailureLimiter")
+            .field("max_failures", &self.max_failures)
+            .field("ban", &self.ban)
+            .field("state", &self.state)
+            .field("on_ban", &self.on_ban.as_ref().map(|_| "<hook>"))
+            .finish()
+    }
+}
+
 impl FailureLimiter {
     pub fn new(max_failures: u32, ban: Duration) -> Self {
         Self {
             max_failures,
             ban,
             state: Mutex::new(HashMap::new()),
+            on_ban: None,
         }
+    }
+
+    /// OBS-04: install a hook fired when a source first crosses the ban
+    /// threshold. The callback receives the banned source IP and ban window.
+    pub fn with_on_ban<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(IpAddr, Duration) + Send + Sync + 'static,
+    {
+        self.on_ban = Some(Arc::new(hook));
+        self
     }
 
     /// Whether this source is currently banned. A banned IP is refused before
@@ -206,14 +231,26 @@ impl FailureLimiter {
     /// Record a failed authentication. Reaching `max_failures` opens a ban
     /// window; further failures during the ban extend it from the latest try.
     pub fn record_failure(&self, ip: &IpAddr) {
-        let mut state = self.state.lock();
-        let entry = state.entry(*ip).or_insert(FailureState {
-            failures: 0,
-            banned_until: None,
-        });
-        entry.failures = entry.failures.saturating_add(1);
-        if entry.failures >= self.max_failures {
-            entry.banned_until = Some(std::time::Instant::now() + self.ban);
+        let just_banned = {
+            let mut state = self.state.lock();
+            let entry = state.entry(*ip).or_insert(FailureState {
+                failures: 0,
+                banned_until: None,
+            });
+            let before = entry.failures;
+            entry.failures = entry.failures.saturating_add(1);
+            let now = std::time::Instant::now();
+            if entry.failures >= self.max_failures {
+                entry.banned_until = Some(now + self.ban);
+            }
+            // Fire only on the transition into the ban, not on every failure
+            // while banned, to keep alerts meaningful.
+            before < self.max_failures && entry.failures >= self.max_failures
+        };
+        if just_banned {
+            if let Some(hook) = &self.on_ban {
+                hook(*ip, self.ban);
+            }
         }
     }
 
@@ -338,6 +375,24 @@ mod tests {
         assert_eq!(limiter.banned_count(), 1);
         limiter.record_success(&ip);
         assert!(!limiter.is_banned(&ip));
+    }
+
+    #[test]
+    fn on_ban_hook_fires_once_on_threshold_crossing() {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let hits2 = Arc::clone(&hits);
+        let limiter =
+            FailureLimiter::new(2, Duration::from_secs(30)).with_on_ban(move |ip, ban| {
+                hits2.lock().push((ip, ban));
+            });
+        let ip: IpAddr = "198.51.100.7".parse().unwrap();
+        limiter.record_failure(&ip); // 1/2 — no hook
+        assert!(hits.lock().is_empty());
+        limiter.record_failure(&ip); // 2/2 — ban, hook fires
+        assert_eq!(hits.lock().len(), 1);
+        assert_eq!(hits.lock()[0], (ip, Duration::from_secs(30)));
+        limiter.record_failure(&ip); // still banned — no new hook
+        assert_eq!(hits.lock().len(), 1);
     }
 
     #[test]

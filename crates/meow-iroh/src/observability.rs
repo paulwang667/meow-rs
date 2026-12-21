@@ -13,6 +13,7 @@
 //! the `session` field but never as a secret).
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -212,6 +213,9 @@ pub enum AlertKind {
         used: u64,
         limit: u64,
     },
+    /// A source IP was temporarily banned after too many auth failures
+    /// (OBS-04). `source` is already masked by the emitter.
+    AuthBanned { source: String, ban_secs: u64 },
 }
 
 /// One alert event.
@@ -221,12 +225,70 @@ pub struct Alert {
     pub kind: AlertKind,
 }
 
+/// OBS-04: relay-ratio alerting policy.
+#[derive(Debug, Clone, Copy)]
+pub struct RelayPolicy {
+    /// Minimum samples before a relay-ratio alert is considered.
+    pub window: usize,
+    /// Relay ratio above which an alert fires.
+    pub threshold: f64,
+}
+
+impl Default for RelayPolicy {
+    fn default() -> Self {
+        Self {
+            window: 20,
+            threshold: 0.5,
+        }
+    }
+}
+
+/// OBS-04: bounded sliding window of recent link types for one edge.
+#[derive(Debug)]
+struct LinkWindow {
+    /// Ring of recent samples: `true` = relay, `false` = direct.
+    samples: Vec<bool>,
+    next: usize,
+    /// Whether the high-relay alert already fired for the current window,
+    /// so a sustained high ratio does not emit on every sample.
+    alerted: bool,
+}
+
+impl LinkWindow {
+    fn new(capacity: usize) -> Self {
+        Self {
+            samples: Vec::with_capacity(capacity),
+            next: 0,
+            alerted: false,
+        }
+    }
+
+    fn push(&mut self, via_relay: bool) -> f64 {
+        if self.samples.len() < self.samples.capacity() {
+            self.samples.push(via_relay);
+        } else {
+            self.samples[self.next] = via_relay;
+            self.next = (self.next + 1) % self.samples.len();
+        }
+        let relay = self.samples.iter().filter(|&&v| v).count();
+        relay as f64 / self.samples.len() as f64
+    }
+
+    fn reset_alert(&mut self) {
+        self.alerted = false;
+    }
+}
+
 /// Bounded audit ring + meters + egress history + alert broadcaster.
 #[derive(Debug)]
 pub struct Observability {
     audit: parking_lot::Mutex<Vec<AuditEvent>>,
     meters: DashMap<String, Arc<MeterCounters>>,
     egress: DashMap<EndpointId, EgressObservation>,
+    /// OBS-04: recent link-type samples per edge for relay-ratio alerting.
+    link_windows: DashMap<EndpointId, LinkWindow>,
+    /// Minimum samples + relay ratio threshold for the alert.
+    relay_policy: parking_lot::RwLock<RelayPolicy>,
     alerts: broadcast::Sender<Alert>,
     /// Bounded history so REST snapshots can show recent alerts even when
     /// nobody was subscribed at the time they fired.
@@ -242,6 +304,8 @@ impl Default for Observability {
             audit: parking_lot::Mutex::new(Vec::with_capacity(AUDIT_CAPACITY)),
             meters: DashMap::new(),
             egress: DashMap::new(),
+            link_windows: DashMap::new(),
+            relay_policy: parking_lot::RwLock::new(RelayPolicy::default()),
             alerts,
             alert_log: parking_lot::Mutex::new(Vec::with_capacity(ALERT_CAPACITY)),
             quota: parking_lot::RwLock::new(QuotaConfig::default()),
@@ -272,6 +336,33 @@ pub fn new_trace_id() -> String {
     let boot = *TRACE_BOOT_MS.get_or_init(now_ms);
     let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{boot:x}-{seq:x}")
+}
+
+/// Mask a source IP for operator-facing alerts: keep the routing prefix,
+/// zero out the host part (IPv4 /24, IPv6 /64). No full address is logged.
+pub fn mask_ip(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            format!("{}.{}.{}.0/24", o[0], o[1], o[2])
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+    }
+}
+
+/// OBS-04: emit an auth-ban alert from the app-layer `FailureLimiter` hook.
+/// The source IP is masked before it enters the alert log.
+pub fn emit_auth_banned(ip: IpAddr, ban: Duration) {
+    observability().emit(Alert {
+        ts_ms: now_ms(),
+        kind: AlertKind::AuthBanned {
+            source: mask_ip(ip),
+            ban_secs: ban.as_secs(),
+        },
+    });
 }
 
 impl Observability {
@@ -412,6 +503,69 @@ impl Observability {
                 });
             }
         }
+    }
+
+    /// OBS-04: configure the relay-ratio alerting window and threshold.
+    pub fn set_relay_policy(&self, policy: RelayPolicy) {
+        *self.relay_policy.write() = policy;
+    }
+
+    /// Current relay-ratio policy.
+    pub fn relay_policy(&self) -> RelayPolicy {
+        *self.relay_policy.read()
+    }
+
+    /// OBS-04: record one link observation for an edge. The data source is
+    /// injected by the caller (real iroh connection-type reporting is wired
+    /// in the live gateway; offline tests feed it directly). When enough
+    /// samples exist and the relay ratio crosses the threshold, a single
+    /// `HighRelayRatio` alert fires until the ratio drops below threshold.
+    pub fn record_edge_link(&self, edge: EndpointId, via_relay: bool) -> f64 {
+        let (window, threshold) = {
+            let p = *self.relay_policy.read();
+            (p.window.max(1), p.threshold)
+        };
+        let mut entry = self
+            .link_windows
+            .entry(edge)
+            .or_insert_with(|| LinkWindow::new(window));
+        // If the configured window grew, grow the backing ring too.
+        if entry.samples.capacity() < window {
+            let mut fresh = LinkWindow::new(window);
+            for &s in &entry.samples {
+                fresh.samples.push(s);
+            }
+            *entry = fresh;
+        }
+        let ratio = entry.push(via_relay);
+        let should_alert = entry.samples.len() >= window && ratio > threshold;
+        if should_alert && !entry.alerted {
+            entry.alerted = true;
+            drop(entry);
+            self.emit(Alert {
+                ts_ms: now_ms(),
+                kind: AlertKind::HighRelayRatio { edge, ratio },
+            });
+        } else if !should_alert && entry.alerted {
+            entry.reset_alert();
+        }
+        ratio
+    }
+
+    /// Relay ratio per edge with sample count, for REST/diagnostics.
+    pub fn relay_ratio_snapshot(&self) -> Vec<(EndpointId, f64, usize)> {
+        let mut out: Vec<_> = self
+            .link_windows
+            .iter()
+            .map(|e| {
+                let relay = e.value().samples.iter().filter(|&&v| v).count();
+                let n = e.value().samples.len();
+                let ratio = if n == 0 { 0.0 } else { relay as f64 / n as f64 };
+                (*e.key(), ratio, n)
+            })
+            .collect();
+        out.sort_by_key(|(id, _, _)| format!("{id:?}"));
+        out
     }
 
     /// Snapshot of egress observations, sorted by edge id.
@@ -575,6 +729,46 @@ mod tests {
         });
         let d = obs.check_quota("u");
         assert!(d.allowed && d.exceeded);
+    }
+
+    #[test]
+    fn high_relay_ratio_fires_once_and_recovers() {
+        let obs = Observability::default();
+        obs.set_relay_policy(RelayPolicy {
+            window: 4,
+            threshold: 0.5,
+        });
+        let mut rx = obs.subscribe_alerts();
+        let e = edge(9);
+        // 3 relay / 4 samples = 0.75 > 0.5 → alert on the 4th sample.
+        for via in [true, true, true, false] {
+            obs.record_edge_link(e, via);
+        }
+        let fired = rx.try_recv().expect("high relay alert emitted");
+        assert!(matches!(fired.kind, AlertKind::HighRelayRatio { .. }));
+        // Sustained high ratio does not emit again.
+        obs.record_edge_link(e, true);
+        assert!(
+            rx.try_recv().is_err(),
+            "no duplicate alert while above threshold"
+        );
+        // Dropping below threshold resets the latch.
+        for _ in 0..4 {
+            obs.record_edge_link(e, false);
+        }
+        for via in [true, true, true, false] {
+            obs.record_edge_link(e, via);
+        }
+        assert!(rx.try_recv().is_ok(), "alert fires again after recovery");
+    }
+
+    #[test]
+    fn mask_ip_keeps_prefix_only() {
+        let v4: IpAddr = "198.51.100.7".parse().unwrap();
+        assert_eq!(super::mask_ip(v4), "198.51.100.0/24");
+        let v6: IpAddr = "2001:db8:abcd:1234:5678::1".parse().unwrap();
+        let masked = super::mask_ip(v6);
+        assert!(masked.starts_with("2001:db8:abcd:1234::") && masked.ends_with("/64"));
     }
 
     #[test]

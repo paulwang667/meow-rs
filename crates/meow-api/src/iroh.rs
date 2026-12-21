@@ -409,6 +409,11 @@ fn alert_kind_json(kind: &meow_iroh::AlertKind) -> serde_json::Value {
             "used": used,
             "limit": limit
         }),
+        AuthBanned { source, ban_secs } => serde_json::json!({
+            "kind": "auth_banned",
+            "source": source,
+            "ban_secs": ban_secs
+        }),
     }
 }
 

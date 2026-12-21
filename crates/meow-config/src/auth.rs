@@ -114,9 +114,14 @@ pub fn parse_auth_config_full(
 
     let limit = failure_limit.unwrap_or(5);
     let ban = Duration::from_secs(ban_secs.unwrap_or(60));
+    let limiter = FailureLimiter::new(limit, ban);
+    // OBS-04: when the iroh data plane is compiled in, wire auth bans into
+    // its alert channel. Kept feature-gated so non-iroh builds stay decoupled.
+    #[cfg(feature = "iroh")]
+    let limiter = limiter.with_on_ban(meow_iroh::emit_auth_banned);
     Ok(config.with_hardening(Arc::new(AuthHardening::new(
         hardened_creds,
-        Arc::new(FailureLimiter::new(limit, ban)),
+        Arc::new(limiter),
         SourceAllowList::new(allow_nets),
     ))))
 }
