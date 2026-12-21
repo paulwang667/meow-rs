@@ -11,19 +11,21 @@ Status: 从 `launch-readiness-checklist.md` 抽出，2026-12-21
 
 - [ ] **UP-01 真实住宅 PC 真机验证**
   ≥2 台不同家庭的住宅 PC 跑 `meow iroh-edge`，gateway 配置其完整 EndpointId；curl 经 SOCKS5 的出口 IP == edge 本机 egress 探测 IP；覆盖重启后 id 稳定、断线重连、无需端口转发。当前只有模拟 edge + N0 relay 验证。
+  代码侧就绪：离线模型 `tests/e2e_realnode_readiness.rs` 覆盖出口 IP==egress 探测、id 跨重启稳定、kick 后同 id 重连；真机运行手册 `deploy/iroh-relay/verify-realnode.sh`（打印完整 id、比对出口 IP、确认 relay 已配置）。**剩余**：在 ≥2 台家庭 PC 上实际执行该脚本。
 
 - [ ] **UP-04 长稳与并发验证**
   N edge × M 并发连接持续运行，无连接泄漏、无串线、出口 IP 与目标一致；覆盖 circuit open/half-open 恢复期。
+  代码侧就绪：`e2e_realnode_readiness.rs` 覆盖 3 edge × 8 并发无串线/无泄漏、熔断 open→half-open→closed 恢复；OBS-04 relay 比例已从 iroh 真实选中路径采样（gateway `dial` 路径）。**剩余**：在真机上跑小时级 soak（连接泄漏需长时观察）。
 
 ## B. 自建 relay 与 wss 回退
 
 - [ ] **UP-02 自建认证 relay（≥2 区域）**
   独立部署 `iroh-relay`，TLS/ACME，认证只允许白名单 EndpointId；关闭公网 n0 relay 后 edge 仍能注册并承载流量。
-  代码侧入口已完成：`relay-urls:` / `MEOW_IROH_RELAY_URLS` / `--relay-url`；服务端部署与断网验证待真机阶段。
+  代码侧入口已完成：`relay-urls:` / `MEOW_IROH_RELAY_URLS` / `--relay-url`；`RelayMode::Custom` 确认只拨号配置里的 relay、不含 n0 默认舰队。部署产物：`deploy/iroh-relay/relay.toml.example` 与 `relay-eu-west.toml.example`（LetsEncrypt TLS、`access.allowlist` 仅放行 gateway+edge id、启用 QUIC 地址发现、`min_protocol_version = iroh-relay-v3`）。**剩余**：在 ≥2 区域实际部署并做断网验证。
 
 - [ ] **UP-03 wss 回退**
   在 UDP 443 被阻断的网络下，edge 仍能经 wss 连上 gateway 并跑通一条 SOCKS5 流量。
-  `wss://` URL 已被配置入口接受；阻断场景待真机验证。
+  `wss://` URL 已被配置入口接受；iroh 客户端将 `wss` 映射为 WebSocket-over-TLS（443），与 UP-02 同一 relay 服务。部署产物：`deploy/iroh-relay/wss-fallback.conf.example`（edge/gateway 配置 + nftables UDP/443 阻断验证步骤）。**剩余**：真机阻断验证。
 
 ## C. 认证与身份
 

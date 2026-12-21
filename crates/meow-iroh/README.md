@@ -323,6 +323,11 @@ cargo test -p meow-iroh
 - `tests/e2e_token_auth.rs` — SEC-01: valid/bad/legacy token admission.
 - `tests/e2e_observability.rs` — OBS-01/02: a real pool dial writes an audit
   event and increments the per-credential byte/request meters.
+- `tests/e2e_realnode_readiness.rs` — UP-01/04: offline models of the real-node
+  checks — egress-probe IP == destination-observed exit IP, id stability across
+  reloads, reconnect under the same id after kick, N-edge × M-flow concurrency
+  with no cross-talk/leak, and breaker open→half-open→closed recovery. Also
+  asserts the OBS-04 relay-ratio window is fed from the live iroh link type.
 
 All are fully offline: relay-disabled endpoints over loopback UDP, a local
 echo server as the target, and injected static probe values.
@@ -346,9 +351,11 @@ cargo test -p meow-api --features iroh --lib iroh::tests
   token admission (SEC-01), client credential hardening (SEC-02), strict
   sticky (ROUTE-02), read + write REST endpoints (ROUTE-01), auditing/metering,
   drift/duplicate-exit detection, alert log, and relay/wss configuration
-  entries (UP-02/03). Still pending: deploying an authenticated relay server
-  and its WebSocket front, and the real-node/long-run validation — see
-  `docs/specs/launch-readiness-checklist.md`.
+  entries (UP-02/03). The authenticated relay + wss deployment templates and
+  the real-node runbook live in `deploy/iroh-relay/`; offline models of the
+  real-node checks are in `tests/e2e_realnode_readiness.rs`. Still pending:
+  actually deploying relays in ≥2 regions and running the PC/soak checks —
+  see `docs/specs/launch-readiness-checklist.md`.
 - **Allow-list semantics**: the admission set is process-global and grows as
   configs are parsed; a config reload that removes an edge does not evict its
   id from the in-memory list (restart the gateway to shrink it). Repeated ids
