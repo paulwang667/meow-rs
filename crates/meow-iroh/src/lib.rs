@@ -21,6 +21,7 @@ pub mod egress;
 pub mod edge;
 pub mod gateway;
 pub mod pool;
+pub mod relay;
 pub mod sticky;
 pub mod targeting;
 pub mod wire;
@@ -38,5 +39,6 @@ pub use gateway::{
     GATEWAY_KEY_ENV, SecretKeyBytes,
 };
 pub use pool::{PoolBreakerInfo, PoolConfig, PoolStickyInfo, ResidentialPoolGroup};
+pub use relay::{parse_relay_urls, relay_mode, relay_urls_from_env, RELAY_URLS_ENV};
 pub use sticky::{StickyBindingInfo, StickyStore};
 pub use targeting::{parse_username, EdgeTags, Targeting};

@@ -33,6 +33,8 @@ pub struct EdgeRegistryResponse {
     pub enabled: bool,
     pub gateway_id: Option<String>,
     pub admission_enabled: bool,
+    /// UP-02/03: configured relay URLs (empty = n0 default preset).
+    pub relay_urls: Vec<String>,
     pub edge_count: usize,
     pub edges: Vec<EdgeState>,
 }
@@ -48,6 +50,7 @@ pub async fn get_edges(State(_state): State<Arc<AppState>>) -> Json<EdgeRegistry
             enabled: false,
             gateway_id: None,
             admission_enabled: false,
+            relay_urls: Vec::new(),
             edge_count: 0,
             edges: Vec::new(),
         });
@@ -69,6 +72,7 @@ pub async fn get_edges(State(_state): State<Arc<AppState>>) -> Json<EdgeRegistry
         enabled: true,
         gateway_id: Some(gateway.endpoint_id().to_string()),
         admission_enabled: gateway.admission_enabled(),
+        relay_urls: gateway.relay_urls().to_vec(),
         edge_count: edges.len(),
         edges,
     })

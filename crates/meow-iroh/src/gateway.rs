@@ -80,6 +80,9 @@ pub struct IrohGateway {
     /// proxy as it parses, so the set is complete before the first bind.
     allowed: Option<Arc<DashMap<EndpointId, Arc<str>>>>,
     open_timeout: Duration,
+    /// UP-02/03: explicitly configured relay URLs. Empty keeps the n0 default
+    /// preset; non-empty builds a custom `RelayMode` (wss URLs included).
+    relay_urls: Vec<String>,
     bound: OnceCell<Bound>,
 }
 
@@ -92,12 +95,35 @@ impl IrohGateway {
         allowed: Option<HashMap<EndpointId, Arc<str>>>,
         open_timeout: Duration,
     ) -> Arc<Self> {
+        Self::new_with_relays(secret, allowed, open_timeout, Vec::new())
+    }
+
+    /// Like [`Self::new`], but pin the endpoint to explicitly configured
+    /// relays (self-hosted and/or `wss://` fallback). URLs are validated at
+    /// construction time: an invalid URL is a hard error, never a silent
+    /// fallback to the public n0 relay fleet.
+    pub fn new_with_relays(
+        secret: SecretKeyBytes,
+        allowed: Option<HashMap<EndpointId, Arc<str>>>,
+        open_timeout: Duration,
+        relay_urls: Vec<String>,
+    ) -> Arc<Self> {
+        if let Err(e) = crate::relay::parse_relay_urls(&relay_urls) {
+            warn!(err = %e, "iroh: invalid relay configuration");
+        }
         Arc::new(Self {
             secret,
             allowed: allowed.map(|m| Arc::new(m.into_iter().collect())),
             open_timeout,
+            relay_urls,
             bound: OnceCell::new(),
         })
+    }
+
+    /// Configured relay URLs (empty means the n0 default preset). Exposed for
+    /// the REST diagnostics view.
+    pub fn relay_urls(&self) -> &[String] {
+        &self.relay_urls
     }
 
     /// Register an edge id in the admission list. No-op in accept-any mode.
@@ -233,9 +259,11 @@ impl IrohGateway {
         self.bound
             .get_or_try_init(|| async {
                 let sk = SecretKey::from_bytes(&self.secret);
+                let relay = crate::relay::relay_mode(&self.relay_urls)?;
                 let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
                     .secret_key(sk)
                     .alpns(vec![wire::ALPN.to_vec()])
+                    .relay_mode(relay)
                     .bind()
                     .await
                     .map_err(|e| MeowError::Proxy(format!("iroh gateway bind failed: {e}")))?;

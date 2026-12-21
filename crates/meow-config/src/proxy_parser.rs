@@ -2379,8 +2379,33 @@ fn parse_iroh(
     use std::time::Duration;
 
     use meow_iroh::{
-        parse_endpoint_id, parse_secret_hex, set_global_gateway, IrohGateway, GATEWAY_KEY_ENV,
+        parse_endpoint_id, parse_relay_urls, parse_secret_hex, relay_urls_from_env,
+        set_global_gateway, IrohGateway, GATEWAY_KEY_ENV,
     };
+
+    // UP-02/03: relay URLs may be declared on the node (`relay-urls: [...]`)
+    // or supplied via MEOW_IROH_RELAY_URLS (comma-separated). A `wss://` URL
+    // is a valid fallback for a TLS-terminating WebSocket front. Validate
+    // here so an invalid URL is a hard config error, never a silent fallback
+    // to the public n0 fleet.
+    let relay_urls = match config
+        .get("relay-urls")
+        .and_then(serde_json::Value::as_array)
+    {
+        Some(values) => values
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("iroh[{name}]: relay-urls entries must be strings"))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        None => match config.get("relay-url").and_then(serde_json::Value::as_str) {
+            Some(url) => vec![url.to_owned()],
+            None => relay_urls_from_env(),
+        },
+    };
+    parse_relay_urls(&relay_urls).map_err(|e| format!("iroh[{name}]: {e}"))?;
 
     // Install the global gateway once, from the environment key. This is the
     // only bootstrapping secret; edge tokens/ids never live in the config as
@@ -2396,10 +2421,11 @@ fn parse_iroh(
         })?;
         let secret = parse_secret_hex(&key_hex).map_err(|e| format!("iroh[{name}]: {e}"))?;
         let open_timeout = Duration::from_secs(10);
-        set_global_gateway(IrohGateway::new(
+        set_global_gateway(IrohGateway::new_with_relays(
             secret,
             Some(std::collections::HashMap::new()),
             open_timeout,
+            relay_urls,
         ));
     }
 

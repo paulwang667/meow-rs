@@ -168,6 +168,11 @@ enum Command {
         /// first run). Its public key is the edge's stable EndpointId.
         #[arg(long = "key", default_value = "iroh-edge.key")]
         key: std::path::PathBuf,
+        /// Relay URL for self-hosted relay or `wss://` fallback. Repeat the
+        /// flag for multiple relays. Defaults to MEOW_IROH_RELAY_URLS
+        /// (comma-separated); when both are empty the n0 default fleet is used.
+        #[arg(long = "relay-url")]
+        relay_url: Vec<String>,
     },
     /// Print the full EndpointId of an edge key without dialing the gateway.
     /// Paste the printed value into the gateway's `endpoint-id` field.
@@ -1043,14 +1048,23 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
             target,
         } => convert_ruleset(behavior, format, source, target.as_deref()),
         #[cfg(feature = "iroh")]
-        Command::IrohEdge { gateway_id, key } => {
+        Command::IrohEdge {
+            gateway_id,
+            key,
+            relay_url,
+        } => {
             // Subcommands run before run_application() installs the subscriber,
             // so do it here — otherwise edge::run()'s info! events (including
             // the full EndpointId needed to configure the gateway) are dropped.
             let _logging = init_logging(&LogTarget::Console)?;
             let gateway = meow_iroh::parse_endpoint_id(gateway_id)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let config = meow_iroh::EdgeConfig::new(key.clone(), gateway);
+            let mut config = meow_iroh::EdgeConfig::new(key.clone(), gateway);
+            config.relay_urls = if relay_url.is_empty() {
+                meow_iroh::relay_urls_from_env()
+            } else {
+                relay_url.clone()
+            };
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;

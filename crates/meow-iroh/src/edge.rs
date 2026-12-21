@@ -100,9 +100,14 @@ pub async fn run(config: EdgeConfig) -> Result<()> {
     let secret = load_or_create_secret(&config.key_path)?;
     let sk = SecretKey::from_bytes(&secret);
     let endpoint_id = sk.public();
+    // UP-02/03: pin to explicitly configured relays when provided; otherwise
+    // keep the n0 default preset. `wss://` URLs are accepted as a TLS/WebSocket
+    // fallback and canonicalized by iroh for handshake signatures.
+    let relay = crate::relay::relay_mode(&config.relay_urls)?;
     let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
         .secret_key(sk)
         .alpns(vec![wire::ALPN.to_vec()])
+        .relay_mode(relay)
         .bind()
         .await
         .map_err(|e| MeowError::Proxy(format!("iroh edge bind failed: {e}")))?;

@@ -228,10 +228,11 @@ curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/edges
 curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/sticky
 ```
 
-- `GET /api/iroh/edges` — gateway EndpointId, admission mode, connected edge
-  count, and each edge's `endpoint_id`, self-observed `egress_ip`, and
-  `connected_secs`. `enabled: false` means no gateway is configured in this
-  process (no `type: iroh` proxy was parsed).
+- `GET /api/iroh/edges` — gateway EndpointId, admission mode, configured
+  `relay_urls` (empty = n0 default), connected edge count, and each edge's
+  `endpoint_id`, self-observed `egress_ip`, and `connected_secs`. `enabled:
+  false` means no gateway is configured in this process (no `type: iroh` proxy
+  was parsed).
 - `GET /api/iroh/sticky` — every live `residential-pool`'s `targeting`, TTL,
   and `(credential, session) → edge` bindings with `expires_in_ms`. The view
   is built from the tunnel's current route table, so a config reload removes
@@ -239,6 +240,44 @@ curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/sticky
 
 Both are pure snapshots: they never refresh a sliding TTL or re-pick an edge.
 Builds without the `iroh` feature do not register these routes (404).
+
+### 5. Self-hosted relay / wss fallback (UP-02/UP-03)
+
+By default gateway and edge use the public n0 relay fleet. To pin both sides
+to your own relay (or to a `wss://` WebSocket/TLS front on port 443), set the
+same URL list on the gateway config and on each edge:
+
+```yaml
+proxies:
+  - name: edge-la
+    type: iroh
+    endpoint-id: <full-edge-id>
+    relay-urls:
+      - https://relay.example.com
+      - wss://relay-backup.example.com/bridge
+```
+
+Gateway process (first `type: iroh` node installs the shared runtime):
+
+```bash
+export MEOW_IROH_RELAY_URLS='https://relay.example.com,wss://relay-backup.example.com/bridge'
+```
+
+Residential edge:
+
+```bash
+meow iroh-edge --gateway-id <gateway-id> --key edge.key \
+  --relay-url https://relay.example.com \
+  --relay-url wss://relay-backup.example.com/bridge
+# --relay-url falls back to MEOW_IROH_RELAY_URLS when omitted.
+```
+
+`relay-urls:` on the node takes precedence over the environment variable.
+Invalid URLs (unsupported scheme or missing host) are a hard config error —
+never a silent fallback to the public relay fleet. `GET /api/iroh/edges`
+reports the gateway's configured `relay_urls` (empty = n0 default). Note that
+this wires the **client-side** configuration entry; running an authenticated
+relay server and its WebSocket front remains a deployment task.
 
 ## Tests
 
