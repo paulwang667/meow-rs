@@ -6112,6 +6112,11 @@ fn parse_proxy_group_inner(
                 name: config.name.clone(),
                 targeting: config.targeting.unwrap_or(true),
                 sticky_ttl: std::time::Duration::from_secs(config.sticky_ttl.unwrap_or(600)),
+                retry_max: config.retry_max.unwrap_or(1),
+                breaker: meow_iroh::BreakerConfig {
+                    failure_threshold: config.cb_failure_threshold.unwrap_or(3),
+                    cooldown: std::time::Duration::from_secs(config.cb_cooldown_secs.unwrap_or(30)),
+                },
                 display: group_display(config),
             };
             let group = meow_iroh::ResidentialPoolGroup::new(pool_config, members);

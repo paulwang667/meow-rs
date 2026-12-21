@@ -138,8 +138,23 @@ proxy-groups:
     type: residential-pool
     targeting: true        # default true — fail-closed geo filtering
     sticky-ttl: 600        # seconds, sliding; 0 disables stickiness
+    retry-max: 2           # try up to 2 edges per non-sticky dial (default 1)
+    cb-failure-threshold: 3  # dial failures before an edge's circuit opens (0 = off)
+    cb-cooldown-secs: 30   # seconds before a half-open probe is allowed
     proxies: [edge-la-01, edge-ny-02, edge-tokyo-01]
 ```
+
+**Retry + circuit breaker (Phase 3).** A dial/handshake failure on one edge
+(e.g. it cannot open a stream or refuses the OPEN) is transparently retried on
+up to `retry-max` distinct candidates. Retry happens only in the OPEN→REPLY
+handshake — **before any application byte is committed** — so it is safe
+regardless of the HTTP method (which is not visible at the SOCKS5 layer).
+Sticky sessions are the exception: a bound edge that fails surfaces the error
+rather than silently moving the session to another IP (spec §6.2). Each edge
+has an independent circuit: `cb-failure-threshold` consecutive dial failures
+open it (the edge is then excluded from candidates), and after
+`cb-cooldown-secs` a single half-open probe decides recovery. Circuit state is
+visible in `GET /api/iroh/sticky` under each group's `breakers`.
 
 Clash `proxies:` entry (the username carries targeting + session; any
 Clash/Mihomo/browser works):

@@ -1774,6 +1774,18 @@ pub struct RawProxyGroup {
     /// `residential-pool` only: sticky session TTL in seconds (default 600).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticky_ttl: Option<u64>,
+    /// `residential-pool` only: max edges to try per non-sticky dial before
+    /// giving up (default 1 = no transparent retry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_max: Option<usize>,
+    /// `residential-pool` only: consecutive dial failures before an edge's
+    /// circuit opens (default 3; 0 disables the breaker).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cb_failure_threshold: Option<u32>,
+    /// `residential-pool` only: seconds an open circuit stays open before a
+    /// half-open probe (default 30).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cb_cooldown_secs: Option<u64>,
     pub lazy: Option<bool>,
     #[serde(rename = "use")]
     pub use_providers: Option<Vec<String>>,

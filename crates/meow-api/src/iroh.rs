@@ -84,12 +84,25 @@ pub struct StickyBindingState {
     pub expires_in_ms: u64,
 }
 
+/// One edge's circuit-breaker state.
+#[derive(Debug, Serialize)]
+pub struct BreakerState {
+    pub endpoint_id: String,
+    /// `closed`, `open`, or `half_open`.
+    pub phase: String,
+    pub failures: u32,
+    /// Remaining cooldown in ms when open (zero otherwise).
+    pub retry_in_ms: u64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct StickyGroupState {
     pub name: String,
     pub targeting: bool,
     pub ttl_secs: u64,
+    pub retry_max: usize,
     pub bindings: Vec<StickyBindingState>,
+    pub breakers: Vec<BreakerState>,
 }
 
 #[derive(Debug, Serialize)]
@@ -114,10 +127,27 @@ pub async fn get_sticky(State(state): State<Arc<AppState>>) -> Json<StickyRespon
             let any = proxy.as_any()?;
             let pool = any.downcast_ref::<meow_iroh::ResidentialPoolGroup>()?;
             let snapshot = pool.sticky_snapshot();
+            let breakers = pool
+                .breaker_snapshot()
+                .circuits
+                .into_iter()
+                .map(|c| BreakerState {
+                    endpoint_id: c.endpoint_id.to_string(),
+                    phase: match c.phase {
+                        meow_iroh::BreakerPhase::Closed => "closed",
+                        meow_iroh::BreakerPhase::Open => "open",
+                        meow_iroh::BreakerPhase::HalfOpen => "half_open",
+                    }
+                    .to_string(),
+                    failures: c.failures,
+                    retry_in_ms: u64::try_from(c.retry_in.as_millis()).unwrap_or(u64::MAX),
+                })
+                .collect();
             Some(StickyGroupState {
                 name: name.to_string(),
                 targeting: snapshot.targeting,
                 ttl_secs: snapshot.sticky_ttl.as_secs(),
+                retry_max: snapshot.retry_max,
                 bindings: snapshot
                     .bindings
                     .into_iter()
@@ -129,6 +159,7 @@ pub async fn get_sticky(State(state): State<Arc<AppState>>) -> Json<StickyRespon
                             .unwrap_or(u64::MAX),
                     })
                     .collect(),
+                breakers,
             })
         })
         .collect();
@@ -257,6 +288,8 @@ mod tests {
         assert_eq!(groups[0]["name"], "residential");
         assert_eq!(groups[0]["targeting"], true);
         assert_eq!(groups[0]["ttl_secs"], 600);
+        assert_eq!(groups[0]["retry_max"], 1);
+        assert!(groups[0]["breakers"].as_array().unwrap().is_empty());
         let bindings = groups[0]["bindings"].as_array().unwrap();
         assert_eq!(bindings.len(), 1);
         assert_eq!(bindings[0]["credential"], "acme");

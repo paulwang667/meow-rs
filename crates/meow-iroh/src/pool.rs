@@ -27,6 +27,7 @@ use meow_common::{
     ProxyHealth, ProxyPacketConn, Result,
 };
 use crate::adapter::IrohAdapter;
+use crate::breaker::{BreakerConfig, BreakerInfo, EdgeBreaker};
 use crate::sticky::{StickyBindingInfo, StickyStore};
 use crate::targeting::{self, Targeting};
 
@@ -40,6 +41,11 @@ pub struct PoolConfig {
     pub targeting: bool,
     /// Sticky TTL; zero disables stickiness (every dial re-picks).
     pub sticky_ttl: Duration,
+    /// Maximum number of edges to try for one non-sticky dial before giving
+    /// up. `1` disables transparent retry. Bounded by the candidate count.
+    pub retry_max: usize,
+    /// Per-edge circuit-breaker policy. `failure_threshold: 0` disables it.
+    pub breaker: BreakerConfig,
     pub display: GroupDisplay,
 }
 
@@ -49,6 +55,10 @@ impl Default for PoolConfig {
             name: String::new(),
             targeting: true,
             sticky_ttl: Duration::from_secs(600),
+            // Keep the default conservative: one attempt, no behavior change
+            // for existing configs unless retry is explicitly enabled.
+            retry_max: 1,
+            breaker: BreakerConfig::default(),
             display: GroupDisplay::default(),
         }
     }
@@ -60,7 +70,15 @@ pub struct PoolStickyInfo {
     pub name: String,
     pub targeting: bool,
     pub sticky_ttl: Duration,
+    pub retry_max: usize,
     pub bindings: Vec<StickyBindingInfo>,
+}
+
+/// Read-only diagnostic view of one pool's circuit breakers.
+#[derive(Debug, Clone)]
+pub struct PoolBreakerInfo {
+    pub name: String,
+    pub circuits: Vec<BreakerInfo>,
 }
 
 /// A residential edge pool group.
@@ -68,6 +86,7 @@ pub struct ResidentialPoolGroup {
     config: PoolConfig,
     members: Vec<Arc<IrohAdapter>>,
     sticky: Arc<StickyStore>,
+    breaker: EdgeBreaker,
     /// Round-robin cursor for non-sticky picks.
     cursor: AtomicUsize,
     health: ProxyHealth,
@@ -88,10 +107,12 @@ impl ResidentialPoolGroup {
         // spawn a background reaper here. StickyStore reaps lazily on lookup;
         // `start_reaper` can be called from the async startup path if desired.
         let sticky = Arc::new(StickyStore::new(config.sticky_ttl));
+        let breaker = EdgeBreaker::new(config.breaker.clone());
         Self {
             config,
             members,
             sticky,
+            breaker,
             cursor: AtomicUsize::new(0),
             health: ProxyHealth::new(),
         }
@@ -116,13 +137,27 @@ impl ResidentialPoolGroup {
             name: self.config.name.clone(),
             targeting: self.config.targeting,
             sticky_ttl: self.config.sticky_ttl,
+            retry_max: self.config.retry_max,
             bindings: self.sticky.snapshot(),
         }
     }
 
+    /// Snapshot of the pool's circuit breakers for REST/diagnostics.
+    pub fn breaker_snapshot(&self) -> PoolBreakerInfo {
+        PoolBreakerInfo {
+            name: self.config.name.clone(),
+            circuits: self.breaker.snapshot(),
+        }
+    }
+
+    /// The breaker, exposed for diagnostics/tests.
+    pub fn breaker(&self) -> &EdgeBreaker {
+        &self.breaker
+    }
+
     /// Resolve the candidate member set for a flow: online edges whose
-    /// declared tags satisfy the targeting. Fail-closed when targeting is
-    /// present but nothing matches.
+    /// declared tags satisfy the targeting and whose circuit is not open.
+    /// Fail-closed when targeting is present but nothing matches.
     fn candidates(&self, targeting: &Targeting) -> Result<Vec<Arc<IrohAdapter>>> {
         let mut out: Vec<Arc<IrohAdapter>> = self
             .members
@@ -130,6 +165,7 @@ impl ResidentialPoolGroup {
             .filter(|m| {
                 m.is_online()
                     && (!self.config.targeting || targeting::tags_match(m.tags(), targeting))
+                    && !self.breaker.is_open(&m.endpoint_id())
             })
             .cloned()
             .collect();
@@ -222,14 +258,83 @@ impl ProxyAdapter for ResidentialPoolGroup {
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         let targeting = self.targeting_of(metadata);
+
+        // STICKY flows: a bound session must keep its exit IP. If the bound
+        // edge exists but fails to dial, return the error — do NOT silently
+        // move the session to another edge (spec §6.2, avoids breaking
+        // login/cart continuity and wrong-geo leaks). Clear the stale binding
+        // so a later dial can re-pick.
+        if let Some(key) = targeting.sticky_key() {
+            if let Some(bound) = self.sticky.get(&key) {
+                let member = self
+                    .members
+                    .iter()
+                    .find(|m| m.endpoint_id() == bound)
+                    .filter(|m| m.is_online());
+                if let Some(member) = member {
+                    return match member.dial_tcp(metadata).await {
+                        Ok(conn) => {
+                            self.breaker.record_success(&bound);
+                            self.health().set_alive(true);
+                            Ok(conn)
+                        }
+                        Err(e) => {
+                            self.breaker.record_failure(&bound);
+                            self.sticky.remove(&key);
+                            Err(e)
+                        }
+                    };
+                }
+                // Bound edge gone/offline: drop the binding and fall through
+                // to a fresh non-sticky pick below.
+                self.sticky.remove(&key);
+            }
+        }
+
+        // NON-STICKY flows: transparent retry across distinct candidates.
+        // Retry happens only in the OPEN→REPLY handshake before any
+        // application byte is committed, so it is safe regardless of the
+        // HTTP method (which is not even visible at the SOCKS5 layer).
         let candidates = self.candidates(&targeting)?;
-        let member = self.pick(&targeting, &candidates);
-        // NOTE: meow-proxy's `note_dial_pick` task-local is private to that
-        // crate; skipping it here only affects per-connection pick telemetry,
-        // not routing. The chosen member is still reported via `unwrap_proxy`.
-        let conn = member.dial_tcp(metadata).await?;
-        self.health().set_alive(true);
-        Ok(conn)
+        let n = candidates.len();
+        let attempts = self.config.retry_max.clamp(1, n);
+        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % n;
+        let mut last_err: Option<MeowError> = None;
+
+        for i in 0..attempts {
+            let member = &candidates[(start + i) % n];
+            let id = member.endpoint_id();
+            // Claim the single half-open probe slot when the circuit is
+            // half-open; skip the edge if another probe is in flight.
+            if !self.breaker.try_acquire_probe(&id) {
+                continue;
+            }
+            match member.dial_tcp(metadata).await {
+                Ok(conn) => {
+                    self.breaker.record_success(&id);
+                    self.health().set_alive(true);
+                    return Ok(conn);
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        edge = %id.fmt_short(),
+                        attempt = i + 1,
+                        attempts,
+                        err = %e,
+                        "residential-pool: dial failed, retrying"
+                    );
+                    self.breaker.record_failure(&id);
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            MeowError::Proxy(format!(
+                "residential-pool '{}': no candidate available for dial",
+                self.config.name
+            ))
+        }))
     }
 
     async fn dial_udp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {

@@ -261,7 +261,7 @@ SSRF boundary — a residential node must never be used to reach its own LAN.
 | 0 | Two endpoints, one ALPN, OPEN→dial→copy; one gateway + one edge on a LAN | curl through SOCKS5 gateway exits via the edge's IP | **Implemented** (`crates/meow-iroh`; `iroh` in meow-app `default`/`full`, not `minimal`). Offline proof in `crates/meow-iroh/tests/e2e_tunnel.rs`; run instructions in `crates/meow-iroh/README.md`. |
 | 1 | Gateway entry + registry + `iroh` adapter + basic selector group | Clash connects; N edges selected by url-test; exit IP verified | **Implemented** (`crates/meow-iroh`): eager gateway bind at startup, admission allow-list, HELLO egress registry, disconnect cleanup, multi-edge e2e in `tests/e2e_pool.rs`. Standard selector/url-test groups are reused verbatim. |
 | 2 | Targeting + sticky + fail-closed + ACL + self-hosted relay | Region targeting and sticky session work; relay tested under blocked UDP | **Implemented** (targeting/sticky/fail-closed): `residential-pool` group, username targeting, sliding-TTL sticky, fail-closed; e2e in `tests/e2e_pool_phase2.rs`. ACL shipped in Phase 0. Self-hosted relay + wss fallback still pending. |
-| 3 | Auditing, metering, retry/circuit breaker, drift & exit-change alerts | Failure injection: edge loss, retry idempotency, no wrong-geo leak | Pending |
+| 3 | Auditing, metering, retry/circuit breaker, drift & exit-change alerts | Failure injection: edge loss, retry idempotency, no wrong-geo leak | **In progress** — retry + per-edge circuit breaker **Implemented** (`crates/meow-iroh/src/breaker.rs`, `pool.rs`; failure-injection e2e in `tests/e2e_pool_phase3.rs`, breaker state on `GET /api/iroh/sticky`). Auditing, metering, drift & exit-change alerts still pending. |
 
 ## 10. Security and authorization
 
