@@ -6,7 +6,8 @@
 //!   rollout and rollback (`config`, `rollout`), with real HTTP distribution
 //!   to each instance's kernel external-controller (`actuator`).
 //! - **CP-03**: bulk operation engine — bounded fan-out, stop-on-error,
-//!   per-instance results (`operation`).
+//!   per-instance results (`operation`), with real HTTP dispatch to each
+//!   instance's kernel (`actuator::HttpOperationActuator`).
 //! - **CP-04**: agent mode — outbound long-lived connection, multiplexed
 //!   heartbeat/command/metrics channels, edge-held secrets (`agent`).
 //! - **SEC-03**: RBAC and append-only audit (`rbac`, `audit`).
@@ -31,8 +32,8 @@ pub mod server;
 pub mod tls;
 
 pub use actuator::{
-    EndpointResolver, HttpActuator, KernelEndpoint, RegistryEndpoints, StaticEndpoints,
-    DEFAULT_KERNEL_TIMEOUT_MS,
+    EndpointResolver, HttpActuator, HttpOperationActuator, KernelEndpoint, RegistryEndpoints,
+    StaticEndpoints, DEFAULT_KERNEL_TIMEOUT_MS,
 };
 pub use agent::{
     duplex, Agent, AgentError, AgentHeartbeat, AgentHub, AgentLink, AgentMessage, CommandExecutor,
