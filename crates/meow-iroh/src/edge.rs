@@ -37,6 +37,9 @@ pub struct EdgeConfig {
     /// Text echo service returning this host's public IP. `None` disables the
     /// probe (HELLO reports an empty egress). Defaults to DEFAULT_EGRESS_URL.
     pub egress_probe_url: Option<String>,
+    /// Per-edge admission token sent in HELLO (SEC-01). The gateway stores
+    /// only a SHA-256 digest; the cleartext never leaves this process.
+    pub token: Option<String>,
     /// Reconnect backoff bounds.
     pub reconnect_min: Duration,
     pub reconnect_max: Duration,
@@ -49,6 +52,7 @@ impl EdgeConfig {
             gateway_id,
             relay_urls: Vec::new(),
             egress_probe_url: Some(DEFAULT_EGRESS_URL.to_owned()),
+            token: None,
             reconnect_min: Duration::from_secs(1),
             reconnect_max: Duration::from_secs(30),
         }
@@ -135,7 +139,12 @@ pub async fn run(config: EdgeConfig) -> Result<()> {
                 // Report identity + egress on a fresh control stream before
                 // serving data. Probe failures are non-fatal: HELLO carries an
                 // empty egress and the gateway keeps the edge usable.
-                send_hello(&conn, probe.as_ref().map(|p| p as &dyn EgressProbe)).await;
+                send_hello(
+                    &conn,
+                    probe.as_ref().map(|p| p as &dyn EgressProbe),
+                    config.token.as_deref(),
+                )
+                .await;
                 serve_connection(&conn, Arc::new(StrictAcl)).await;
                 warn!(peer = %config.gateway_id.fmt_short(), "iroh edge connection lost, reconnecting");
             }
@@ -151,7 +160,11 @@ pub async fn run(config: EdgeConfig) -> Result<()> {
 /// Open a unidirectional control stream and write the HELLO frame carrying
 /// this edge's observed egress IP. Best-effort: a failure only means the
 /// gateway records an unknown exit, never that the edge stops serving.
-async fn send_hello(conn: &iroh::endpoint::Connection, probe: Option<&dyn EgressProbe>) {
+async fn send_hello(
+    conn: &iroh::endpoint::Connection,
+    probe: Option<&dyn EgressProbe>,
+    token: Option<&str>,
+) {
     let egress_ip = match probe {
         Some(p) => p.probe().await.unwrap_or_default(),
         None => String::new(),
@@ -161,6 +174,7 @@ async fn send_hello(conn: &iroh::endpoint::Connection, probe: Option<&dyn Egress
         egress_ip: egress_ip.clone(),
         capabilities: 0,
         proto: std::str::from_utf8(wire::ALPN).unwrap_or("meow-edge").to_owned(),
+        token: token.unwrap_or_default().to_owned(),
     };
     match conn.open_uni().await {
         Ok(mut send) => {
@@ -225,6 +239,23 @@ pub async fn connect_and_serve_with_probe(
     serve_once(endpoint, gateway_addr, policy, Some(probe)).await
 }
 
+/// Test/advanced entry point: connect, send HELLO with an explicit admission
+/// token (SEC-01), then serve data streams. Used by offline token-auth e2e.
+pub async fn connect_and_serve_with_token(
+    endpoint: &Endpoint,
+    gateway_addr: iroh::EndpointAddr,
+    policy: Arc<dyn AclPolicy>,
+    token: &str,
+) -> Result<()> {
+    let conn = endpoint
+        .connect(gateway_addr, wire::ALPN)
+        .await
+        .map_err(|e| MeowError::Proxy(format!("iroh edge connect failed: {e}")))?;
+    send_hello(&conn, None, Some(token)).await;
+    serve_connection(&conn, policy).await;
+    Ok(())
+}
+
 async fn serve_once(
     endpoint: &Endpoint,
     gateway_addr: iroh::EndpointAddr,
@@ -236,7 +267,7 @@ async fn serve_once(
         .await
         .map_err(|e| MeowError::Proxy(format!("iroh edge connect failed: {e}")))?;
     if let Some(p) = probe {
-        send_hello(&conn, Some(p)).await;
+        send_hello(&conn, Some(p), None).await;
     }
     serve_connection(&conn, policy).await;
     Ok(())

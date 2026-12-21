@@ -2436,11 +2436,35 @@ fn parse_iroh(
     let endpoint_id = parse_endpoint_id(endpoint_hex)
         .map_err(|e| format!("iroh[{name}]: {e}"))?;
 
+    // SEC-01: resolve the optional per-edge token. `token-ref: env/NAME`
+    // reads a secret from the environment so it never lives in the config
+    // file; the gateway stores only a SHA-256 digest. A bare `token:` field is
+    // also accepted for convenience but its value is still never logged.
+    let token_hash = match config.get("token-ref").and_then(serde_json::Value::as_str) {
+        Some(reference) => {
+            let env_name = reference.strip_prefix("env/").ok_or_else(|| {
+                format!("iroh[{name}]: token-ref must be 'env/NAME', got '{reference}'")
+            })?;
+            if env_name.is_empty() {
+                return Err(format!(
+                    "iroh[{name}]: token-ref 'env/' has no variable name"
+                ));
+            }
+            let secret = std::env::var(env_name)
+                .map_err(|_| format!("iroh[{name}]: token-ref env var {env_name} is not set"))?;
+            Some(meow_iroh::hash_token(&secret))
+        }
+        None => config
+            .get("token")
+            .and_then(serde_json::Value::as_str)
+            .map(meow_iroh::hash_token),
+    };
+
     // Admission: register this edge id with the shared gateway. Registration
     // is idempotent and happens before any bind/accept, so the allow-list is
     // complete by the time edges dial in.
     if let Some(gateway) = meow_iroh::gateway_global() {
-        gateway.allow_edge(endpoint_id, std::sync::Arc::from(name));
+        gateway.allow_edge_with_token(endpoint_id, std::sync::Arc::from(name), token_hash);
     }
 
     let str_field = |key: &str| {

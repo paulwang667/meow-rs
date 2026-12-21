@@ -37,6 +37,8 @@ use dashmap::DashMap;
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointId, SecretKey};
 use meow_common::{MeowError, Result};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::sync::OnceCell;
 use tracing::{debug, info, warn};
 
@@ -64,6 +66,11 @@ struct EdgeEntry {
     conn: Connection,
     egress_ip: String,
     connected_at: Instant,
+    /// SEC-01: set true once a valid HELLO (matching token when one is
+    /// configured, or a token-less HELLO for token-less edges) is seen. A
+    /// connection that never authenticates is held in the registry but is
+    /// not returned by `edge_snapshot` / `dial`.
+    authenticated: bool,
 }
 
 /// The bound half of the gateway: endpoint + accept loop. Created once.
@@ -72,13 +79,32 @@ struct Bound {
     edges: Arc<DashMap<EndpointId, EdgeEntry>>,
 }
 
+/// SHA-256 digest of an edge's admission token. cleartext is never retained.
+pub type TokenHash = [u8; 32];
+
+/// Hash a token for storage/comparison. Shared by config parsing and tests.
+pub fn hash_token(token: &str) -> TokenHash {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    hasher.finalize().into()
+}
+
+/// Admission record for one edge: its config label plus an optional token
+/// digest. `token_hash: None` means legacy/no-token edge (authenticated on any
+/// well-formed HELLO); `Some` requires a matching token in HELLO (SEC-01).
+#[derive(Debug, Clone)]
+pub struct EdgeAdmission {
+    pub label: Arc<str>,
+    pub token_hash: Option<TokenHash>,
+}
+
 /// Shared gateway runtime. Cloned as `Arc` into every `iroh` outbound adapter.
 pub struct IrohGateway {
     secret: SecretKeyBytes,
     /// `None` = accept any edge (Phase 0 / test mode). `Some` = only ids in
     /// the map may connect. The config parser registers one id per `type: iroh`
     /// proxy as it parses, so the set is complete before the first bind.
-    allowed: Option<Arc<DashMap<EndpointId, Arc<str>>>>,
+    allowed: Option<Arc<DashMap<EndpointId, EdgeAdmission>>>,
     open_timeout: Duration,
     /// UP-02/03: explicitly configured relay URLs. Empty keeps the n0 default
     /// preset; non-empty builds a custom `RelayMode` (wss URLs included).
@@ -111,9 +137,24 @@ impl IrohGateway {
         if let Err(e) = crate::relay::parse_relay_urls(&relay_urls) {
             warn!(err = %e, "iroh: invalid relay configuration");
         }
+        let allowed = allowed.map(|m| {
+            Arc::new(
+                m.into_iter()
+                    .map(|(id, label)| {
+                        (
+                            id,
+                            EdgeAdmission {
+                                label,
+                                token_hash: None,
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+        });
         Arc::new(Self {
             secret,
-            allowed: allowed.map(|m| Arc::new(m.into_iter().collect())),
+            allowed,
             open_timeout,
             relay_urls,
             bound: OnceCell::new(),
@@ -126,23 +167,37 @@ impl IrohGateway {
         &self.relay_urls
     }
 
-    /// Register an edge id in the admission list. No-op in accept-any mode.
-    /// Returns false if a different label was already registered for this id.
+    /// Register an edge id in the admission list with no token (legacy mode).
+    /// No-op in accept-any mode. Returns false if a different label was already
+    /// registered for this id.
     pub fn allow_edge(&self, id: EndpointId, label: Arc<str>) -> bool {
+        self.allow_edge_with_token(id, label, None)
+    }
+
+    /// Register an edge with a token digest. A `Some` digest makes HELLO token
+    /// verification mandatory for this edge; `None` keeps legacy behavior.
+    /// Re-registering the same id with a different token is allowed (rotation)
+    /// as long as the label matches.
+    pub fn allow_edge_with_token(
+        &self,
+        id: EndpointId,
+        label: Arc<str>,
+        token_hash: Option<TokenHash>,
+    ) -> bool {
         let Some(allowed) = self.allowed.as_ref() else {
             return true;
         };
         match allowed.entry(id) {
-            dashmap::mapref::entry::Entry::Occupied(e) => {
-                if e.get().as_ref() == label.as_ref() {
-                    true
-                } else {
+            dashmap::mapref::entry::Entry::Occupied(mut e) => {
+                if e.get().label.as_ref() != label.as_ref() {
                     warn!(peer = %id.fmt_short(), "iroh: edge id registered under two names");
-                    false
+                    return false;
                 }
+                e.insert(EdgeAdmission { label, token_hash });
+                true
             }
             dashmap::mapref::entry::Entry::Vacant(e) => {
-                e.insert(label);
+                e.insert(EdgeAdmission { label, token_hash });
                 true
             }
         }
@@ -192,13 +247,19 @@ impl IrohGateway {
                         }
                     };
                     let id = conn.remote_id();
-                    if let Some(allow) = allowed.as_ref() {
-                        if !allow.contains_key(&id) {
+                    let expected_token = if let Some(allow) = allowed.as_ref() {
+                        let Some(admission) = allow.get(&id).map(|e| e.clone()) else {
                             warn!(peer = %id.fmt_short(), "iroh: rejected unregistered edge");
                             conn.close(0u32.into(), b"unregistered");
                             return;
-                        }
-                    }
+                        };
+                        admission.token_hash
+                    } else {
+                        None
+                    };
+                    // A token-bearing edge starts unauthenticated; a legacy
+                    // edge (no token configured) is authenticated on connect.
+                    let authenticated = expected_token.is_none();
                     info!(peer = %id.fmt_short(), "iroh: edge connected");
                     edges.insert(
                         id,
@@ -206,20 +267,37 @@ impl IrohGateway {
                             conn: conn.clone(),
                             egress_ip: String::new(),
                             connected_at: Instant::now(),
+                            authenticated,
                         },
                     );
 
                     // Control stream: the edge opens a unidirectional stream and
-                    // writes HELLO with its observed egress IP. Update the entry
-                    // in place; do not replace the conn (a dial may be in flight).
+                    // writes HELLO with its observed egress IP + token. Update the
+                    // entry in place; do not replace the conn (a dial may be in flight).
                     let ctl_edges = Arc::clone(&edges);
                     let ctl_conn = conn.clone();
                     tokio::spawn(async move {
                         match ctl_conn.accept_uni().await {
                             Ok(mut recv) => match wire::read_hello(&mut recv).await {
                                 Ok(hello) => {
+                                    // SEC-01: constant-time token compare. Never
+                                    // log the token or its digest.
+                                    let token_ok = match expected_token {
+                                        Some(expected) => {
+                                            let actual = hash_token(&hello.token);
+                                            bool::from(actual.ct_eq(&expected))
+                                        }
+                                        None => true,
+                                    };
+                                    if !token_ok {
+                                        warn!(peer = %id.fmt_short(), "iroh: edge HELLO token rejected");
+                                        ctl_edges.remove(&id);
+                                        ctl_conn.close(0u32.into(), b"bad token");
+                                        return;
+                                    }
                                     if let Some(mut entry) = ctl_edges.get_mut(&id) {
                                         entry.egress_ip = hello.egress_ip.clone();
+                                        entry.authenticated = true;
                                         info!(
                                             peer = %id.fmt_short(),
                                             egress = %if hello.egress_ip.is_empty() { "unknown" } else { &hello.egress_ip },
@@ -283,22 +361,27 @@ impl IrohGateway {
         Ok(self.bind_once().await?.endpoint.id())
     }
 
-    /// Number of edges currently connected (0 before first bind).
+    /// Number of authenticated edges currently connected (0 before first bind).
+    /// Unauthenticated token-bearing edges that have not sent a valid HELLO are
+    /// intentionally excluded from selection and diagnostics.
     pub fn edge_count(&self) -> usize {
-        self.bound.get().map_or(0, |b| b.edges.len())
+        self.bound
+            .get()
+            .map_or(0, |b| b.edges.iter().filter(|e| e.authenticated).count())
     }
 
     pub fn has_edge(&self, id: &EndpointId) -> bool {
         self.bound
             .get()
-            .is_some_and(|b| b.edges.contains_key(id))
+            .is_some_and(|b| b.edges.get(id).is_some_and(|e| e.authenticated))
     }
 
-    /// Snapshot of all connected edges, for the REST API / diagnostics.
+    /// Snapshot of all authenticated edges, for the REST API / diagnostics.
     pub fn edge_snapshot(&self) -> Vec<EdgeInfo> {
         self.bound.get().map_or_else(Vec::new, |b| {
             b.edges
                 .iter()
+                .filter(|e| e.authenticated)
                 .map(|e| EdgeInfo {
                     endpoint_id: *e.key(),
                     egress_ip: e.value().egress_ip.clone(),
@@ -320,9 +403,13 @@ impl IrohGateway {
         let conn = bound
             .edges
             .get(id)
+            .filter(|e| e.authenticated)
             .map(|e| e.value().conn.clone())
             .ok_or_else(|| {
-                MeowError::Proxy(format!("iroh edge {} is not connected", id.fmt_short()))
+                MeowError::Proxy(format!(
+                    "iroh edge {} is not connected or not authenticated",
+                    id.fmt_short()
+                ))
             })?;
 
         let open = OpenRequest {
@@ -429,5 +516,32 @@ mod tests {
         let gw = IrohGateway::new([0x22; 32], None, Duration::from_secs(1));
         assert!(!gw.admission_enabled());
         assert!(gw.allow_edge(SecretKey::from_bytes(&[0x66; 32]).public(), Arc::from("x")));
+    }
+
+    #[test]
+    fn token_hash_is_stable_and_secret_dependent() {
+        let a = hash_token("shared-secret-1");
+        let b = hash_token("shared-secret-1");
+        let c = hash_token("shared-secret-2");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        // SHA-256 of empty string, so the helper is a plain digest with no salt.
+        assert_eq!(a.len(), 32);
+    }
+
+    #[test]
+    fn token_rotation_keeps_label_and_replaces_digest() {
+        let id = SecretKey::from_bytes(&[0x77; 32]).public();
+        let gw = IrohGateway::new([0x33; 32], Some(HashMap::new()), Duration::from_secs(1));
+        let h1 = hash_token("old-token");
+        let h2 = hash_token("new-token");
+        assert!(gw.allow_edge_with_token(id, Arc::from("edge-a"), Some(h1)));
+        let allowed = gw.allowed.as_ref().unwrap();
+        assert_eq!(allowed.get(&id).unwrap().token_hash, Some(h1));
+        // Same label, new token: rotation allowed.
+        assert!(gw.allow_edge_with_token(id, Arc::from("edge-a"), Some(h2)));
+        assert_eq!(allowed.get(&id).unwrap().token_hash, Some(h2));
+        // Different label: rejected.
+        assert!(!gw.allow_edge_with_token(id, Arc::from("edge-b"), Some(h2)));
     }
 }

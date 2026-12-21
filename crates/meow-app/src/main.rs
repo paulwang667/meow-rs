@@ -168,6 +168,10 @@ enum Command {
         /// first run). Its public key is the edge's stable EndpointId.
         #[arg(long = "key", default_value = "iroh-edge.key")]
         key: std::path::PathBuf,
+        /// Per-edge admission token. Also read from MEOW_IROH_EDGE_TOKEN when
+        /// omitted. Sent only inside the encrypted HELLO frame; never logged.
+        #[arg(long = "token")]
+        token: Option<String>,
         /// Relay URL for self-hosted relay or `wss://` fallback. Repeat the
         /// flag for multiple relays. Defaults to MEOW_IROH_RELAY_URLS
         /// (comma-separated); when both are empty the n0 default fleet is used.
@@ -1051,6 +1055,7 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
         Command::IrohEdge {
             gateway_id,
             key,
+            token,
             relay_url,
         } => {
             // Subcommands run before run_application() installs the subscriber,
@@ -1060,6 +1065,9 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
             let gateway = meow_iroh::parse_endpoint_id(gateway_id)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let mut config = meow_iroh::EdgeConfig::new(key.clone(), gateway);
+            config.token = token
+                .clone()
+                .or_else(|| std::env::var("MEOW_IROH_EDGE_TOKEN").ok());
             config.relay_urls = if relay_url.is_empty() {
                 meow_iroh::relay_urls_from_env()
             } else {

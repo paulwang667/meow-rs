@@ -40,6 +40,9 @@ pub const CTRL_MAGIC: u8 = 0xCB;
 pub const CTRL_HELLO: u8 = 1;
 /// Max length of an egress-IP string carried in HELLO.
 const MAX_EGRESS_LEN: usize = 64;
+/// Max length of the edge admission token carried in HELLO. Long enough for a
+/// high-entropy token; bounded so a hostile edge cannot allocate at will.
+const MAX_TOKEN_LEN: usize = 128;
 
 const OPEN_PREFIX_LEN: usize = 4; // ver + type + addr_len(2)
 const OPEN_SUFFIX_LEN: usize = 19; // port(2) + trace(16) + flags(1)
@@ -117,6 +120,10 @@ pub struct HelloFrame {
     pub capabilities: u32,
     /// Protocol version the edge expects, e.g. "meow-edge/1".
     pub proto: String,
+    /// Per-edge admission token (SEC-01). The gateway never logs or stores it
+    /// in cleartext: only a SHA-256 digest is kept for constant-time compare.
+    /// Empty when the edge has no token configured (legacy/test mode).
+    pub token: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -141,6 +148,8 @@ pub enum WireError {
     ControlMagic(u8),
     #[error("egress string too long ({0} bytes)")]
     EgressTooLong(usize),
+    #[error("token too long ({0} bytes)")]
+    TokenTooLong(usize),
 }
 
 fn addr_bytes(target: &Target) -> &[u8] {
@@ -277,29 +286,46 @@ pub fn ensure_ok(reply: &OpenReply) -> Result<(), WireError> {
     }
 }
 
+/// Capability bit: the HELLO carries a non-empty admission token.
+pub const CAP_TOKEN: u32 = 1 << 0;
+
 /// Control-frame wire layout (edge → gateway, unidirectional stream):
 /// ```text
 /// magic(1)=CTRL_MAGIC | subtype(1)=CTRL_HELLO | ver(1) | caps(4, BE) |
-/// egress_len(1) | egress(egress_len) | proto_len(1) | proto(proto_len)
+/// egress_len(1) | egress(egress_len) | proto_len(1) | proto(proto_len) |
+/// token_len(1) | token(token_len)
 /// ```
-/// Bounded lengths keep a hostile edge from allocating unbounded memory.
+/// Bounded lengths keep a hostile edge from allocating unbounded memory. The
+/// token is appended after `proto` (old readers stop at `proto`, so a token-
+/// less field is backwards-compatible with a peer that ignores trailing bytes).
 pub fn encode_hello(hello: &HelloFrame, out: &mut Vec<u8>) -> Result<(), WireError> {
     let egress = hello.egress_ip.as_bytes();
     let proto = hello.proto.as_bytes();
+    let token = hello.token.as_bytes();
     if egress.len() > MAX_EGRESS_LEN {
         return Err(WireError::EgressTooLong(egress.len()));
     }
     if proto.len() > MAX_ADDR_LEN {
         return Err(WireError::AddrTooLong(proto.len()));
     }
+    if token.len() > MAX_TOKEN_LEN {
+        return Err(WireError::TokenTooLong(token.len()));
+    }
+    let capabilities = if token.is_empty() {
+        hello.capabilities
+    } else {
+        hello.capabilities | CAP_TOKEN
+    };
     out.push(CTRL_MAGIC);
     out.push(CTRL_HELLO);
     out.push(hello.version);
-    out.extend_from_slice(&hello.capabilities.to_be_bytes());
+    out.extend_from_slice(&capabilities.to_be_bytes());
     out.push(egress.len() as u8);
     out.extend_from_slice(egress);
     out.push(proto.len() as u8);
     out.extend_from_slice(proto);
+    out.push(token.len() as u8);
+    out.extend_from_slice(token);
     Ok(())
 }
 
@@ -352,11 +378,28 @@ pub async fn read_hello<S: AsyncRead + Unpin>(stream: &mut S) -> Result<HelloFra
     let mut proto = vec![0u8; proto_len];
     stream.read_exact(&mut proto).await?;
 
+    // Token is a trailing, optional field. A legacy frame ends right after
+    // `proto`: `read` returns 0 on EOF and we treat that as "no token". Using
+    // `read` (not `read_exact`) is what keeps old edges interpretable.
+    let mut token_len = [0u8; 1];
+    let token = if stream.read(&mut token_len).await? == 0 {
+        Vec::new()
+    } else {
+        let token_len = token_len[0] as usize;
+        if token_len > MAX_TOKEN_LEN {
+            return Err(WireError::TokenTooLong(token_len));
+        }
+        let mut token = vec![0u8; token_len];
+        stream.read_exact(&mut token).await?;
+        token
+    };
+
     Ok(HelloFrame {
         version,
         egress_ip: String::from_utf8_lossy(&egress).into_owned(),
         capabilities,
         proto: String::from_utf8_lossy(&proto).into_owned(),
+        token: String::from_utf8_lossy(&token).into_owned(),
     })
 }
 
@@ -434,12 +477,42 @@ mod tests {
         let hello = HelloFrame {
             version: WIRE_VERSION,
             egress_ip: "203.0.113.42".into(),
-            capabilities: 0x0102,
+            capabilities: 0x0102 | CAP_TOKEN,
             proto: "meow-edge/1".into(),
+            token: "edge-secret-token-001".into(),
         };
         let (mut a, mut b) = tokio::io::duplex(256);
         write_hello(&mut a, &hello).await.unwrap();
         assert_eq!(read_hello(&mut b).await.unwrap(), hello);
+    }
+
+    #[tokio::test]
+    async fn hello_legacy_frame_without_token_reads_as_empty() {
+        // A legacy edge writes a HELLO ending at `proto` and finishes the
+        // stream. The reader must treat EOF-as-no-token, not as an error.
+        let legacy = HelloFrame {
+            version: WIRE_VERSION,
+            egress_ip: "198.51.100.7".into(),
+            capabilities: 0,
+            proto: "meow-edge/1".into(),
+            token: String::new(),
+        };
+        let mut legacy_bytes = Vec::new();
+        let egress = legacy.egress_ip.as_bytes();
+        let proto = legacy.proto.as_bytes();
+        legacy_bytes.push(CTRL_MAGIC);
+        legacy_bytes.push(CTRL_HELLO);
+        legacy_bytes.push(legacy.version);
+        legacy_bytes.extend_from_slice(&legacy.capabilities.to_be_bytes());
+        legacy_bytes.push(egress.len() as u8);
+        legacy_bytes.extend_from_slice(egress);
+        legacy_bytes.push(proto.len() as u8);
+        legacy_bytes.extend_from_slice(proto);
+
+        let (mut a, mut b) = tokio::io::duplex(256);
+        a.write_all(&legacy_bytes).await.unwrap();
+        a.shutdown().await.unwrap();
+        assert_eq!(read_hello(&mut b).await.unwrap(), legacy);
     }
 
     #[tokio::test]
@@ -449,6 +522,7 @@ mod tests {
             egress_ip: String::new(),
             capabilities: 0,
             proto: "meow-edge/1".into(),
+            token: String::new(),
         };
         let (mut a, mut b) = tokio::io::duplex(256);
         write_hello(&mut a, &hello).await.unwrap();
@@ -462,6 +536,7 @@ mod tests {
             egress_ip: "a".repeat(MAX_EGRESS_LEN + 1),
             capabilities: 0,
             proto: "meow-edge/1".into(),
+            token: String::new(),
         };
         let mut out = Vec::new();
         assert!(matches!(
