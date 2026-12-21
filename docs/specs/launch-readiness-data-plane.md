@@ -53,7 +53,7 @@ Status: 从 `launch-readiness-checklist.md` 抽出，2026-12-21
 
 - [x] **OBS-04 告警体系**
   edge 离线、出口漂移、duplicate exit 峰值、relay 比例高、sticky 失败、auth 封禁均可触发告警。
-  六类告警齐备并有 `GET /api/iroh/alerts`；本轮补齐 `HighRelayRatio`（滑动窗口 + 阈值，注入式数据源）与 `AuthBanned`（FailureLimiter 回调 + IP 掩码）。relay 比例真实数据源随真机阶段接线。
+  六类告警齐备并有 `GET /api/iroh/alerts`；本轮补齐 `HighRelayRatio`（滑动窗口 + 阈值）与 `AuthBanned`（FailureLimiter 回调 + IP 掩码）。relay 比例真实数据源已接线：gateway `dial` 路径从 iroh 当前选中路径采样链路类型（relay/direct），`record_edge_link` 保留为测试注入口。无遗留代码缺口。
 
 ## F. 路由与协议完整性
 
