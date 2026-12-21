@@ -190,6 +190,7 @@ impl EdgeBreaker {
             if transitioned {
                 crate::observability::observability().emit(crate::observability::Alert {
                     ts_ms: crate::observability::observability_now_ms(),
+                    trace_id: None,
                     kind: crate::observability::AlertKind::BreakerOpen { edge: *id },
                 });
             }

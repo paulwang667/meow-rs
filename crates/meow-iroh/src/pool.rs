@@ -274,12 +274,16 @@ impl ResidentialPoolGroup {
         obs.meter(&credential)
             .requests
             .fetch_add(1, Ordering::Relaxed);
+        // OBS-01/08: one process-unique trace id per dial, shared by the audit
+        // record and any alert this dial raises so they can be correlated.
+        let trace_id = crate::observability::new_trace_id();
         // OBS-04: a sticky-bound edge failing to dial is operator-visible,
         // whether strict mode pinned it or availability-first cleared it.
         if outcome == crate::observability::DialOutcome::StickyFailClosed {
             if let Some(edge) = edge {
                 obs.emit(crate::observability::Alert {
                     ts_ms: crate::observability::observability_now_ms(),
+                    trace_id: Some(trace_id.clone()),
                     kind: crate::observability::AlertKind::StickyFailClosed {
                         edge,
                         credential: credential.clone(),
@@ -287,12 +291,12 @@ impl ResidentialPoolGroup {
                 });
             }
         }
-        // OBS-01: one process-unique trace id per dial; the shared flow lets
-        // the audit REST view report live byte totals for the whole tunnel.
+        // The shared flow lets the audit REST view report live byte totals for
+        // the whole tunnel.
         let flow = Arc::new(TrafficFlow::default());
         obs.record_audit(crate::observability::AuditEvent {
             ts_ms: crate::observability::observability_now_ms(),
-            trace_id: crate::observability::new_trace_id(),
+            trace_id,
             credential,
             session: targeting.session.as_ref().map(ToString::to_string),
             target: format!("{}:{}", metadata.host, metadata.dst_port),
@@ -350,6 +354,8 @@ impl ProxyAdapter for ResidentialPoolGroup {
             targeting.credential.as_str()
         };
         let decision = obs.check_quota(quota_credential);
+        // OBS-08: a quota alert shares the trace id of its audit record.
+        let quota_trace = crate::observability::new_trace_id();
         if decision.exceeded {
             if !decision.allowed {
                 // enforce=true: refuse the dial. limit is guaranteed Some
@@ -357,7 +363,7 @@ impl ProxyAdapter for ResidentialPoolGroup {
                 let limit = decision.limit.unwrap_or(0);
                 obs.record_audit(crate::observability::AuditEvent {
                     ts_ms: crate::observability::observability_now_ms(),
-                    trace_id: crate::observability::new_trace_id(),
+                    trace_id: quota_trace.clone(),
                     credential: quota_credential.to_owned(),
                     session: targeting.session.as_ref().map(ToString::to_string),
                     target: format!("{}:{}", metadata.host, metadata.dst_port),
@@ -368,6 +374,7 @@ impl ProxyAdapter for ResidentialPoolGroup {
                 });
                 obs.emit(crate::observability::Alert {
                     ts_ms: crate::observability::observability_now_ms(),
+                    trace_id: Some(quota_trace.clone()),
                     kind: crate::observability::AlertKind::QuotaExceeded {
                         credential: quota_credential.to_owned(),
                         used: decision.used,
@@ -383,6 +390,7 @@ impl ProxyAdapter for ResidentialPoolGroup {
             if let Some(limit) = decision.limit {
                 obs.emit(crate::observability::Alert {
                     ts_ms: crate::observability::observability_now_ms(),
+                    trace_id: Some(quota_trace.clone()),
                     kind: crate::observability::AlertKind::QuotaExceeded {
                         credential: quota_credential.to_owned(),
                         used: decision.used,

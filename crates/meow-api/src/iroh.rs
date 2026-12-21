@@ -420,6 +420,8 @@ fn alert_kind_json(kind: &meow_iroh::AlertKind) -> serde_json::Value {
 #[derive(Debug, Serialize)]
 pub struct AlertState {
     pub ts_ms: u64,
+    /// OBS-08: request trace that triggered this alert, when available.
+    pub trace_id: Option<String>,
     pub kind: serde_json::Value,
 }
 
@@ -435,6 +437,7 @@ pub async fn get_alerts(State(_state): State<Arc<AppState>>) -> Json<AlertRespon
         .into_iter()
         .map(|a| AlertState {
             ts_ms: a.ts_ms,
+            trace_id: a.trace_id,
             kind: alert_kind_json(&a.kind),
         })
         .collect();
@@ -759,10 +762,7 @@ mod tests {
         )
         .unwrap();
         obs.observe_egress(edge, "203.0.113.7");
-        obs.emit(Alert {
-            ts_ms: 2,
-            kind: AlertKind::EdgeOffline { edge },
-        });
+        obs.emit(Alert::new(AlertKind::EdgeOffline { edge }).with_trace("obs08-trace-1"));
 
         let audit = get_json(&state, "/api/iroh/audit").await;
         assert_eq!(audit["enabled"], true);
@@ -837,6 +837,12 @@ mod tests {
             .unwrap()
             .iter()
             .any(|a| a["kind"]["kind"] == "edge_offline" && a["kind"]["edge"] == edge.to_string()));
+        // OBS-08: the alert carries the request trace for audit correlation.
+        assert!(alerts["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["trace_id"] == "obs08-trace-1"));
     }
 
     #[tokio::test]

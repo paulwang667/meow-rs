@@ -218,6 +218,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn log_minimization_rules_are_enforced() {
+        use std::net::IpAddr;
+        // A representative log line assembled from untrusted inputs.
+        let url = "http://alice:hunter2@sub.example.com:7890/conf";
+        let ip: IpAddr = "198.51.100.42".parse().unwrap();
+        let rendered = format!(
+            "dial url={} source={} token={}",
+            redact_url_userinfo(url),
+            crate::observability::mask_ip(ip),
+            if scan_plaintext_secret("hunter2") {
+                "<redacted>"
+            } else {
+                "hunter2"
+            }
+        );
+        assert!(!rendered.contains("hunter2"), "password must not appear");
+        assert!(!rendered.contains("alice"), "url user must not appear");
+        assert!(
+            !rendered.contains("198.51.100.42"),
+            "full IP must not appear"
+        );
+        assert!(
+            rendered.contains("198.51.100.0/24"),
+            "masked prefix retained"
+        );
+        assert!(
+            rendered.contains("sub.example.com:7890/conf"),
+            "non-secret URL kept"
+        );
+    }
+
     #[tokio::test]
     async fn edge_run_still_refuses_when_only_tos_missing() {
         use crate::edge::{run, EdgeConfig};

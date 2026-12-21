@@ -240,7 +240,27 @@ impl AlertKind {
 #[derive(Debug, Clone)]
 pub struct Alert {
     pub ts_ms: u64,
+    /// OBS-08: correlates this alert with the request-level audit record that
+    /// triggered it. `None` for alerts with no request context.
+    pub trace_id: Option<String>,
     pub kind: AlertKind,
+}
+
+impl Alert {
+    /// Construct an alert with no request context.
+    pub fn new(kind: AlertKind) -> Self {
+        Self {
+            ts_ms: observability_now_ms(),
+            trace_id: None,
+            kind,
+        }
+    }
+
+    /// Attach the trace id of the request that triggered this alert.
+    pub fn with_trace(mut self, trace_id: impl Into<String>) -> Self {
+        self.trace_id = Some(trace_id.into());
+        self
+    }
 }
 
 /// OBS-04: relay-ratio alerting policy.
@@ -381,6 +401,7 @@ pub fn mask_ip(ip: IpAddr) -> String {
 pub fn emit_auth_banned(ip: IpAddr, ban: Duration) {
     observability().emit(Alert {
         ts_ms: now_ms(),
+        trace_id: None,
         kind: AlertKind::AuthBanned {
             source: mask_ip(ip),
             ban_secs: ban.as_secs(),
@@ -490,6 +511,7 @@ impl Observability {
             drop(entry);
             self.emit(Alert {
                 ts_ms: ts,
+                trace_id: None,
                 kind: AlertKind::ExitDrift {
                     edge,
                     from,
@@ -548,6 +570,7 @@ impl Observability {
                 }
                 self.emit(Alert {
                     ts_ms: now_ms(),
+                    trace_id: None,
                     kind: AlertKind::DuplicateExit {
                         edges: edges.clone(),
                         ip,
@@ -596,6 +619,7 @@ impl Observability {
             drop(entry);
             self.emit(Alert {
                 ts_ms: now_ms(),
+                trace_id: None,
                 kind: AlertKind::HighRelayRatio { edge, ratio },
             });
         } else if !should_alert && entry.alerted {
@@ -1003,6 +1027,7 @@ mod tests {
         let e = edge(4);
         obs.emit(Alert {
             ts_ms: now_ms(),
+            trace_id: None,
             kind: AlertKind::StickyFailClosed {
                 edge: e,
                 credential: "tenant".into(),
@@ -1020,6 +1045,20 @@ mod tests {
     }
 
     #[test]
+    fn alert_trace_id_links_to_request_audit() {
+        let trace = new_trace_id();
+        let alert = Alert::new(AlertKind::StickyFailClosed {
+            edge: edge(7),
+            credential: "tenant".into(),
+        })
+        .with_trace(&trace);
+        assert_eq!(alert.trace_id.as_deref(), Some(trace.as_str()));
+        assert!(Alert::new(AlertKind::BreakerOpen { edge: edge(8) })
+            .trace_id
+            .is_none());
+    }
+
+    #[test]
     fn prometheus_text_is_scrapeable_and_redacted() {
         let obs = Observability::default();
         obs.meter("tenant-secret-user").add_io(12, 34);
@@ -1028,6 +1067,7 @@ mod tests {
             .store(2, Ordering::Relaxed);
         obs.emit(Alert {
             ts_ms: 1,
+            trace_id: None,
             kind: AlertKind::QuotaExceeded {
                 credential: "tenant-secret-user".into(),
                 used: 46,
