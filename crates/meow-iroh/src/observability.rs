@@ -1,0 +1,399 @@
+//! OBS-01/02/03/04: request-level audit, per-credential metering, egress
+//! drift / duplicate-exit detection, and a lightweight alert channel.
+//!
+//! All state is process-global and in-memory (a bounded ring for audit, atomic
+//! counters for metering, a DashMap for egress history, a broadcast channel for
+//! alerts). It is designed for the residential edge pool's diagnostic surface:
+//! the REST views read snapshots; nothing here blocks the data path beyond an
+//! atomic increment or a bounded append.
+//!
+//! Nothing in this module logs a credential password, edge token, or target
+//! payload. Credentials are recorded as the username prefix only (the
+//! targeting/session suffix is parsed separately and may appear in audit as
+//! the `session` field but never as a secret).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use dashmap::DashMap;
+use iroh::EndpointId;
+use tokio::sync::broadcast;
+
+/// Maximum number of retained audit events (ring buffer).
+pub const AUDIT_CAPACITY: usize = 2048;
+/// Default alert channel capacity.
+pub const ALERT_CAPACITY: usize = 256;
+
+/// Outcome of one proxied dial attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialOutcome {
+    /// Tunnel established and handed to the client.
+    Established,
+    /// Open/handshake refused or failed.
+    Failed,
+    /// No candidate matched (targeting fail-closed / all edges open-circuit).
+    NoCandidate,
+    /// Sticky-bound edge failed in strict mode (fail-closed, no move).
+    StickyFailClosed,
+}
+
+impl DialOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Established => "established",
+            Self::Failed => "failed",
+            Self::NoCandidate => "no_candidate",
+            Self::StickyFailClosed => "sticky_fail_closed",
+        }
+    }
+}
+
+/// One append-only audit record for a dial attempt.
+#[derive(Debug, Clone)]
+pub struct AuditEvent {
+    /// Unix milliseconds when the dial was attempted.
+    pub ts_ms: u64,
+    /// Credential username (targeting/session suffix stripped).
+    pub credential: String,
+    /// Sticky session id, when present.
+    pub session: Option<String>,
+    /// Target host:port (no payload).
+    pub target: String,
+    /// Edge that was selected, if any.
+    pub edge: Option<EndpointId>,
+    pub outcome: DialOutcome,
+    /// Human-readable error class (no secrets), if failed.
+    pub error: Option<String>,
+}
+
+/// Per-credential byte counters.
+#[derive(Debug, Default)]
+pub struct MeterCounters {
+    pub bytes_out: AtomicU64,
+    pub bytes_in: AtomicU64,
+    pub requests: AtomicU64,
+}
+
+impl MeterCounters {
+    /// Count bytes flowing gateway → edge (client upload) and edge → gateway
+    /// (client download). Relaxed atomics are sufficient: this is diagnostics,
+    /// not billing-grade accounting.
+    pub fn add_io(&self, bytes_out: usize, bytes_in: usize) {
+        if bytes_out > 0 {
+            self.bytes_out
+                .fetch_add(bytes_out as u64, Ordering::Relaxed);
+        }
+        if bytes_in > 0 {
+            self.bytes_in.fetch_add(bytes_in as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Snapshot of one credential's metering.
+#[derive(Debug, Clone)]
+pub struct MeterInfo {
+    pub credential: String,
+    pub bytes_out: u64,
+    pub bytes_in: u64,
+    pub requests: u64,
+}
+
+/// Observed egress history for drift detection.
+#[derive(Debug, Clone)]
+pub struct EgressObservation {
+    pub ip: String,
+    pub observed_at_ms: u64,
+    pub changed_at_ms: u64,
+    pub changes: u64,
+    /// Whether another edge reported the same public IP at last observation.
+    pub duplicate_of: Vec<EndpointId>,
+}
+
+/// Kinds of operational alerts.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlertKind {
+    /// An edge connection was lost.
+    EdgeOffline { edge: EndpointId },
+    /// An edge's self-observed public IP changed.
+    ExitDrift {
+        edge: EndpointId,
+        from: String,
+        to: String,
+    },
+    /// Two edges share a public IP (likely same NAT / duplicate exit).
+    DuplicateExit { edges: Vec<EndpointId>, ip: String },
+    /// A circuit breaker opened for an edge.
+    BreakerOpen { edge: EndpointId },
+    /// The relay-fallback ratio for an edge crossed a threshold.
+    HighRelayRatio { edge: EndpointId, ratio: f64 },
+}
+
+/// One alert event.
+#[derive(Debug, Clone)]
+pub struct Alert {
+    pub ts_ms: u64,
+    pub kind: AlertKind,
+}
+
+/// Bounded audit ring + meters + egress history + alert broadcaster.
+#[derive(Debug)]
+pub struct Observability {
+    audit: parking_lot::Mutex<Vec<AuditEvent>>,
+    meters: DashMap<String, Arc<MeterCounters>>,
+    egress: DashMap<EndpointId, EgressObservation>,
+    alerts: broadcast::Sender<Alert>,
+    /// Bounded history so REST snapshots can show recent alerts even when
+    /// nobody was subscribed at the time they fired.
+    alert_log: parking_lot::Mutex<Vec<Alert>>,
+}
+
+impl Default for Observability {
+    fn default() -> Self {
+        let (alerts, _) = broadcast::channel(ALERT_CAPACITY);
+        Self {
+            audit: parking_lot::Mutex::new(Vec::with_capacity(AUDIT_CAPACITY)),
+            meters: DashMap::new(),
+            egress: DashMap::new(),
+            alerts,
+            alert_log: parking_lot::Mutex::new(Vec::with_capacity(ALERT_CAPACITY)),
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_millis() as u64
+}
+
+/// Public timestamp helper for other modules recording audit events.
+pub fn observability_now_ms() -> u64 {
+    now_ms()
+}
+
+impl Observability {
+    /// Record one dial attempt in the audit ring.
+    pub fn record_audit(&self, event: AuditEvent) {
+        let mut ring = self.audit.lock();
+        if ring.len() == AUDIT_CAPACITY {
+            ring.remove(0);
+        }
+        ring.push(event);
+    }
+
+    /// Snapshot of the audit ring, oldest first.
+    pub fn audit_snapshot(&self) -> Vec<AuditEvent> {
+        self.audit.lock().clone()
+    }
+
+    /// Fetch (creating if needed) the meter counters for a credential.
+    pub fn meter(&self, credential: &str) -> Arc<MeterCounters> {
+        self.meters
+            .entry(credential.to_owned())
+            .or_insert_with(|| Arc::new(MeterCounters::default()))
+            .clone()
+    }
+
+    /// Snapshot of all credential meters, sorted by credential.
+    pub fn meter_snapshot(&self) -> Vec<MeterInfo> {
+        let mut out: Vec<MeterInfo> = self
+            .meters
+            .iter()
+            .map(|e| MeterInfo {
+                credential: e.key().clone(),
+                bytes_out: e.value().bytes_out.load(Ordering::Relaxed),
+                bytes_in: e.value().bytes_in.load(Ordering::Relaxed),
+                requests: e.value().requests.load(Ordering::Relaxed),
+            })
+            .collect();
+        out.sort_by(|a, b| a.credential.cmp(&b.credential));
+        out
+    }
+
+    /// Observe an edge's egress IP. Returns true if the IP changed from the
+    /// previous observation (exit drift), firing an alert in that case.
+    pub fn observe_egress(&self, edge: EndpointId, ip: &str) -> bool {
+        if ip.is_empty() {
+            return false;
+        }
+        let ts = now_ms();
+        let mut entry = self
+            .egress
+            .entry(edge)
+            .or_insert_with(|| EgressObservation {
+                ip: ip.to_owned(),
+                observed_at_ms: ts,
+                changed_at_ms: ts,
+                changes: 0,
+                duplicate_of: Vec::new(),
+            });
+        let changed = entry.ip != ip;
+        if changed {
+            let from = entry.ip.clone();
+            entry.ip = ip.to_owned();
+            entry.changed_at_ms = ts;
+            entry.changes += 1;
+            drop(entry);
+            self.emit(Alert {
+                ts_ms: ts,
+                kind: AlertKind::ExitDrift {
+                    edge,
+                    from,
+                    to: ip.to_owned(),
+                },
+            });
+        }
+        changed
+    }
+
+    /// Recompute duplicate exits: edges that reported the same public IP.
+    /// Fires a `DuplicateExit` alert for each IP shared by >1 edge.
+    pub fn recompute_duplicates(&self) {
+        let mut by_ip: HashMap<String, Vec<EndpointId>> = HashMap::new();
+        for e in &self.egress {
+            by_ip
+                .entry(e.value().ip.clone())
+                .or_default()
+                .push(*e.key());
+        }
+        for (ip, edges) in by_ip {
+            if edges.len() > 1 {
+                for edge in &edges {
+                    if let Some(mut obs) = self.egress.get_mut(edge) {
+                        obs.duplicate_of = edges.iter().copied().filter(|e| e != edge).collect();
+                    }
+                }
+                self.emit(Alert {
+                    ts_ms: now_ms(),
+                    kind: AlertKind::DuplicateExit {
+                        edges: edges.clone(),
+                        ip,
+                    },
+                });
+            }
+        }
+    }
+
+    /// Snapshot of egress observations, sorted by edge id.
+    pub fn egress_snapshot(&self) -> Vec<(EndpointId, EgressObservation)> {
+        let mut out: Vec<_> = self
+            .egress
+            .iter()
+            .map(|e| (*e.key(), e.value().clone()))
+            .collect();
+        out.sort_by_key(|(id, _)| format!("{id:?}"));
+        out
+    }
+
+    /// Emit an operational alert: append to the bounded history and fan out
+    /// to live subscribers (a missing subscriber is not an error).
+    pub fn emit(&self, alert: Alert) {
+        {
+            let mut log = self.alert_log.lock();
+            if log.len() == ALERT_CAPACITY {
+                log.remove(0);
+            }
+            log.push(alert.clone());
+        }
+        let _ = self.alerts.send(alert);
+    }
+
+    /// Snapshot of recent alerts, oldest first.
+    pub fn alert_snapshot(&self) -> Vec<Alert> {
+        self.alert_log.lock().clone()
+    }
+
+    /// Subscribe to the alert channel.
+    pub fn subscribe_alerts(&self) -> broadcast::Receiver<Alert> {
+        self.alerts.subscribe()
+    }
+}
+
+// ─── Process-global recorder ────────────────────────────────────────────────
+
+static OBSERVABILITY: OnceLock<Arc<Observability>> = OnceLock::new();
+
+/// Process-global observability recorder. Always available (no config needed).
+pub fn observability() -> &'static Arc<Observability> {
+    OBSERVABILITY.get_or_init(|| Arc::new(Observability::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::SecretKey;
+
+    fn edge(b: u8) -> EndpointId {
+        SecretKey::from_bytes(&[b; 32]).public()
+    }
+
+    #[test]
+    fn audit_ring_is_bounded_and_ordered() {
+        let obs = Observability::default();
+        for i in 0..AUDIT_CAPACITY + 10 {
+            obs.record_audit(AuditEvent {
+                ts_ms: i as u64,
+                credential: format!("u{i}"),
+                session: None,
+                target: "example.com:443".into(),
+                edge: None,
+                outcome: DialOutcome::Established,
+                error: None,
+            });
+        }
+        let snap = obs.audit_snapshot();
+        assert_eq!(snap.len(), AUDIT_CAPACITY);
+        assert_eq!(snap[0].credential, "u10", "oldest entries evicted first");
+        assert_eq!(
+            snap.last().unwrap().credential,
+            format!("u{}", AUDIT_CAPACITY + 9)
+        );
+    }
+
+    #[test]
+    fn metering_accumulates_per_credential() {
+        let obs = Observability::default();
+        let m = obs.meter("acme");
+        m.bytes_out.fetch_add(100, Ordering::Relaxed);
+        m.bytes_in.fetch_add(50, Ordering::Relaxed);
+        m.requests.fetch_add(1, Ordering::Relaxed);
+        let snap = obs.meter_snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].bytes_out, 100);
+        assert_eq!(snap[0].bytes_in, 50);
+        assert_eq!(snap[0].requests, 1);
+    }
+
+    #[test]
+    fn egress_drift_raises_alert() {
+        let obs = Observability::default();
+        let mut rx = obs.subscribe_alerts();
+        let e = edge(1);
+        assert!(!obs.observe_egress(e, "203.0.113.1"));
+        assert!(obs.observe_egress(e, "203.0.113.2"), "IP change is drift");
+        let alert = rx.try_recv().expect("drift alert emitted");
+        assert!(matches!(alert.kind, AlertKind::ExitDrift { .. }));
+    }
+
+    #[test]
+    fn duplicate_exit_detected() {
+        let obs = Observability::default();
+        let mut rx = obs.subscribe_alerts();
+        let (a, b) = (edge(2), edge(3));
+        obs.observe_egress(a, "203.0.113.9");
+        obs.observe_egress(b, "203.0.113.9");
+        obs.recompute_duplicates();
+        let alert = rx.try_recv().expect("duplicate alert emitted");
+        assert!(matches!(alert.kind, AlertKind::DuplicateExit { .. }));
+        let obs_a = obs
+            .egress_snapshot()
+            .into_iter()
+            .find(|(id, _)| *id == a)
+            .unwrap()
+            .1;
+        assert_eq!(obs_a.duplicate_of, vec![b]);
+    }
+}

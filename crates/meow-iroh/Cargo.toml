@@ -28,6 +28,7 @@ clap = { workspace = true }
 rand = { workspace = true }
 dashmap = { workspace = true }
 smol_str = { workspace = true }
+parking_lot = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

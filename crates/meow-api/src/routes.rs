@@ -660,7 +660,18 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     #[cfg(feature = "iroh")]
     let api = api
         .route("/api/iroh/edges", get(crate::iroh::get_edges))
-        .route("/api/iroh/sticky", get(crate::iroh::get_sticky));
+        .route("/api/iroh/audit", get(crate::iroh::get_audit))
+        .route("/api/iroh/meters", get(crate::iroh::get_meters))
+        .route("/api/iroh/egress", get(crate::iroh::get_egress))
+        .route("/api/iroh/alerts", get(crate::iroh::get_alerts))
+        .route("/api/iroh/edges/allow", post(crate::iroh::allow_edge))
+        .route("/api/iroh/edges/{id}/kick", post(crate::iroh::kick_edge))
+        .route("/api/iroh/edges/{id}", delete(crate::iroh::revoke_edge))
+        .route("/api/iroh/sticky", get(crate::iroh::get_sticky))
+        .route(
+            "/api/iroh/sticky/{group}/{credential}/{session}",
+            delete(crate::iroh::invalidate_sticky),
+        );
 
     let auth_required = state.auth_required();
     let api = if auth_required {

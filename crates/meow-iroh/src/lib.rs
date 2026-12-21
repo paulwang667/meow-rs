@@ -20,6 +20,7 @@ pub mod conn;
 pub mod egress;
 pub mod edge;
 pub mod gateway;
+pub mod observability;
 pub mod pool;
 pub mod relay;
 pub mod sticky;
@@ -37,6 +38,10 @@ pub use edge::{endpoint_id_from_key, EdgeConfig, EdgeConfig as EdgeAgentConfig};
 pub use gateway::{
     gateway_global, hash_token, parse_endpoint_id, parse_secret_hex, set_global_gateway,
     EdgeAdmission, EdgeInfo, IrohGateway, TokenHash, GATEWAY_KEY_ENV, SecretKeyBytes,
+};
+pub use observability::{
+    observability, observability_now_ms, Alert, AlertKind, AuditEvent, DialOutcome,
+    EgressObservation, MeterCounters, MeterInfo, Observability,
 };
 pub use pool::{PoolBreakerInfo, PoolConfig, PoolStickyInfo, ResidentialPoolGroup};
 pub use relay::{parse_relay_urls, relay_mode, relay_urls_from_env, RELAY_URLS_ENV};

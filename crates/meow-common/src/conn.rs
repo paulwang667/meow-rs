@@ -59,6 +59,10 @@ pub trait ProxyConn: AsyncRead + AsyncWrite + Unpin + Send + Sync {
         String::new()
     }
 
+    /// Associate a credential with this connection for byte metering.
+    /// Implementations that do not meter traffic keep the default no-op.
+    fn set_credential(&mut self, _credential: &str) {}
+
     /// The kernel TCP socket this connection reads and writes byte for
     /// byte, if there is one. The relay then moves bulk traffic with
     /// `splice(2)` instead of copying it through userspace, so a wrapper

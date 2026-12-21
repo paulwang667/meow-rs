@@ -6162,6 +6162,7 @@ fn parse_proxy_group_inner(
                 name: config.name.clone(),
                 targeting: config.targeting.unwrap_or(true),
                 sticky_ttl: std::time::Duration::from_secs(config.sticky_ttl.unwrap_or(600)),
+                sticky_strict: config.sticky_strict.unwrap_or(false),
                 retry_max: config.retry_max.unwrap_or(1),
                 breaker: meow_iroh::BreakerConfig {
                     failure_threshold: config.cb_failure_threshold.unwrap_or(3),

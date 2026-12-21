@@ -1784,6 +1784,10 @@ pub struct RawProxyGroup {
     /// `residential-pool` only: sticky session TTL in seconds (default 600).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticky_ttl: Option<u64>,
+    /// `residential-pool` only: fail closed when a sticky session's bound edge
+    /// is offline/failing instead of re-picking (default false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky_strict: Option<bool>,
     /// `residential-pool` only: max edges to try per non-sticky dial before
     /// giving up (default 1 = no transparent retry).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -53,6 +53,17 @@ impl IrohAdapter {
         }
     }
 
+    /// OBS-02: stamp a tunneled connection with the credential meter so all
+    /// bytes flowing through it are counted for that credential.
+    pub fn connection_for(
+        &self,
+        conn: crate::conn::IrohStreamConn,
+        credential: &str,
+    ) -> crate::conn::IrohStreamConn {
+        let meter = crate::observability::observability().meter(credential);
+        conn.with_meter(meter)
+    }
+
     /// Force this adapter's reported online state (tests/advanced callers).
     /// `None` restores the default registry-backed check.
     pub fn set_online_override(&self, online: Option<bool>) {
@@ -171,7 +182,14 @@ impl ProxyAdapter for IrohAdapter {
             .dial(&self.config.endpoint_id, target, port, trace)
             .await?;
         self.health().set_alive(true);
-        Ok(Box::new(conn))
+        let credential = metadata
+            .in_user
+            .as_deref()
+            .map(crate::targeting::parse_username)
+            .map(|t| t.credential)
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| "anonymous".into());
+        Ok(Box::new(self.connection_for(conn, &credential)))
     }
 
     async fn dial_udp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {

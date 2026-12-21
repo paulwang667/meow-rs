@@ -3328,6 +3328,7 @@ dependencies = [
  "hex",
  "iroh",
  "meow-common",
+ "parking_lot",
  "rand 0.9.5",
  "serde",
  "serde_json",

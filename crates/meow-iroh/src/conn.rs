@@ -10,6 +10,7 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use iroh::endpoint::{RecvStream, SendStream};
@@ -21,6 +22,9 @@ pub struct IrohStreamConn {
     pub(crate) send: SendStream,
     pub(crate) recv: RecvStream,
     pub(crate) remote: String,
+    /// OBS-02: optional per-credential meter. The pool stamps it on every
+    /// successful dial so byte counters cover the whole tunnel lifetime.
+    pub(crate) meter: Option<Arc<crate::observability::MeterCounters>>,
 }
 
 impl IrohStreamConn {
@@ -29,7 +33,13 @@ impl IrohStreamConn {
             send,
             recv,
             remote,
+            meter: None,
         }
+    }
+
+    pub fn with_meter(mut self, meter: Arc<crate::observability::MeterCounters>) -> Self {
+        self.meter = Some(meter);
+        self
     }
 }
 
@@ -39,7 +49,15 @@ impl AsyncRead for IrohStreamConn {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.recv).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.recv).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            let n = buf.filled().len().saturating_sub(before);
+            if let Some(meter) = &self.meter {
+                meter.add_io(0, n);
+            }
+        }
+        poll
     }
 }
 
@@ -51,7 +69,13 @@ impl AsyncWrite for IrohStreamConn {
     ) -> Poll<io::Result<usize>> {
         // Fully-qualified: SendStream has an inherent poll_write returning
         // WriteError, which would otherwise shadow the io::Result trait impl.
-        AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)
+        let poll = AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf);
+        if let Poll::Ready(Ok(n)) = &poll {
+            if let Some(meter) = &self.meter {
+                meter.add_io(*n, 0);
+            }
+        }
+        poll
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -68,5 +92,9 @@ impl Unpin for IrohStreamConn {}
 impl ProxyConn for IrohStreamConn {
     fn remote_destination(&self) -> String {
         self.remote.clone()
+    }
+
+    fn set_credential(&mut self, credential: &str) {
+        self.meter = Some(crate::observability::observability().meter(credential));
     }
 }

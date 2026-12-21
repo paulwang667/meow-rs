@@ -11,8 +11,12 @@
 
 use std::sync::Arc;
 
-use axum::{extract::State, response::Json};
-use serde::Serialize;
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::Json,
+};
+use serde::{Deserialize, Serialize};
 
 use crate::routes::AppState;
 
@@ -105,6 +109,7 @@ pub struct StickyGroupState {
     pub targeting: bool,
     pub ttl_secs: u64,
     pub retry_max: usize,
+    pub sticky_strict: bool,
     pub bindings: Vec<StickyBindingState>,
     pub breakers: Vec<BreakerState>,
 }
@@ -152,6 +157,7 @@ pub async fn get_sticky(State(state): State<Arc<AppState>>) -> Json<StickyRespon
                 targeting: snapshot.targeting,
                 ttl_secs: snapshot.sticky_ttl.as_secs(),
                 retry_max: snapshot.retry_max,
+                sticky_strict: snapshot.sticky_strict,
                 bindings: snapshot
                     .bindings
                     .into_iter()
@@ -175,15 +181,312 @@ pub async fn get_sticky(State(state): State<Arc<AppState>>) -> Json<StickyRespon
     })
 }
 
+// ─── OBS-01/02/03/04: observability snapshots ───────────────────────────────
+//
+// These views are process-global (not per-pool): one gateway process owns
+// every edge connection and every credential's audit/meter counters. They
+// stay available even when no iroh proxy is configured, so an operator can
+// confirm the module is live with an empty snapshot.
+
+/// `GET /api/iroh/audit` — recent dial attempts, oldest first.
+#[derive(Debug, Serialize)]
+pub struct AuditEventState {
+    pub ts_ms: u64,
+    pub credential: String,
+    pub session: Option<String>,
+    pub target: String,
+    pub edge: Option<String>,
+    pub outcome: &'static str,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuditResponse {
+    pub enabled: bool,
+    pub events: Vec<AuditEventState>,
+}
+
+pub async fn get_audit(State(_state): State<Arc<AppState>>) -> Json<AuditResponse> {
+    let events = meow_iroh::observability()
+        .audit_snapshot()
+        .into_iter()
+        .map(|e| AuditEventState {
+            ts_ms: e.ts_ms,
+            credential: e.credential,
+            session: e.session,
+            target: e.target,
+            edge: e.edge.map(|id| id.to_string()),
+            outcome: e.outcome.as_str(),
+            error: e.error,
+        })
+        .collect();
+    Json(AuditResponse {
+        enabled: true,
+        events,
+    })
+}
+
+/// `GET /api/iroh/meters` — per-credential byte/request counters.
+#[derive(Debug, Serialize)]
+pub struct MeterState {
+    pub credential: String,
+    pub bytes_out: u64,
+    pub bytes_in: u64,
+    pub requests: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MeterResponse {
+    pub enabled: bool,
+    pub meters: Vec<MeterState>,
+}
+
+pub async fn get_meters(State(_state): State<Arc<AppState>>) -> Json<MeterResponse> {
+    let meters = meow_iroh::observability()
+        .meter_snapshot()
+        .into_iter()
+        .map(|m| MeterState {
+            credential: m.credential,
+            bytes_out: m.bytes_out,
+            bytes_in: m.bytes_in,
+            requests: m.requests,
+        })
+        .collect();
+    Json(MeterResponse {
+        enabled: true,
+        meters,
+    })
+}
+
+/// `GET /api/iroh/egress` — self-observed public IP per edge, with drift and
+/// duplicate-exit metadata.
+#[derive(Debug, Serialize)]
+pub struct EgressState {
+    pub endpoint_id: String,
+    pub ip: String,
+    pub observed_at_ms: u64,
+    pub changed_at_ms: u64,
+    pub changes: u64,
+    pub duplicate_of: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EgressResponse {
+    pub enabled: bool,
+    pub egress: Vec<EgressState>,
+}
+
+pub async fn get_egress(State(_state): State<Arc<AppState>>) -> Json<EgressResponse> {
+    let egress = meow_iroh::observability()
+        .egress_snapshot()
+        .into_iter()
+        .map(|(id, obs)| EgressState {
+            endpoint_id: id.to_string(),
+            ip: obs.ip,
+            observed_at_ms: obs.observed_at_ms,
+            changed_at_ms: obs.changed_at_ms,
+            changes: obs.changes,
+            duplicate_of: obs
+                .duplicate_of
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect(),
+        })
+        .collect();
+    Json(EgressResponse {
+        enabled: true,
+        egress,
+    })
+}
+
+/// `GET /api/iroh/alerts` — recent operational alerts, oldest first.
+fn alert_kind_json(kind: &meow_iroh::AlertKind) -> serde_json::Value {
+    use meow_iroh::AlertKind::*;
+    match kind {
+        EdgeOffline { edge } => {
+            serde_json::json!({"kind": "edge_offline", "edge": edge.to_string()})
+        }
+        ExitDrift { edge, from, to } => serde_json::json!({
+            "kind": "exit_drift", "edge": edge.to_string(), "from": from, "to": to
+        }),
+        DuplicateExit { edges, ip } => serde_json::json!({
+            "kind": "duplicate_exit",
+            "edges": edges.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "ip": ip
+        }),
+        BreakerOpen { edge } => {
+            serde_json::json!({"kind": "breaker_open", "edge": edge.to_string()})
+        }
+        HighRelayRatio { edge, ratio } => serde_json::json!({
+            "kind": "high_relay_ratio", "edge": edge.to_string(), "ratio": ratio
+        }),
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct AlertState {
+    pub ts_ms: u64,
+    pub kind: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AlertResponse {
+    pub enabled: bool,
+    pub alerts: Vec<AlertState>,
+}
+
+pub async fn get_alerts(State(_state): State<Arc<AppState>>) -> Json<AlertResponse> {
+    let alerts = meow_iroh::observability()
+        .alert_snapshot()
+        .into_iter()
+        .map(|a| AlertState {
+            ts_ms: a.ts_ms,
+            kind: alert_kind_json(&a.kind),
+        })
+        .collect();
+    Json(AlertResponse {
+        enabled: true,
+        alerts,
+    })
+}
+
+// ─── ROUTE-01: write / invalidation endpoints ───────────────────────────────
+//
+// These mutate process state (gateway admission + live sticky bindings). They
+// are ordinary controller routes, so the Bearer secret / CORS policy applies
+// exactly as for the read-only views. They intentionally do NOT touch the
+// persisted config file: a restart falls back to the YAML-defined state.
+
+#[derive(Debug, Deserialize)]
+pub struct AllowEdgeRequest {
+    /// Stable endpoint id to admit.
+    pub endpoint_id: String,
+    /// Optional label for diagnostics; defaults to `api:<id-prefix>`.
+    pub label: Option<String>,
+    /// Optional per-edge token (SEC-01). The gateway stores only its digest.
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MutationResult {
+    pub ok: bool,
+    pub message: String,
+}
+
+fn mutation(ok: bool, message: impl Into<String>) -> (StatusCode, Json<MutationResult>) {
+    let code = if ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (
+        code,
+        Json(MutationResult {
+            ok,
+            message: message.into(),
+        }),
+    )
+}
+
+/// `POST /api/iroh/edges/allow` — admit an edge id at runtime.
+pub async fn allow_edge(
+    State(_state): State<Arc<AppState>>,
+    Json(req): Json<AllowEdgeRequest>,
+) -> (StatusCode, Json<MutationResult>) {
+    let Some(gateway) = meow_iroh::gateway_global() else {
+        return mutation(false, "iroh gateway is not configured");
+    };
+    let id = match meow_iroh::parse_endpoint_id(&req.endpoint_id) {
+        Ok(id) => id,
+        Err(e) => return mutation(false, format!("invalid endpoint-id: {e}")),
+    };
+    let label = req
+        .label
+        .unwrap_or_else(|| format!("api:{}", id.fmt_short()));
+    let token_hash = req.token.as_deref().map(meow_iroh::hash_token);
+    if gateway.allow_edge_with_token(id, Arc::from(label.as_str()), token_hash) {
+        mutation(true, format!("edge {id} admitted"))
+    } else {
+        mutation(false, "edge id already registered under a different label")
+    }
+}
+
+/// `POST /api/iroh/edges/{id}/kick` — close a live edge connection without
+/// revoking admission (it may reconnect).
+pub async fn kick_edge(
+    State(_state): State<Arc<AppState>>,
+    Path(id_text): Path<String>,
+) -> (StatusCode, Json<MutationResult>) {
+    let Some(gateway) = meow_iroh::gateway_global() else {
+        return mutation(false, "iroh gateway is not configured");
+    };
+    let id = match meow_iroh::parse_endpoint_id(&id_text) {
+        Ok(id) => id,
+        Err(e) => return mutation(false, format!("invalid endpoint-id: {e}")),
+    };
+    if gateway.kick_edge(&id) {
+        mutation(true, format!("edge {id} kicked"))
+    } else {
+        mutation(false, "edge was not connected")
+    }
+}
+
+/// `DELETE /api/iroh/edges/{id}` — revoke an edge's admission and close its
+/// live connection.
+pub async fn revoke_edge(
+    State(_state): State<Arc<AppState>>,
+    Path(id_text): Path<String>,
+) -> (StatusCode, Json<MutationResult>) {
+    let Some(gateway) = meow_iroh::gateway_global() else {
+        return mutation(false, "iroh gateway is not configured");
+    };
+    let id = match meow_iroh::parse_endpoint_id(&id_text) {
+        Ok(id) => id,
+        Err(e) => return mutation(false, format!("invalid endpoint-id: {e}")),
+    };
+    let removed = gateway.revoke_edge(&id);
+    mutation(
+        true,
+        format!("edge {id} revoked (was_registered={removed})"),
+    )
+}
+
+/// `DELETE /api/iroh/sticky/{group}/{credential}/{session}` — invalidate one
+/// sticky binding so the next dial re-picks an edge.
+pub async fn invalidate_sticky(
+    State(state): State<Arc<AppState>>,
+    Path((group, credential, session)): Path<(String, String, String)>,
+) -> (StatusCode, Json<MutationResult>) {
+    let route = state.tunnel.route_snapshot();
+    let found = route.proxies.iter().find_map(|(name, proxy)| {
+        if name.as_str() != group {
+            return None;
+        }
+        proxy
+            .as_any()?
+            .downcast_ref::<meow_iroh::ResidentialPoolGroup>()
+    });
+    let Some(pool) = found else {
+        return mutation(false, format!("residential-pool '{group}' not found"));
+    };
+    if pool.invalidate_sticky(&credential, &session) {
+        mutation(true, format!("binding {credential}/{session} invalidated"))
+    } else {
+        mutation(false, "binding not found")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use axum::body::Body;
     use axum::extract::Request;
+    use axum::http::StatusCode;
     use dashmap::DashMap;
     use http_body_util::BodyExt;
     use meow_common::DnsMode;
@@ -192,7 +495,7 @@ mod tests {
     use tokio::sync::broadcast;
     use tower::ServiceExt as _;
 
-    use meow_iroh::{PoolConfig, ResidentialPoolGroup};
+    use meow_iroh::{Alert, AlertKind, AuditEvent, DialOutcome, PoolConfig, ResidentialPoolGroup};
     use meow_tunnel::Tunnel;
 
     use crate::routes::{create_router, AppState, TrafficFeed};
@@ -264,6 +567,22 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
+    async fn send_delete(state: &Arc<AppState>, uri: &str) -> (StatusCode, serde_json::Value) {
+        let response = create_router(Arc::clone(state))
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
     #[tokio::test]
     async fn edges_endpoint_reports_registry_shape() {
         let state = state_with_pool();
@@ -293,6 +612,7 @@ mod tests {
         assert_eq!(groups[0]["targeting"], true);
         assert_eq!(groups[0]["ttl_secs"], 600);
         assert_eq!(groups[0]["retry_max"], 1);
+        assert_eq!(groups[0]["sticky_strict"], false);
         assert!(groups[0]["breakers"].as_array().unwrap().is_empty());
         let bindings = groups[0]["bindings"].as_array().unwrap();
         assert_eq!(bindings.len(), 1);
@@ -303,5 +623,99 @@ mod tests {
             "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0"
         );
         assert!(bindings[0]["expires_in_ms"].as_u64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn observability_endpoints_report_audit_meter_egress_and_alerts() {
+        let state = state_with_pool();
+        let obs = meow_iroh::observability();
+        let marker = "obs-rest-marker";
+        obs.record_audit(AuditEvent {
+            ts_ms: 1,
+            credential: marker.into(),
+            session: Some("s1".into()),
+            target: "example.com:443".into(),
+            edge: None,
+            outcome: DialOutcome::Established,
+            error: None,
+        });
+        obs.meter(marker).requests.fetch_add(1, Ordering::Relaxed);
+        obs.meter(marker).bytes_out.fetch_add(12, Ordering::Relaxed);
+        obs.meter(marker).bytes_in.fetch_add(34, Ordering::Relaxed);
+        let edge = meow_iroh::parse_endpoint_id(
+            "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+        )
+        .unwrap();
+        obs.observe_egress(edge, "203.0.113.7");
+        obs.emit(Alert {
+            ts_ms: 2,
+            kind: AlertKind::EdgeOffline { edge },
+        });
+
+        let audit = get_json(&state, "/api/iroh/audit").await;
+        assert_eq!(audit["enabled"], true);
+        assert!(audit["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["credential"] == marker && e["outcome"] == "established"));
+
+        let meters = get_json(&state, "/api/iroh/meters").await;
+        assert_eq!(meters["enabled"], true);
+        let meter = meters["meters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["credential"] == marker)
+            .expect("marker meter must be present");
+        assert_eq!(meter["requests"], 1);
+        assert_eq!(meter["bytes_out"], 12);
+        assert_eq!(meter["bytes_in"], 34);
+
+        let egress = get_json(&state, "/api/iroh/egress").await;
+        assert_eq!(egress["enabled"], true);
+        assert!(egress["egress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["endpoint_id"] == edge.to_string() && e["ip"] == "203.0.113.7"));
+
+        let alerts = get_json(&state, "/api/iroh/alerts").await;
+        assert_eq!(alerts["enabled"], true);
+        assert!(alerts["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"]["kind"] == "edge_offline" && a["kind"]["edge"] == edge.to_string()));
+    }
+
+    #[tokio::test]
+    async fn invalidate_sticky_endpoint_removes_binding() {
+        let state = state_with_pool();
+        // The fixture binds acme/s123. Deleting it must succeed and a follow-up
+        // GET must show no bindings.
+        let (status, body) = send_delete(&state, "/api/iroh/sticky/residential/acme/s123").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+
+        let after = get_json(&state, "/api/iroh/sticky").await;
+        assert_eq!(
+            after["groups"][0]["bindings"].as_array().unwrap().len(),
+            0,
+            "invalidated binding must be gone"
+        );
+
+        // A second delete is a clean no-op (404-style BAD_REQUEST) — no panic.
+        let (status2, body2) = send_delete(&state, "/api/iroh/sticky/residential/acme/s123").await;
+        assert_eq!(status2, StatusCode::BAD_REQUEST);
+        assert_eq!(body2["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn invalidate_sticky_rejects_unknown_group() {
+        let state = state_with_pool();
+        let (status, body) = send_delete(&state, "/api/iroh/sticky/no-such-group/acme/s123").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["ok"], false);
     }
 }

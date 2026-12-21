@@ -22,10 +22,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use iroh::EndpointId;
 use meow_common::{
     AdapterType, DelayHistory, GroupDisplay, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn,
     ProxyHealth, ProxyPacketConn, Result,
 };
+use smol_str::SmolStr;
 use crate::adapter::IrohAdapter;
 use crate::breaker::{BreakerConfig, BreakerInfo, EdgeBreaker};
 use crate::sticky::{StickyBindingInfo, StickyStore};
@@ -46,6 +48,12 @@ pub struct PoolConfig {
     pub retry_max: usize,
     /// Per-edge circuit-breaker policy. `failure_threshold: 0` disables it.
     pub breaker: BreakerConfig,
+    /// ROUTE-02: when a sticky session's bound edge is offline or fails to
+    /// dial, fail closed (return an error, keep the binding) rather than
+    /// silently re-picking to a different exit IP. Default false keeps the
+    /// availability-first behavior; spec §6.2 recommends true for login/cart
+    /// flows where a wrong-geo switch breaks continuity.
+    pub sticky_strict: bool,
     pub display: GroupDisplay,
 }
 
@@ -59,6 +67,7 @@ impl Default for PoolConfig {
             // for existing configs unless retry is explicitly enabled.
             retry_max: 1,
             breaker: BreakerConfig::default(),
+            sticky_strict: false,
             display: GroupDisplay::default(),
         }
     }
@@ -71,6 +80,7 @@ pub struct PoolStickyInfo {
     pub targeting: bool,
     pub sticky_ttl: Duration,
     pub retry_max: usize,
+    pub sticky_strict: bool,
     pub bindings: Vec<StickyBindingInfo>,
 }
 
@@ -138,6 +148,7 @@ impl ResidentialPoolGroup {
             targeting: self.config.targeting,
             sticky_ttl: self.config.sticky_ttl,
             retry_max: self.config.retry_max,
+            sticky_strict: self.config.sticky_strict,
             bindings: self.sticky.snapshot(),
         }
     }
@@ -153,6 +164,20 @@ impl ResidentialPoolGroup {
     /// The breaker, exposed for diagnostics/tests.
     pub fn breaker(&self) -> &EdgeBreaker {
         &self.breaker
+    }
+
+    /// ROUTE-01: invalidate one `(credential, session)` sticky binding.
+    /// Returns true if a binding existed.
+    pub fn invalidate_sticky(&self, credential: &str, session: &str) -> bool {
+        self.sticky
+            .remove(&(SmolStr::from(credential), SmolStr::from(session)))
+    }
+
+    /// ROUTE-01: invalidate every sticky binding pinned to `edge`.
+    pub fn invalidate_sticky_edge(&self, edge: EndpointId) -> usize {
+        let before = self.sticky.len();
+        self.sticky.invalidate_edge(edge);
+        before - self.sticky.len()
     }
 
     /// Resolve the candidate member set for a flow: online edges whose
@@ -224,6 +249,36 @@ impl ResidentialPoolGroup {
         }
     }
 
+    /// OBS-01/02: append one audit event and bump the credential's request
+    /// counter. `error` carries only an error class, never a token/payload.
+    fn audit(
+        &self,
+        targeting: &Targeting,
+        metadata: &Metadata,
+        edge: Option<EndpointId>,
+        outcome: crate::observability::DialOutcome,
+        error: Option<String>,
+    ) {
+        let obs = crate::observability::observability();
+        let credential = if targeting.credential.is_empty() {
+            "anonymous".to_owned()
+        } else {
+            targeting.credential.to_string()
+        };
+        obs.meter(&credential)
+            .requests
+            .fetch_add(1, Ordering::Relaxed);
+        obs.record_audit(crate::observability::AuditEvent {
+            ts_ms: crate::observability::observability_now_ms(),
+            credential,
+            session: targeting.session.as_ref().map(ToString::to_string),
+            target: format!("{}:{}", metadata.host, metadata.dst_port),
+            edge,
+            outcome,
+            error,
+        });
+    }
+
     /// Validate at config-load time that every member carries tags when
     /// targeting is enabled.
     pub fn validate(&self) -> std::result::Result<(), MeowError> {
@@ -273,20 +328,65 @@ impl ProxyAdapter for ResidentialPoolGroup {
                     .filter(|m| m.is_online());
                 if let Some(member) = member {
                     return match member.dial_tcp(metadata).await {
-                        Ok(conn) => {
+                        Ok(mut conn) => {
+                            if !targeting.credential.is_empty() {
+                                conn.set_credential(targeting.credential.as_str());
+                            }
                             self.breaker.record_success(&bound);
                             self.health().set_alive(true);
+                            self.audit(
+                                &targeting,
+                                metadata,
+                                Some(bound),
+                                crate::observability::DialOutcome::Established,
+                                None,
+                            );
                             Ok(conn)
                         }
                         Err(e) => {
                             self.breaker.record_failure(&bound);
-                            self.sticky.remove(&key);
+                            let outcome = if self.config.sticky_strict {
+                                crate::observability::DialOutcome::StickyFailClosed
+                            } else {
+                                crate::observability::DialOutcome::Failed
+                            };
+                            self.audit(
+                                &targeting,
+                                metadata,
+                                Some(bound),
+                                outcome,
+                                Some(e.to_string()),
+                            );
+                            // ROUTE-02: strict mode keeps the binding pinned
+                            // to the failed edge. A later dial retries the
+                            // same exit (never silently moving the session);
+                            // availability-first mode clears it to re-pick.
+                            if !self.config.sticky_strict {
+                                self.sticky.remove(&key);
+                            }
                             Err(e)
                         }
                     };
                 }
-                // Bound edge gone/offline: drop the binding and fall through
-                // to a fresh non-sticky pick below.
+                // Bound edge gone/offline. Strict mode fails closed instead of
+                // re-picking, so the session never leaks to a different geo.
+                if self.config.sticky_strict {
+                    let err = MeowError::Proxy(format!(
+                        "residential-pool '{}': sticky edge {} is offline (strict mode)",
+                        self.config.name,
+                        bound.fmt_short()
+                    ));
+                    self.audit(
+                        &targeting,
+                        metadata,
+                        Some(bound),
+                        crate::observability::DialOutcome::StickyFailClosed,
+                        Some(err.to_string()),
+                    );
+                    return Err(err);
+                }
+                // Availability-first: drop the binding and fall through to a
+                // fresh non-sticky pick below.
                 self.sticky.remove(&key);
             }
         }
@@ -295,7 +395,19 @@ impl ProxyAdapter for ResidentialPoolGroup {
         // Retry happens only in the OPEN→REPLY handshake before any
         // application byte is committed, so it is safe regardless of the
         // HTTP method (which is not even visible at the SOCKS5 layer).
-        let candidates = self.candidates(&targeting)?;
+        let candidates = match self.candidates(&targeting) {
+            Ok(c) => c,
+            Err(e) => {
+                self.audit(
+                    &targeting,
+                    metadata,
+                    None,
+                    crate::observability::DialOutcome::NoCandidate,
+                    Some(e.to_string()),
+                );
+                return Err(e);
+            }
+        };
         let n = candidates.len();
         let attempts = self.config.retry_max.clamp(1, n);
         let start = self.cursor.fetch_add(1, Ordering::Relaxed) % n;
@@ -310,9 +422,19 @@ impl ProxyAdapter for ResidentialPoolGroup {
                 continue;
             }
             match member.dial_tcp(metadata).await {
-                Ok(conn) => {
+                Ok(mut conn) => {
+                    if !targeting.credential.is_empty() {
+                        conn.set_credential(targeting.credential.as_str());
+                    }
                     self.breaker.record_success(&id);
                     self.health().set_alive(true);
+                    self.audit(
+                        &targeting,
+                        metadata,
+                        Some(id),
+                        crate::observability::DialOutcome::Established,
+                        None,
+                    );
                     return Ok(conn);
                 }
                 Err(e) => {
@@ -329,12 +451,20 @@ impl ProxyAdapter for ResidentialPoolGroup {
             }
         }
 
-        Err(last_err.unwrap_or_else(|| {
+        let err = last_err.unwrap_or_else(|| {
             MeowError::Proxy(format!(
                 "residential-pool '{}': no candidate available for dial",
                 self.config.name
             ))
-        }))
+        });
+        self.audit(
+            &targeting,
+            metadata,
+            None,
+            crate::observability::DialOutcome::Failed,
+            Some(err.to_string()),
+        );
+        Err(err)
     }
 
     async fn dial_udp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {

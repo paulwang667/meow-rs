@@ -203,6 +203,35 @@ impl IrohGateway {
         }
     }
 
+    /// Revoke an edge's admission: remove it from the allow-list and close any
+    /// live connection. The edge can no longer re-register until `allow_edge`
+    /// is called again. Returns true if the id was in the allow-list.
+    /// No-op (returns false) in accept-any mode.
+    pub fn revoke_edge(&self, id: &EndpointId) -> bool {
+        let removed = self
+            .allowed
+            .as_ref()
+            .is_some_and(|allowed| allowed.remove(id).is_some());
+        self.kick_edge(id);
+        removed
+    }
+
+    /// Close an edge's live connection without touching its admission entry —
+    /// it may reconnect on its own (e.g. after a config push). Returns true if
+    /// a connection was open.
+    pub fn kick_edge(&self, id: &EndpointId) -> bool {
+        let Some(bound) = self.bound.get() else {
+            return false;
+        };
+        let entry = bound.edges.remove(id);
+        if let Some((_, edge)) = entry {
+            edge.conn.close(0u32.into(), b"kicked");
+            true
+        } else {
+            false
+        }
+    }
+
     /// Whether admission-list mode is active (no list = accept any edge).
     pub fn admission_enabled(&self) -> bool {
         self.allowed.is_some()
@@ -295,6 +324,13 @@ impl IrohGateway {
                                         ctl_conn.close(0u32.into(), b"bad token");
                                         return;
                                     }
+                                    // OBS-03: record the self-observed egress
+                                    // and detect drift from the last HELLO.
+                                    if !hello.egress_ip.is_empty() {
+                                        let obs = crate::observability::observability();
+                                        obs.observe_egress(id, &hello.egress_ip);
+                                        obs.recompute_duplicates();
+                                    }
                                     if let Some(mut entry) = ctl_edges.get_mut(&id) {
                                         entry.egress_ip = hello.egress_ip.clone();
                                         entry.authenticated = true;
@@ -325,7 +361,17 @@ impl IrohGateway {
                         // `stable_id` uniquely identifies the QUIC connection;
                         // only remove if the registry still holds this exact
                         // generation (a reconnected edge may have replaced it).
-                        watch_edges.remove_if(&id, |_, e| e.conn.stable_id() == watch_stable);
+                        let removed =
+                            watch_edges.remove_if(&id, |_, e| e.conn.stable_id() == watch_stable);
+                        if removed.is_some() {
+                            // OBS-04: edge offline alert.
+                            crate::observability::observability().emit(
+                                crate::observability::Alert {
+                                    ts_ms: crate::observability::observability_now_ms(),
+                                    kind: crate::observability::AlertKind::EdgeOffline { edge: id },
+                                },
+                            );
+                        }
                         debug!(peer = %id.fmt_short(), %reason, "iroh: edge disconnected");
                     });
                 });

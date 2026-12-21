@@ -176,13 +176,23 @@ impl EdgeBreaker {
         }
         let mut circuit = self.circuits.entry(*id).or_insert_with(Circuit::new);
         self.refresh_phase(&mut circuit);
+        let was_open = circuit.phase == BreakerPhase::Open;
         circuit.failures = circuit.failures.saturating_add(1);
         circuit.probe_inflight.store(false, Ordering::Release);
         if circuit.failures >= self.config.failure_threshold
             || circuit.phase == BreakerPhase::HalfOpen
         {
+            let transitioned = !was_open;
             circuit.phase = BreakerPhase::Open;
             circuit.open_until = Some(Instant::now() + self.config.cooldown);
+            // OBS-04: only alert on the Closed→Open / HalfOpen→Open transition,
+            // not on every failure while already open.
+            if transitioned {
+                crate::observability::observability().emit(crate::observability::Alert {
+                    ts_ms: crate::observability::observability_now_ms(),
+                    kind: crate::observability::AlertKind::BreakerOpen { edge: *id },
+                });
+            }
         }
     }
 
