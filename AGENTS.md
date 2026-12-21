@@ -19,6 +19,15 @@ cargo build --release
 # Test config validity
 ./target/release/meow -f config.yaml -t
 
+# Residential edge pool + REST diagnostics (in default/full; `minimal` excludes iroh).
+# config.yaml must declare `type: iroh` proxies (and a `residential-pool`
+# group for sticky state). The default build above already registers these
+# two endpoints; only the gateway key is extra.
+export MEOW_IROH_GATEWAY_KEY=$(openssl rand -hex 32)
+./target/release/meow -f config.yaml
+curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/edges
+curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/sticky
+
 # Run all unit tests
 cargo test --lib
 

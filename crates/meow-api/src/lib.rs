@@ -5,6 +5,8 @@
 
 pub mod cors;
 pub mod endpoint;
+#[cfg(feature = "iroh")]
+pub mod iroh;
 pub mod log_stream;
 mod logbook;
 pub mod routes;

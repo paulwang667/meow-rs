@@ -211,6 +211,8 @@ Built-in web UI served at `http://<api-addr>/ui` with:
 | `/api/proxy-groups` | GET/POST | List or create proxy groups |
 | `/api/proxy-groups/{name}` | PUT/DELETE | Update or delete proxy group |
 | `/api/proxy-groups/{name}/select` | PUT | Switch selector proxy |
+| `/api/iroh/edges` | GET | iroh gateway + live edge registry snapshot (default/full; not in `minimal`) |
+| `/api/iroh/sticky` | GET | Live `residential-pool` sticky bindings with remaining TTL (default/full; not in `minimal`) |
 | `/ui` | GET | Web dashboard |
 
 ### Tunnel
@@ -295,6 +297,33 @@ cp config.example.yaml config.yaml
 # Test config validity
 ./target/release/meow -f config.yaml -t
 ```
+
+### Run with the residential edge pool (`iroh`)
+
+The iroh REST diagnostics are included in the default release build. Set the
+gateway key and start meow as usual:
+
+```bash
+cargo build --release              # default: iroh included
+export MEOW_IROH_GATEWAY_KEY=$(openssl rand -hex 32)
+./target/release/meow -f config.yaml
+```
+
+`config.yaml` should declare `type: iroh` proxies and, for sticky state, a
+`type: residential-pool` group. Then check the two diagnostics on the normal
+`external-controller` (replace the address/secret with yours; omit the header
+when `secret` is empty):
+
+```bash
+curl -H "Authorization: Bearer $SECRET" \
+  http://127.0.0.1:9090/api/iroh/edges
+curl -H "Authorization: Bearer $SECRET" \
+  http://127.0.0.1:9090/api/iroh/sticky
+```
+
+The size-capped `minimal` build excludes iroh and does not register these
+routes (404). If the default/full build has no gateway configured,
+`/api/iroh/edges` answers `enabled: false`.
 
 ### Install as system service
 

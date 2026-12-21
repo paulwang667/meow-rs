@@ -652,6 +652,16 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         // Listeners (read-only list)
         .route("/listeners", get(get_listeners));
+
+    // Residential edge pool diagnostics (`iroh` feature, on in meow-app's
+    // `default`/`full`, off in `minimal`). Newer
+    // meow-only admin endpoints live under `/api/...` rather than the
+    // mihomo-compatible root namespace.
+    #[cfg(feature = "iroh")]
+    let api = api
+        .route("/api/iroh/edges", get(crate::iroh::get_edges))
+        .route("/api/iroh/sticky", get(crate::iroh::get_sticky));
+
     let auth_required = state.auth_required();
     let api = if auth_required {
         api.route_layer(middleware::from_fn_with_state(

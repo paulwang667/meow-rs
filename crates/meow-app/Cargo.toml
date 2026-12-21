@@ -162,6 +162,7 @@ full = [
     "listener-http", "listener-socks5", "listener-tproxy", "listener-mixed", "listener-tun",
     "listener-shadowsocks", "listener-wireguard", "listener-anytls", "listener-vless",
     "api-tls",
+    "iroh",
     "logbook",
     "traffic-ledger",
     "public-suffix",

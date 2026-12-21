@@ -10,6 +10,11 @@ the canonical, in-repo source a release is cut from.
 
 ### Added
 
+- Residential edge pool (`type: iroh` outbound, `residential-pool` group,
+  geo targeting and sticky sessions) and its read-only REST diagnostics
+  `GET /api/iroh/edges` and `GET /api/iroh/sticky`. The `iroh` feature is now
+  part of the default/full build; the `minimal` profile still excludes it.
+
 - Accept `system` and `system://` DNS upstreams, including the legacy
   `dhcp://system` spelling. Hosts can supply the OS network’s recursive server
   list. System queries use normal DNS over UDP with TCP retry on truncation.

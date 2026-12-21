@@ -17,6 +17,10 @@ default = ["api-tls"]
 # startup path warns that it is not compiled into this build.
 api-tls = ["dep:boring", "dep:tokio-boring", "dep:socket2", "axum/http2"]
 listener-tun = ["meow-listener/listener-tun"]
+# Read-only REST views of the iroh edge registry and residential-pool sticky
+# bindings. Forwarded by meow-app's `iroh` feature (on in `default`/`full`,
+# off in `minimal`); keeps the iroh/rustls stack out of minimal builds.
+iroh = ["dep:meow-iroh"]
 
 [dependencies]
 meow-common = { workspace = true }
@@ -24,6 +28,7 @@ meow-tunnel = { workspace = true }
 meow-dns = { workspace = true, default-features = false }
 meow-config = { workspace = true, default-features = false }
 meow-proxy = { workspace = true, default-features = false }
+meow-iroh = { workspace = true, optional = true }
 meow-rules = { workspace = true }
 meow-listener = { workspace = true, default-features = false, optional = true }
 tokio = { workspace = true }
