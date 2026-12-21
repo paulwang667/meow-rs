@@ -300,54 +300,100 @@ impl IrohGateway {
                         },
                     );
 
-                    // Control stream: the edge opens a unidirectional stream and
-                    // writes HELLO with its observed egress IP + token. Update the
-                    // entry in place; do not replace the conn (a dial may be in flight).
+                    // Control streams: the edge opens unidirectional streams
+                    // for HELLO (once, on connect) and periodic egress updates
+                    // (OBS-03). Keep accepting them for this connection's
+                    // lifetime and dispatch by the 2-byte frame header.
                     let ctl_edges = Arc::clone(&edges);
                     let ctl_conn = conn.clone();
                     tokio::spawn(async move {
-                        match ctl_conn.accept_uni().await {
-                            Ok(mut recv) => match wire::read_hello(&mut recv).await {
-                                Ok(hello) => {
-                                    // SEC-01: constant-time token compare. Never
-                                    // log the token or its digest.
-                                    let token_ok = match expected_token {
-                                        Some(expected) => {
-                                            let actual = hash_token(&hello.token);
-                                            bool::from(actual.ct_eq(&expected))
-                                        }
-                                        None => true,
-                                    };
-                                    if !token_ok {
-                                        warn!(peer = %id.fmt_short(), "iroh: edge HELLO token rejected");
-                                        ctl_edges.remove(&id);
-                                        ctl_conn.close(0u32.into(), b"bad token");
-                                        return;
-                                    }
-                                    // OBS-03: record the self-observed egress
-                                    // and detect drift from the last HELLO.
-                                    if !hello.egress_ip.is_empty() {
-                                        let obs = crate::observability::observability();
-                                        obs.observe_egress(id, &hello.egress_ip);
-                                        obs.recompute_duplicates();
-                                    }
-                                    if let Some(mut entry) = ctl_edges.get_mut(&id) {
-                                        entry.egress_ip = hello.egress_ip.clone();
-                                        entry.authenticated = true;
-                                        info!(
-                                            peer = %id.fmt_short(),
-                                            egress = %if hello.egress_ip.is_empty() { "unknown" } else { &hello.egress_ip },
-                                            proto = %hello.proto,
-                                            "iroh: edge HELLO"
-                                        );
-                                    }
-                                }
+                        loop {
+                            let Ok(mut recv) = ctl_conn.accept_uni().await else {
+                                break; // connection closed
+                            };
+                            let header = match wire::read_control_subtype(&mut recv).await {
+                                Ok(h) => h,
                                 Err(e) => {
-                                    debug!(peer = %id.fmt_short(), "iroh: bad HELLO: {e}");
+                                    debug!(peer = %id.fmt_short(), "iroh: bad control header: {e}");
+                                    continue;
                                 }
-                            },
-                            Err(e) => {
-                                debug!(peer = %id.fmt_short(), "iroh: no control stream: {e}");
+                            };
+                            match header {
+                                wire::CTRL_HELLO => {
+                                    // Third byte is the wire version; the rest
+                                    // is the HELLO body.
+                                    let mut ver = [0u8; 1];
+                                    if let Err(e) = recv.read_exact(&mut ver).await {
+                                        debug!(peer = %id.fmt_short(), "iroh: short HELLO: {e}");
+                                        continue;
+                                    }
+                                    match wire::read_hello_body(&mut recv, ver[0]).await {
+                                        Ok(hello) => {
+                                            // SEC-01: constant-time token compare.
+                                            let token_ok = match expected_token {
+                                                Some(expected) => {
+                                                    let actual = hash_token(&hello.token);
+                                                    bool::from(actual.ct_eq(&expected))
+                                                }
+                                                None => true,
+                                            };
+                                            if !token_ok {
+                                                warn!(peer = %id.fmt_short(), "iroh: edge HELLO token rejected");
+                                                ctl_edges.remove(&id);
+                                                ctl_conn.close(0u32.into(), b"bad token");
+                                                return;
+                                            }
+                                            if !hello.egress_ip.is_empty() {
+                                                let obs = crate::observability::observability();
+                                                obs.observe_egress(id, &hello.egress_ip);
+                                                obs.recompute_duplicates();
+                                            }
+                                            if let Some(mut entry) = ctl_edges.get_mut(&id) {
+                                                entry.egress_ip = hello.egress_ip.clone();
+                                                entry.authenticated = true;
+                                                info!(
+                                                    peer = %id.fmt_short(),
+                                                    egress = %if hello.egress_ip.is_empty() { "unknown" } else { &hello.egress_ip },
+                                                    proto = %hello.proto,
+                                                    "iroh: edge HELLO"
+                                                );
+                                            }
+                                        }
+                                        Err(e) => {
+                                            debug!(peer = %id.fmt_short(), "iroh: bad HELLO: {e}");
+                                        }
+                                    }
+                                }
+                                wire::CTRL_EGRESS_UPDATE => {
+                                    // OBS-03: periodic egress re-probe. Only
+                                    // authenticated edges may update their IP.
+                                    let authenticated =
+                                        ctl_edges.get(&id).is_some_and(|e| e.authenticated);
+                                    if !authenticated {
+                                        debug!(peer = %id.fmt_short(), "iroh: egress update from unauthenticated edge");
+                                        continue;
+                                    }
+                                    match wire::read_egress_update_body(&mut recv).await {
+                                        Ok(ip) if !ip.is_empty() => {
+                                            let obs = crate::observability::observability();
+                                            let changed = obs.observe_egress(id, &ip);
+                                            obs.recompute_duplicates();
+                                            if let Some(mut entry) = ctl_edges.get_mut(&id) {
+                                                entry.egress_ip = ip.clone();
+                                            }
+                                            if changed {
+                                                info!(peer = %id.fmt_short(), egress = %ip, "iroh: egress drift via re-probe");
+                                            }
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            debug!(peer = %id.fmt_short(), "iroh: bad egress update: {e}");
+                                        }
+                                    }
+                                }
+                                other => {
+                                    debug!(peer = %id.fmt_short(), subtype = other, "iroh: unknown control subtype");
+                                }
                             }
                         }
                     });

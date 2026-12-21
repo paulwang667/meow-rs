@@ -117,6 +117,9 @@ impl ResidentialPoolGroup {
         // spawn a background reaper here. StickyStore reaps lazily on lookup;
         // `start_reaper` can be called from the async startup path if desired.
         let sticky = Arc::new(StickyStore::new(config.sticky_ttl));
+        // OBS-03: register with the global recorder so an exit-IP drift
+        // invalidates this pool's bindings for the drifted edge.
+        crate::observability::observability().register_sticky_store(&sticky);
         let breaker = EdgeBreaker::new(config.breaker.clone());
         Self {
             config,

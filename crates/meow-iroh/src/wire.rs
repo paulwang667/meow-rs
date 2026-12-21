@@ -38,6 +38,9 @@ pub const REPLY_BAD_REQUEST: u8 = 3;
 pub const CTRL_MAGIC: u8 = 0xCB;
 /// HELLO control-frame subtype.
 pub const CTRL_HELLO: u8 = 1;
+/// OBS-03: periodic egress-update control-frame subtype. Layout after the
+/// 2-byte `CTRL_MAGIC|CTRL_EGRESS_UPDATE` header: `ip_len(1) | ip(ip_len)`.
+pub const CTRL_EGRESS_UPDATE: u8 = 2;
 /// Max length of an egress-IP string carried in HELLO.
 const MAX_EGRESS_LEN: usize = 64;
 /// Max length of the edge admission token carried in HELLO. Long enough for a
@@ -360,7 +363,16 @@ pub async fn read_hello<S: AsyncRead + Unpin>(stream: &mut S) -> Result<HelloFra
         return Err(WireError::ControlSubtype(head[1]));
     }
     let version = head[2];
+    read_hello_body(stream, version).await
+}
 
+/// Read the HELLO body after the magic + subtype + version header has been
+/// consumed. Used by the gateway's control-stream dispatcher, which reads
+/// the 2-byte header first to route HELLO vs egress-update frames.
+pub async fn read_hello_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    version: u8,
+) -> Result<HelloFrame, WireError> {
     let mut caps = [0u8; 4];
     stream.read_exact(&mut caps).await?;
     let capabilities = u32::from_be_bytes(caps);
@@ -405,6 +417,55 @@ pub async fn read_hello<S: AsyncRead + Unpin>(stream: &mut S) -> Result<HelloFra
         proto: String::from_utf8_lossy(&proto).into_owned(),
         token: String::from_utf8_lossy(&token).into_owned(),
     })
+}
+
+/// OBS-03: write a periodic egress-update control frame. Same magic as HELLO
+/// but a distinct subtype, so the gateway's control-stream dispatcher can
+/// tell the two apart from the first two bytes.
+pub async fn write_egress_update<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    ip: &str,
+) -> Result<(), WireError> {
+    let bytes = ip.as_bytes();
+    if bytes.len() > MAX_EGRESS_LEN {
+        return Err(WireError::EgressTooLong(bytes.len()));
+    }
+    let mut buf = Vec::with_capacity(3 + bytes.len());
+    buf.push(CTRL_MAGIC);
+    buf.push(CTRL_EGRESS_UPDATE);
+    buf.push(bytes.len() as u8);
+    buf.extend_from_slice(bytes);
+    stream.write_all(&buf).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+/// OBS-03: classify + read a control stream's first two bytes. Returns the
+/// subtype so callers can dispatch HELLO vs egress-update without consuming
+/// the body of a frame they do not want to parse here.
+pub async fn read_control_subtype<S: AsyncRead + Unpin>(stream: &mut S) -> Result<u8, WireError> {
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).await?;
+    if head[0] != CTRL_MAGIC {
+        return Err(WireError::ControlMagic(head[0]));
+    }
+    Ok(head[1])
+}
+
+/// OBS-03: read the body of an egress-update frame (caller has already read
+/// the 2-byte header via [`read_control_subtype`]).
+pub async fn read_egress_update_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<String, WireError> {
+    let mut len = [0u8; 1];
+    stream.read_exact(&mut len).await?;
+    let ip_len = len[0] as usize;
+    if ip_len > MAX_EGRESS_LEN {
+        return Err(WireError::EgressTooLong(ip_len));
+    }
+    let mut ip = vec![0u8; ip_len];
+    stream.read_exact(&mut ip).await?;
+    Ok(String::from_utf8_lossy(&ip).into_owned())
 }
 
 #[cfg(test)]
@@ -554,5 +615,27 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), read_hello(&mut b)).await,
             Ok(Err(WireError::ControlMagic(_)))
         ));
+    }
+
+    #[tokio::test]
+    async fn egress_update_round_trip() {
+        let (mut a, mut b) = tokio::io::duplex(128);
+        let writer = tokio::spawn(async move {
+            write_egress_update(&mut a, "203.0.113.42").await.unwrap();
+        });
+        let subtype = read_control_subtype(&mut b).await.unwrap();
+        assert_eq!(subtype, CTRL_EGRESS_UPDATE);
+        let ip = read_egress_update_body(&mut b).await.unwrap();
+        assert_eq!(ip, "203.0.113.42");
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn control_subtype_distinguishes_hello_and_update() {
+        let (mut a, mut b) = tokio::io::duplex(8);
+        tokio::spawn(async move {
+            a.write_all(&[CTRL_MAGIC, CTRL_HELLO]).await.unwrap();
+        });
+        assert_eq!(read_control_subtype(&mut b).await.unwrap(), CTRL_HELLO);
     }
 }

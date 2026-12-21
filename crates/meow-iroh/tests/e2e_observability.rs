@@ -189,3 +189,94 @@ async fn pool_dial_records_audit_and_meters_bytes() {
     edge_task.abort();
     gateway.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn egress_update_control_stream_updates_gateway() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let gateway_ep = Endpoint::builder(Minimal)
+        .secret_key(sk(0x21))
+        .relay_mode(RelayMode::Disabled)
+        .alpns(vec![wire::ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let gateway_addr = gateway_ep.addr();
+    let edge_id = sk(0xB2).public();
+
+    let mut allowed = HashMap::new();
+    allowed.insert(edge_id, Arc::from("edge-b"));
+    let gateway = IrohGateway::new([0x21; 32], Some(allowed), Duration::from_secs(10));
+    gateway.install_endpoint(gateway_ep);
+
+    let edge_ep = Endpoint::builder(Minimal)
+        .secret_key(sk(0xB2))
+        .relay_mode(RelayMode::Disabled)
+        .alpns(vec![wire::ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let conn = edge_ep
+        .connect(gateway_addr.clone(), wire::ALPN)
+        .await
+        .unwrap();
+
+    // First control stream: HELLO with the initial egress.
+    let mut s = conn.open_uni().await.unwrap();
+    wire::write_hello(
+        &mut s,
+        &wire::HelloFrame {
+            version: wire::WIRE_VERSION,
+            egress_ip: "203.0.113.20".into(),
+            capabilities: 0,
+            proto: "meow-edge/1".into(),
+            token: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    s.finish().unwrap();
+
+    // Wait until HELLO has been processed (initial egress recorded).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let snap = meow_iroh::observability().egress_snapshot();
+        if snap
+            .iter()
+            .any(|(id, o)| *id == edge_id && o.ip == "203.0.113.20")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "HELLO egress not recorded"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Second control stream: periodic egress update with a new IP.
+    let mut s2 = conn.open_uni().await.unwrap();
+    wire::write_egress_update(&mut s2, "203.0.113.21")
+        .await
+        .unwrap();
+    s2.finish().unwrap();
+
+    // Poll until the gateway's egress view reflects the new IP.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let snap = meow_iroh::observability().egress_snapshot();
+        let obs = snap.into_iter().find(|(id, _)| *id == edge_id);
+        if let Some((_, o)) = obs {
+            if o.ip == "203.0.113.21" && o.changes >= 1 {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "egress update not observed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    conn.close(0u32.into(), b"done");
+    gateway.shutdown().await;
+}

@@ -37,6 +37,9 @@ pub struct EdgeConfig {
     /// Text echo service returning this host's public IP. `None` disables the
     /// probe (HELLO reports an empty egress). Defaults to DEFAULT_EGRESS_URL.
     pub egress_probe_url: Option<String>,
+    /// OBS-03: how often to re-probe the egress IP and report changes to the
+    /// gateway. `None` disables periodic re-probing. Defaults to 5 minutes.
+    pub egress_reprobe_interval: Option<Duration>,
     /// Per-edge admission token sent in HELLO (SEC-01). The gateway stores
     /// only a SHA-256 digest; the cleartext never leaves this process.
     pub token: Option<String>,
@@ -52,6 +55,7 @@ impl EdgeConfig {
             gateway_id,
             relay_urls: Vec::new(),
             egress_probe_url: Some(DEFAULT_EGRESS_URL.to_owned()),
+            egress_reprobe_interval: Some(Duration::from_secs(300)),
             token: None,
             reconnect_min: Duration::from_secs(1),
             reconnect_max: Duration::from_secs(30),
@@ -125,10 +129,10 @@ pub async fn run(config: EdgeConfig) -> Result<()> {
         config.gateway_id.fmt_short()
     );
 
-    let probe: Option<HttpEgressProbe> = config
+    let probe: Option<Arc<dyn EgressProbe>> = config
         .egress_probe_url
         .as_ref()
-        .map(|u| HttpEgressProbe::new(u.clone()));
+        .map(|u| Arc::new(HttpEgressProbe::new(u.clone())) as Arc<dyn EgressProbe>);
 
     let mut backoff = config.reconnect_min;
     loop {
@@ -139,13 +143,20 @@ pub async fn run(config: EdgeConfig) -> Result<()> {
                 // Report identity + egress on a fresh control stream before
                 // serving data. Probe failures are non-fatal: HELLO carries an
                 // empty egress and the gateway keeps the edge usable.
-                send_hello(
-                    &conn,
-                    probe.as_ref().map(|p| p as &dyn EgressProbe),
-                    config.token.as_deref(),
-                )
-                .await;
+                send_hello(&conn, probe.as_deref(), config.token.as_deref()).await;
+                // OBS-03: periodic egress re-probe on this connection. The
+                // task opens fresh control streams and exits when the conn
+                // closes or is aborted on reconnect.
+                let reprober = match (config.egress_reprobe_interval, probe.as_ref()) {
+                    (Some(interval), Some(p)) => {
+                        Some(spawn_egress_reprober(conn.clone(), Arc::clone(p), interval))
+                    }
+                    _ => None,
+                };
                 serve_connection(&conn, Arc::new(StrictAcl)).await;
+                if let Some(handle) = reprober {
+                    handle.abort();
+                }
                 warn!(peer = %config.gateway_id.fmt_short(), "iroh edge connection lost, reconnecting");
             }
             Err(e) => {
@@ -189,6 +200,50 @@ async fn send_hello(
         }
         Err(e) => debug!("iroh edge: failed to open control stream: {e}"),
     }
+}
+
+/// OBS-03: spawn a background task that periodically re-probes this host's
+/// public IP and reports changes to the gateway over fresh control streams.
+/// The task exits when the connection closes or the returned handle is
+/// aborted. `probe` is injectable so offline tests can drive it with a fixed
+/// sequence and a paused Tokio clock.
+pub fn spawn_egress_reprober(
+    conn: iroh::endpoint::Connection,
+    probe: Arc<dyn EgressProbe>,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip the immediate first tick — HELLO already reported the initial
+        // egress on connect; the first re-probe happens one interval later.
+        tick.tick().await;
+        let mut last: Option<String> = None;
+        loop {
+            tick.tick().await;
+            if conn.close_reason().is_some() {
+                break;
+            }
+            let Some(ip) = probe.probe().await else {
+                continue;
+            };
+            if ip.is_empty() || last.as_deref() == Some(ip.as_str()) {
+                continue;
+            }
+            match conn.open_uni().await {
+                Ok(mut send) => {
+                    if let Err(e) = wire::write_egress_update(&mut send, &ip).await {
+                        debug!("iroh edge: failed to write egress update: {e}");
+                        continue;
+                    }
+                    let _ = send.finish();
+                    debug!(egress = %ip, "iroh edge egress update sent");
+                    last = Some(ip);
+                }
+                Err(e) => debug!("iroh edge: failed to open egress-update stream: {e}"),
+            }
+        }
+    })
 }
 
 /// The edge's admission policy. Production always uses [`StrictAcl`]; tests

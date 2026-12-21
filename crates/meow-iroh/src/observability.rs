@@ -15,7 +15,9 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
+
+use crate::sticky::StickyStore;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use meow_common::TrafficFlow;
@@ -289,6 +291,10 @@ pub struct Observability {
     link_windows: DashMap<EndpointId, LinkWindow>,
     /// Minimum samples + relay ratio threshold for the alert.
     relay_policy: parking_lot::RwLock<RelayPolicy>,
+    /// OBS-03: weak refs to sticky stores of live pools. On exit drift the
+    /// recorder invalidates bindings for the drifted edge. Weak refs avoid
+    /// keeping dropped pools alive.
+    sticky_stores: parking_lot::Mutex<Vec<(u64, Weak<StickyStore>)>>,
     alerts: broadcast::Sender<Alert>,
     /// Bounded history so REST snapshots can show recent alerts even when
     /// nobody was subscribed at the time they fired.
@@ -306,6 +312,7 @@ impl Default for Observability {
             egress: DashMap::new(),
             link_windows: DashMap::new(),
             relay_policy: parking_lot::RwLock::new(RelayPolicy::default()),
+            sticky_stores: parking_lot::Mutex::new(Vec::new()),
             alerts,
             alert_log: parking_lot::Mutex::new(Vec::with_capacity(ALERT_CAPACITY)),
             quota: parking_lot::RwLock::new(QuotaConfig::default()),
@@ -473,8 +480,37 @@ impl Observability {
                     to: ip.to_owned(),
                 },
             });
+            // OBS-03: the old IP's sticky bindings must not survive a drift —
+            // a session pinned to the previous exit would leak to a new geo.
+            self.invalidate_sticky_for(edge);
         }
         changed
+    }
+
+    /// OBS-03: register a pool's sticky store so drift can invalidate its
+    /// bindings. Uses weak refs and prunes dead pools on each registration.
+    pub fn register_sticky_store(&self, store: &Arc<StickyStore>) {
+        let mut stores = self.sticky_stores.lock();
+        stores.retain(|(_, weak)| weak.strong_count() > 0);
+        let id = Arc::as_ptr(store) as usize as u64;
+        if !stores.iter().any(|(k, _)| *k == id) {
+            stores.push((id, Arc::downgrade(store)));
+        }
+    }
+
+    /// Invalidate all sticky bindings for an edge across live pools.
+    fn invalidate_sticky_for(&self, edge: EndpointId) {
+        let stores: Vec<Weak<StickyStore>> = self
+            .sticky_stores
+            .lock()
+            .iter()
+            .map(|(_, weak)| Weak::clone(weak))
+            .collect();
+        for weak in stores {
+            if let Some(store) = weak.upgrade() {
+                store.invalidate_edge(edge);
+            }
+        }
     }
 
     /// Recompute duplicate exits: edges that reported the same public IP.
@@ -729,6 +765,24 @@ mod tests {
         });
         let d = obs.check_quota("u");
         assert!(d.allowed && d.exceeded);
+    }
+
+    #[test]
+    fn egress_drift_invalidates_registered_sticky_bindings() {
+        use crate::sticky::StickyStore;
+        use smol_str::SmolStr;
+
+        let obs = Observability::default();
+        let store = Arc::new(StickyStore::new(Duration::from_secs(60)));
+        obs.register_sticky_store(&store);
+        let e = edge(5);
+        let key = (SmolStr::from("tenant"), SmolStr::from("session"));
+        store.bind(key.clone(), e);
+        assert!(store.get(&key).is_some(), "binding present before drift");
+
+        obs.observe_egress(e, "203.0.113.10"); // initial
+        assert!(obs.observe_egress(e, "203.0.113.11"), "drift detected");
+        assert!(store.get(&key).is_none(), "binding invalidated after drift");
     }
 
     #[test]
