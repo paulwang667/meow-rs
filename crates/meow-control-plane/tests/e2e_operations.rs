@@ -9,12 +9,15 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
+use meow_control_plane::agent::AgentHub;
 use meow_control_plane::config::ConfigStore;
 use meow_control_plane::operation::{OperationEngine, RecordingOperationActuator};
 use meow_control_plane::rbac::{AuthStore, Principal, Role};
 use meow_control_plane::registry::{InstanceRegistry, InstanceTags, Transport};
 use meow_control_plane::rollout::{MaintenanceWindow, RolloutEngine};
-use meow_control_plane::server::{build_router, AppState, DEFAULT_HEARTBEAT_TTL_MS};
+use meow_control_plane::server::{
+    build_router, AppState, DEFAULT_AGENT_COMMAND_TIMEOUT_MS, DEFAULT_HEARTBEAT_TTL_MS,
+};
 use meow_control_plane::{AuditLog, Heartbeat, RegisterInstance};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -73,6 +76,7 @@ fn fixture() -> Fixture {
     let act = Arc::new(RecordingOperationActuator::new());
     let audit = Arc::new(AuditLog::new());
     let state = AppState {
+        agent: Arc::new(AgentHub::new(Arc::clone(&registry))),
         registry,
         auth: Arc::new(auth),
         audit: Arc::clone(&audit),
@@ -83,6 +87,7 @@ fn fixture() -> Fixture {
         )),
         operation: Arc::new(OperationEngine::new(Arc::clone(&act))),
         heartbeat_ttl_ms: DEFAULT_HEARTBEAT_TTL_MS,
+        agent_command_timeout_ms: DEFAULT_AGENT_COMMAND_TIMEOUT_MS,
     };
     Fixture {
         router: build_router(state),

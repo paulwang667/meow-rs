@@ -1,4 +1,4 @@
-//! CP-01 / CP-02 / CP-03 / SEC-03 HTTP surface (spec §10).
+//! CP-01 / CP-02 / CP-03 / CP-04 / SEC-03 HTTP surface (spec §10).
 //!
 //! Routes are mounted under `/api/v1`. Every request passes through a Bearer
 //! auth middleware that resolves a [`Principal`]; handlers then enforce the
@@ -7,7 +7,7 @@
 //! (remove instance, query audit) `admin`.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 
+use crate::agent::AgentHub;
 use crate::audit::{redact_json, AuditEntry, AuditLog};
 use crate::config::{self, ConfigStore, RenderContext, SaveTemplate};
 use crate::operation::{OperationEngine, OperationRequest};
@@ -27,6 +28,9 @@ use crate::rollout::{RolloutEngine, RolloutError, RolloutStrategy};
 /// Default heartbeat TTL: 30 seconds.
 pub const DEFAULT_HEARTBEAT_TTL_MS: u64 = 30_000;
 
+/// Default timeout for a command dispatched over an agent tunnel: 30 seconds.
+pub const DEFAULT_AGENT_COMMAND_TIMEOUT_MS: u64 = 30_000;
+
 /// Shared application state behind every handler.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -36,8 +40,11 @@ pub struct AppState {
     pub config: Arc<ConfigStore>,
     pub rollout: Arc<RolloutEngine>,
     pub operation: Arc<OperationEngine>,
+    pub agent: Arc<AgentHub>,
     /// Heartbeat freshness window in milliseconds.
     pub heartbeat_ttl_ms: u64,
+    /// Default timeout for a command dispatched to an agent.
+    pub agent_command_timeout_ms: u64,
 }
 
 /// Error type that maps to an HTTP status + JSON body.
@@ -591,6 +598,126 @@ async fn list_operations(
     ))
 }
 
+// ─── CP-04: agent mode handlers ───────────────────────────────────────────
+
+/// `GET /api/v1/agents` — live agent sessions (viewer+).
+async fn list_agents(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Viewer)?;
+    let mut ids: Vec<String> = state
+        .registry
+        .list()
+        .into_iter()
+        .filter(|i| i.transport == crate::registry::Transport::Agent)
+        .map(|i| i.id)
+        .collect();
+    ids.retain(|id| state.agent.is_connected(id));
+    Ok(Json(serde_json::json!({"agents": ids, "count": ids.len()})))
+}
+
+/// `POST /api/v1/agents/{id}/command` — dispatch a command over the live
+/// agent tunnel (operator+). Body: `{"method":"...","path":"...","body":{}}`.
+/// The controller secret never reaches the control plane — it is added by the
+/// agent locally when it forwards to localhost.
+async fn dispatch_agent_command(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Operator)?;
+    let method = body
+        .get("method")
+        .and_then(|v| v.as_str())
+        .ok_or(ApiError(StatusCode::BAD_REQUEST, "method required"))?;
+    let path = body
+        .get("path")
+        .and_then(|v| v.as_str())
+        .ok_or(ApiError(StatusCode::BAD_REQUEST, "path required"))?;
+    let payload = body.get("body").cloned();
+
+    let timeout = Duration::from_millis(state.agent_command_timeout_ms);
+    let result = state
+        .agent
+        .dispatch(&id, method, path, payload, timeout)
+        .await;
+    match result {
+        Ok(resp) => {
+            let status_code = if (200..300).contains(&resp.status) {
+                "ok"
+            } else {
+                "error"
+            };
+            audit_ok(
+                &state,
+                &actor.id,
+                "agent.command",
+                &id,
+                Some(redact_json(&serde_json::json!({
+                    "method": method,
+                    "path": path,
+                    "status": resp.status,
+                    "outcome": status_code,
+                }))),
+            );
+            Ok(Json(serde_json::to_value(resp).unwrap()))
+        }
+        Err(e) => {
+            let msg = match e {
+                crate::agent::AgentError::NotConnected(_) => "agent_not_connected",
+                crate::agent::AgentError::Timeout => "agent_command_timeout",
+                crate::agent::AgentError::LinkClosed => "agent_link_closed",
+                crate::agent::AgentError::ExpectedHello => "agent_protocol_error",
+            };
+            audit_err(&state, &actor.id, "agent.command", &id, msg);
+            let code = if matches!(e, crate::agent::AgentError::NotConnected(_)) {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            Err(ApiError(
+                code,
+                match e {
+                    crate::agent::AgentError::NotConnected(_) => "agent not connected",
+                    crate::agent::AgentError::Timeout => "agent command timed out",
+                    crate::agent::AgentError::LinkClosed => "agent link closed",
+                    crate::agent::AgentError::ExpectedHello => "agent protocol error",
+                },
+            ))
+        }
+    }
+}
+
+/// `GET /api/v1/agents/{id}/heartbeat` — latest agent heartbeat (viewer+).
+async fn get_agent_heartbeat(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Viewer)?;
+    state
+        .agent
+        .last_heartbeat(&id)
+        .map(|h| Json(serde_json::to_value(h).unwrap()))
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "no heartbeat for agent"))
+}
+
+/// `GET /api/v1/agents/{id}/metrics` — batched metrics samples (viewer+).
+async fn get_agent_metrics(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Viewer)?;
+    let samples = state.agent.metrics(&id);
+    Ok(Json(serde_json::json!({
+        "metrics": samples,
+        "count": samples.len(),
+    })))
+}
+
 /// Build the control-plane router.
 pub fn build_router(state: AppState) -> Router {
     let instances = Router::new()
@@ -615,11 +742,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(list_operations).post(start_operation))
         .route("/{id}", get(get_operation));
 
+    let agents = Router::new()
+        .route("/", get(list_agents))
+        .route("/{id}/command", post(dispatch_agent_command))
+        .route("/{id}/heartbeat", get(get_agent_heartbeat))
+        .route("/{id}/metrics", get(get_agent_metrics));
+
     Router::new()
         .nest("/api/v1/instances", instances)
         .nest("/api/v1/templates", templates)
         .nest("/api/v1/rollouts", rollouts)
         .nest("/api/v1/operations", operations)
+        .nest("/api/v1/agents", agents)
         .route("/api/v1/audit", get(get_audit))
         .layer(middleware::from_fn_with_state(
             state.clone(),

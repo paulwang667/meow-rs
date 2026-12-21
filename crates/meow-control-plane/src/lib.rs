@@ -6,11 +6,14 @@
 //!   rollout and rollback (`config`, `rollout`).
 //! - **CP-03**: bulk operation engine — bounded fan-out, stop-on-error,
 //!   per-instance results (`operation`).
+//! - **CP-04**: agent mode — outbound long-lived connection, multiplexed
+//!   heartbeat/command/metrics channels, edge-held secrets (`agent`).
 //! - **SEC-03**: RBAC and append-only audit (`rbac`, `audit`).
 //!
 //! The meow kernel is unchanged; the control plane is a standalone service
 //! that talks to each instance's `external-controller` as an actuator.
 
+pub mod agent;
 pub mod audit;
 pub mod config;
 pub mod operation;
@@ -19,6 +22,11 @@ pub mod registry;
 pub mod rollout;
 pub mod server;
 
+pub use agent::{
+    duplex, Agent, AgentError, AgentHeartbeat, AgentHub, AgentLink, AgentMessage, CommandExecutor,
+    CommandOutcome, CommandRequest, CommandResponse, HelloFrame, MetricsFrame,
+    RecordingCommandExecutor, TlsConfig,
+};
 pub use audit::{redact_json, AuditEntry, AuditLog, REDACTED};
 pub use config::{
     content_hash, diff, render, ConfigDiff, ConfigStore, ConfigTemplate, ConfigVersion,
