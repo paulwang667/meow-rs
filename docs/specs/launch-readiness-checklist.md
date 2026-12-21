@@ -30,8 +30,9 @@ Status: 汇总清单，2026-12-21
   验收：每 edge 独立 token，sha256 存储、constant-time 比对、HELLO 携带；revoke 后新连接被拒；token 不进日志。已由 `e2e_token_auth.rs` 覆盖 valid/bad/legacy 三态（spec §5）。
 - [x] **SEC-02 客户端 credential 加固**
   验收：argon2id hash、认证失败限速与临时封禁、源 CIDR allow-list 在 SOCKS5/HTTP 入口生效（spec §6.1）；配置测试与 `hash-password` CLI 已验证。
-- [ ] **SEC-03 管控面 RBAC**
+- [x] **SEC-03 管控面 RBAC**
   验收：viewer / operator / admin 三角色；所有变更操作要求 operator+ 并写入审计（cluster §8）。
+  实现：`meow-control-plane` 的 `rbac`（constant-time Bearer + 角色有序比较）+ `audit`（append-only、secret/URL 脱敏）；每变更 handler 显式校验角色并落审计，e2e 覆盖 viewer 读/operator 写/admin 专属。
 - [ ] **SEC-04 传输加密**
   验收：管理 UI 与 direct-mode API 走 HTTPS；agent ↔ 控制面走 mTLS（cluster §8）。
 
@@ -65,8 +66,9 @@ Status: 汇总清单，2026-12-21
 
 ## 五、集群管控面
 
-- [ ] **CP-01 实例注册与健康**
+- [x] **CP-01 实例注册与健康**
   验收：instance registry；`unknown → online → degraded → offline` 状态机；心跳 TTL；direct 与 agent 双模式（cluster §3/§4）。
+  实现：`meow-control-plane` 的 `registry`（状态机 + TTL sweep + eligible 过滤）+ `server`（`/api/v1/instances` 注册/心跳/降级/列表/status/eligible）。agent 传输类型已在数据模型与注册入口支持，实际 mTLS agent 通道属 CP-04。
 - [ ] **CP-02 配置中心**
   验收：模板 + 变量渲染 + 内容 hash 版本 + diff + canary(1 实例) + 一键 rollback；`PUT /configs` 是冷重载，需按实例排队与维护窗口（cluster §5）。
 - [ ] **CP-03 批量操作引擎**
