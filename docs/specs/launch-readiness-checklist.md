@@ -33,8 +33,9 @@ Status: 汇总清单，2026-12-21
 - [x] **SEC-03 管控面 RBAC**
   验收：viewer / operator / admin 三角色；所有变更操作要求 operator+ 并写入审计（cluster §8）。
   实现：`meow-control-plane` 的 `rbac`（constant-time Bearer + 角色有序比较）+ `audit`（append-only、secret/URL 脱敏）；每变更 handler 显式校验角色并落审计，e2e 覆盖 viewer 读/operator 写/admin 专属。
-- [ ] **SEC-04 传输加密**
+- [x] **SEC-04 传输加密（配置层）**
   验收：管理 UI 与 direct-mode API 走 HTTPS；agent ↔ 控制面走 mTLS（cluster §8）。
+  实现：`meow-control-plane` 的 `tls`（`HttpsConfig` / `AgentMtlsConfig` / `TransportSecurityConfig`，fail-closed 校验：启用的传输缺 cert/key/ca/server_name 一律拒绝；`SecurityStore` 版本化存储、变更全量替换；`TransportStatus` 脱敏视图，私钥路径/材料永不出现在 API 与审计；`AgentMtlsConfig::to_tls_config` 衔接 CP-04 的 `TlsConfig`）+ `server`（`GET /api/v1/security/transport` viewer 读、`PUT ...` admin 写且校验失败不改状态、写脱敏审计）。52 单测 + 5 e2e 覆盖校验/脱敏/RBAC/审计。**遗留**：真实 TLS socket 的建立与 HTTPS 监听启用仍随真机验证延后——本项交付的是配置层与 fail-closed 门禁，不是运行时 socket。
 
 ## 三、可观测、审计、计量与合规
 
@@ -77,7 +78,7 @@ Status: 汇总清单，2026-12-21
   实现：`meow-control-plane` 的 `operation`（9 种 action + kernel endpoint 映射、tokio Semaphore 有界并发扇出、stop-on-error 不取消在途实例、逐实例 ok/error + message、peak_concurrency 可观测）+ `server`（`POST/GET /api/v1/operations`、`GET /{id}`，operator 触发、viewer 读，payload 脱敏审计）。下发经 `OperationActuator` 抽象，默认 `RecordingOperationActuator` 便于真机延后；真实 REST 下发属后续接线。
 - [x] **CP-04 agent 模式**
   验收：mTLS 长连接，heartbeat / command / metrics 三通道；密钥留在本机；NAT 后实例可注册并接受命令（cluster §3.2）。
-  实现：`meow-control-plane` 的 `agent`（单条外连多路复用 hello/heartbeat/command/metrics，`request_id` 关联命令响应，controller secret 仅在 agent 侧经 `CommandExecutor` 本机使用、协议帧无 secret 字段，`AgentHub` 注册会话并把心跳喂入 CP-01 状态机）+ `server`（`GET /api/v1/agents` + 心跳/指标快照、`POST /{id}/command`，operator 触发、viewer 读、payload 脱敏审计）。`AgentLink` 抽象传输，`duplex` 提供进程内 e2e；`TlsConfig` 承载 mTLS 材料，真实 TLS socket / HTTPS 属 SEC-04 且随真机验证延后。
+  实现：`meow-control-plane` 的 `agent`（单条外连多路复用 hello/heartbeat/command/metrics，`request_id` 关联命令响应，controller secret 仅在 agent 侧经 `CommandExecutor` 本机使用、协议帧无 secret 字段，`AgentHub` 注册会话并把心跳喂入 CP-01 状态机）+ `server`（`GET /api/v1/agents` + 心跳/指标快照、`POST /{id}/command`，operator 触发、viewer 读、payload 脱敏审计）。`AgentLink` 抽象传输，`duplex` 提供进程内 e2e；`TlsConfig` 承载 mTLS 材料，配置层见 SEC-04，真实 TLS socket 的启用随真机验证延后。
 
 ---
 
