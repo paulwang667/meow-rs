@@ -1,0 +1,31 @@
+[package]
+name = "meow-control-plane"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "External cluster control plane for fleets of meow instances (registry, health, RBAC, audit)."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+axum = { workspace = true }
+tower = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+dashmap = { workspace = true }
+subtle = "2"
+sha2 = { workspace = true }
+hex = { workspace = true }
+uuid = { workspace = true }
+time = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tower = { workspace = true }
+http-body-util = "0.1"
+
+[lints]
+workspace = true

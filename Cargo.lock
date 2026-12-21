@@ -3283,6 +3283,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "meow-control-plane"
+version = "0.30.0"
+dependencies = [
+ "axum",
+ "dashmap",
+ "hex",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "time",
+ "tokio",
+ "tower",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "meow-dns"
 version = "0.30.0"
 dependencies = [

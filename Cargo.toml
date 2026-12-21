@@ -19,6 +19,7 @@ members = [
     "crates/meow-app",
     "crates/meow-bench",
     "crates/meow-cli",
+    "crates/meow-control-plane",
 ]
 
 [profile.release]
