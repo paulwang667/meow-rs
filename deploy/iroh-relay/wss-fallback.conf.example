@@ -1,0 +1,49 @@
+# UP-03: wss fallback — run the relay over TCP 443 when UDP 443 is blocked.
+#
+# iroh-relay already serves its WebSocket upgrade at /relay over HTTPS. A
+# `wss://` relay URL is dialed by iroh as a WebSocket-over-TLS on port 443
+# (client.rs maps https/wss -> wss), so no separate gateway transport is
+# needed: the SAME relay from UP-02 serves both direct (QUIC) and wss
+# fallback paths. The only requirement is that TLS terminates on 443.
+#
+# Client side — point edges at the wss URL. iroh canonicalizes wss->https for
+# handshake signatures, so relay_urls on the server must use https:// (see
+# relay*.toml.example) while clients may use wss://.
+#
+#   meow iroh-edge --gateway-id <gateway-id> --key edge.key \
+#     --relay-url wss://relay-us-east.example.com \
+#     --relay-url wss://relay-eu-west.example.com \
+#     --owner-consent self --accepts-tos
+#
+# Or via environment (edge reads MEOW_IROH_RELAY_URLS when --relay-url absent):
+#   export MEOW_IROH_RELAY_URLS='wss://relay-us-east.example.com,wss://relay-eu-west.example.com'
+#
+# Gateway side — same scheme, in config or env:
+#   proxies:
+#     - name: edge-la
+#       type: iroh
+#       endpoint-id: <full-edge-id>
+#       relay-urls:
+#         - wss://relay-us-east.example.com
+#         - wss://relay-eu-west.example.com
+#
+# Verify the UDP-443-blocked case on a real PC (blocks UDP/443 only, leaves
+# TCP/443 for the wss handshake):
+#
+#   # Linux nftables (adjust interface); macOS: pf equivalent.
+#   sudo nft add rule inet filter output udp dport 443 drop
+#   meow iroh-edge --gateway-id <gateway-id> --key edge.key \
+#     --relay-url wss://relay-us-east.example.com \
+#     --owner-consent self --accepts-tos
+#   # From the gateway host, confirm the edge registers and a SOCKS5 request
+#   # through it succeeds:
+#   curl -H "Authorization: Bearer $SECRET" \
+#     http://<gateway>:9090/api/iroh/edges
+#   curl --proxy socks5h://<gateway>:<socks-port> \
+#     https://www.gstatic.com/generate_204 -o /dev/null -w '%{http_code}\n'
+#   # Expect 204. Remove the rule afterwards:
+#   sudo nft delete rule inet filter output handle <handle>
+#
+# Acceptance: edge appears in /api/iroh/edges and the SOCKS5 curl returns 204
+# while UDP/443 is dropped. This is a deployment-time check; the offline
+# equivalent of the invariants is covered by e2e_realnode_readiness.rs.

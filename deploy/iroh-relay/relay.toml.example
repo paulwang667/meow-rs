@@ -1,0 +1,54 @@
+# UP-02: self-hosted authenticated iroh relay (iroh-relay 1.7.x).
+#
+# Copy to one config per region, replacing every `<...>` placeholder. Run one
+# instance in each of >=2 regions:
+#
+#   iroh-relay --config-path relay-us-east.toml
+#   iroh-relay --config-path relay-eu-west.toml
+#
+# The relay is an authenticated rendezvous/handshake service only: it carries
+# ciphertext until a direct path is found and never terminates the tunnel.
+# Access control below admits ONLY the gateway + edge EndpointIds you list, so
+# unknown endpoints cannot consume the relay. This is the server half of
+# UP-02; the client half is `relay-urls:` / MEOW_IROH_RELAY_URLS / --relay-url.
+#
+# Full EndpointIds come from:
+#   meow iroh-edge-id --key edge.key          # edge (stable across restarts)
+#   meow -f config.yaml -t                    # gateway logs its full id on bind
+# Paste the FULL id (64 hex chars), never the fmt_short() prefix.
+
+# --- top-level keys (must precede any [table] header in TOML) ---
+
+# Public HTTP endpoint: 80 serves ACME HTTP-01 + captive-portal redirects;
+# HTTPS/QUIC bind addresses are set in [tls] below.
+http_bind_addr = "0.0.0.0:80"
+
+# QUIC address discovery helps direct hole-punching so most sessions never
+# traverse the relay at all. Uses the same TLS certs on UDP 7824.
+enable_quic_addr_discovery = true
+
+# v3 binds the client handshake signature to the dialed relay URL, preventing
+# a malicious relay from replaying signatures to this one.
+relay_urls = ["https://relay-us-east.example.com/"]
+min_protocol_version = "iroh-relay-v3"
+
+enable_metrics = true
+metrics_bind_addr = "127.0.0.1:9090"
+
+# UP-02: EndpointId allowlist. Only these identities may use the relay.
+# Include the gateway id AND every edge id that should be able to rendezvous.
+# This is identity-based admission; no shared token material lives in config.
+access.allowlist = [
+  "<gateway-endpoint-id>",
+  "<edge-1-endpoint-id>",
+  "<edge-2-endpoint-id>",
+]
+
+# --- TLS / ACME ---
+[tls]
+cert_mode = "LetsEncrypt"
+# Hostnames must resolve to this host and be publicly reachable on 80/443.
+hostname = ["relay-us-east.example.com"]
+contact = "admin@example.com"
+prod_tls = true
+https_bind_addr = "0.0.0.0:443"

@@ -1,0 +1,26 @@
+# UP-02: second-region authenticated relay (same schema as relay.toml.example).
+# Run >=2 regions so losing one region does not strand edges behind CGNAT.
+# Replace every `<...>` placeholder; keep the SAME allowlist of gateway+edge
+# EndpointIds on every region so an edge can use either relay.
+
+http_bind_addr = "0.0.0.0:80"
+enable_quic_addr_discovery = true
+
+relay_urls = ["https://relay-eu-west.example.com/"]
+min_protocol_version = "iroh-relay-v3"
+
+enable_metrics = true
+metrics_bind_addr = "127.0.0.1:9090"
+
+access.allowlist = [
+  "<gateway-endpoint-id>",
+  "<edge-1-endpoint-id>",
+  "<edge-2-endpoint-id>",
+]
+
+[tls]
+cert_mode = "LetsEncrypt"
+hostname = ["relay-eu-west.example.com"]
+contact = "admin@example.com"
+prod_tls = true
+https_bind_addr = "0.0.0.0:443"
