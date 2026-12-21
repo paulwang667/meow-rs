@@ -1,4 +1,4 @@
-//! CP-01 / CP-02 / CP-03 / CP-04 / SEC-03 / SEC-04 HTTP surface (spec §10).
+//! CP-01 / CP-02 / CP-03 / CP-04 / SEC-03 / SEC-04 / OBS-05 HTTP surface (spec §10).
 //!
 //! Routes are mounted under `/api/v1`. Every request passes through a Bearer
 //! auth middleware that resolves a [`Principal`]; handlers then enforce the
@@ -20,6 +20,9 @@ use axum::{Json, Router};
 use crate::agent::AgentHub;
 use crate::audit::{redact_json, AuditEntry, AuditLog};
 use crate::config::{self, ConfigStore, RenderContext, SaveTemplate};
+use crate::observability::{
+    AlertKind, AlertLog, DriftDetector, FleetAggregator, FleetSample, Severity,
+};
 use crate::operation::{OperationEngine, OperationRequest};
 use crate::rbac::{AuthStore, Principal, Role};
 use crate::registry::{Heartbeat, Instance, InstanceRegistry, RegisterInstance};
@@ -44,6 +47,12 @@ pub struct AppState {
     pub agent: Arc<AgentHub>,
     /// SEC-04 transport-encryption configuration store.
     pub security: Arc<SecurityStore>,
+    /// OBS-05 alert stream.
+    pub alerts: Arc<AlertLog>,
+    /// OBS-05 config-drift detector.
+    pub drift: Arc<DriftDetector>,
+    /// OBS-05 fleet metrics aggregator.
+    pub fleet: Arc<FleetAggregator>,
     /// Heartbeat freshness window in milliseconds.
     pub heartbeat_ttl_ms: u64,
     /// Default timeout for a command dispatched to an agent.
@@ -449,6 +458,29 @@ async fn start_rollout(
         .start(&version, &group, strategy, targets, now_ms());
     match result {
         Ok(rollout) => {
+            // OBS-05: a canary failure raises an alert. The rollout result is
+            // still returned to the caller (failure is not an HTTP error).
+            if rollout.status == crate::rollout::RolloutStatus::Failed {
+                if let Some(canary) = rollout.canary_instance.as_deref() {
+                    state.alerts.emit(
+                        now_ms(),
+                        Severity::Critical,
+                        AlertKind::CanaryFailure {
+                            rollout_id: rollout.id.clone(),
+                            instance_id: canary.to_owned(),
+                            reason: rollout.reason.clone().unwrap_or_default(),
+                        },
+                    );
+                }
+            }
+            // OBS-05: register the expected config hash for each successfully
+            // applied instance so drift detection has a baseline. Only
+            // instances with an ok result and a known target hash are tracked.
+            for r in &rollout.results {
+                if r.ok {
+                    state.drift.expect(&r.instance_id, version.hash.clone());
+                }
+            }
             audit_ok(
                 &state,
                 &actor.id,
@@ -458,6 +490,7 @@ async fn start_rollout(
                     "version": version.hash,
                     "group": group,
                     "strategy": format!("{strategy:?}"),
+                    "status": format!("{:?}", rollout.status),
                 })),
             );
             Ok(Json(serde_json::to_value(rollout).unwrap()))
@@ -780,6 +813,115 @@ async fn put_transport_security(
     }
 }
 
+// ─── OBS-05 alerting, drift and fleet aggregation ──────────────────────────
+
+/// `GET /api/v1/alerts` — alert stream snapshot (viewer+).
+async fn list_alerts(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Viewer)?;
+    let alerts = state.alerts.snapshot();
+    Ok(Json(serde_json::json!({
+        "alerts": alerts,
+        "count": alerts.len(),
+    })))
+}
+
+/// `GET /api/v1/metrics/fleet` — aggregated fleet traffic/health (viewer+).
+/// Uses `/statistics` + `/traffic` samples, never the 501 `/metrics` endpoint.
+async fn get_fleet_metrics(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Viewer)?;
+    Ok(Json(serde_json::json!({
+        "totals": state.fleet.totals(),
+        "nodes": state.fleet.per_instance(),
+        "history_len": state.fleet.history().len(),
+    })))
+}
+
+/// `POST /api/v1/metrics/fleet` — record one batched sample (operator+).
+/// Real deployments feed this from the agent metrics path; the endpoint lets
+/// the aggregation be validated in-process until real nodes are available.
+async fn record_fleet_sample(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Json(sample): Json<FleetSample>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Operator)?;
+    state.fleet.record(sample);
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// `POST /api/v1/drift/check` — compare expected vs live config hashes
+/// (operator+). Report-only: detected drift raises an alert but never
+/// re-applies config to an instance.
+async fn check_drift(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Operator)?;
+    let drifts = state.drift.check();
+    for d in &drifts {
+        state.alerts.emit(
+            now_ms(),
+            Severity::Warning,
+            AlertKind::DriftDetected {
+                instance_id: d.instance_id.clone(),
+                expected_hash: d.expected_hash.clone(),
+                actual_hash: d
+                    .actual_hash
+                    .clone()
+                    .unwrap_or_else(|| "<unreachable>".into()),
+            },
+        );
+    }
+    audit_ok(
+        &state,
+        &actor.id,
+        "obs.drift.check",
+        "fleet",
+        Some(serde_json::json!({ "drift_count": drifts.len() })),
+    );
+    Ok(Json(serde_json::json!({
+        "drifts": drifts,
+        "count": drifts.len(),
+    })))
+}
+
+/// `POST /api/v1/health/sweep` — expire stale heartbeats (operator+). Each
+/// instance transitioning to offline raises an alert.
+async fn health_sweep(
+    State(state): State<AppState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require(&actor, Role::Operator)?;
+    let transitions = state.registry.sweep(state.heartbeat_ttl_ms, now_ms());
+    for t in &transitions {
+        state.alerts.emit(
+            now_ms(),
+            Severity::Warning,
+            AlertKind::InstanceOffline {
+                instance_id: t.id.clone(),
+                previous_state: format!("{:?}", t.previous).to_lowercase(),
+            },
+        );
+    }
+    audit_ok(
+        &state,
+        &actor.id,
+        "obs.health.sweep",
+        "fleet",
+        Some(serde_json::json!({ "offline_count": transitions.len() })),
+    );
+    Ok(Json(serde_json::json!({
+        "offline": transitions,
+        "count": transitions.len(),
+    })))
+}
+
 /// Build the control-plane router.
 pub fn build_router(state: AppState) -> Router {
     let instances = Router::new()
@@ -822,6 +964,13 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/v1/operations", operations)
         .nest("/api/v1/agents", agents)
         .nest("/api/v1/security", security)
+        .route("/api/v1/alerts", get(list_alerts))
+        .route(
+            "/api/v1/metrics/fleet",
+            get(get_fleet_metrics).post(record_fleet_sample),
+        )
+        .route("/api/v1/drift/check", post(check_drift))
+        .route("/api/v1/health/sweep", post(health_sweep))
         .route("/api/v1/audit", get(get_audit))
         .layer(middleware::from_fn_with_state(
             state.clone(),

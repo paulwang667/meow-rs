@@ -101,7 +101,7 @@ pub struct Instance {
 }
 
 /// Result of a TTL sweep: instances that transitioned to `offline`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SweepResult {
     pub id: String,
     pub previous: InstanceState,

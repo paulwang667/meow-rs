@@ -3290,6 +3290,7 @@ dependencies = [
  "dashmap",
  "hex",
  "http-body-util",
+ "parking_lot",
  "serde",
  "serde_json",
  "sha2 0.10.9",

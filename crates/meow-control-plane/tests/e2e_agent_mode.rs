@@ -22,7 +22,10 @@ use meow_control_plane::rollout::{MaintenanceWindow, RolloutEngine};
 use meow_control_plane::server::{
     build_router, AppState, DEFAULT_AGENT_COMMAND_TIMEOUT_MS, DEFAULT_HEARTBEAT_TTL_MS,
 };
-use meow_control_plane::{AuditLog, RecordingActuator, SecurityStore};
+use meow_control_plane::{
+    AlertLog, AuditLog, DriftDetector, FleetAggregator, RecordingActuator, RecordingConfigFetcher,
+    SecurityStore,
+};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -71,6 +74,9 @@ fn fixture() -> Fixture {
             RecordingOperationActuator::new(),
         ))),
         security: Arc::new(SecurityStore::new()),
+        alerts: Arc::new(AlertLog::new()),
+        drift: Arc::new(DriftDetector::new(Arc::new(RecordingConfigFetcher::new()))),
+        fleet: Arc::new(FleetAggregator::new()),
         heartbeat_ttl_ms: DEFAULT_HEARTBEAT_TTL_MS,
         agent_command_timeout_ms: DEFAULT_AGENT_COMMAND_TIMEOUT_MS,
     };

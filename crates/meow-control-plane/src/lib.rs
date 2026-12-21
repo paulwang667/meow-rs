@@ -11,6 +11,8 @@
 //! - **SEC-03**: RBAC and append-only audit (`rbac`, `audit`).
 //! - **SEC-04**: transport-encryption configuration layer (`tls`) — HTTPS
 //!   and agent mTLS config with fail-closed validation; real sockets deferred.
+//! - **OBS-05**: control-plane alerting, config-drift detection and fleet
+//!   aggregation (`observability`).
 //!
 //! The meow kernel is unchanged; the control plane is a standalone service
 //! that talks to each instance's `external-controller` as an actuator.
@@ -18,6 +20,7 @@
 pub mod agent;
 pub mod audit;
 pub mod config;
+pub mod observability;
 pub mod operation;
 pub mod rbac;
 pub mod registry;
@@ -34,6 +37,11 @@ pub use audit::{redact_json, AuditEntry, AuditLog, REDACTED};
 pub use config::{
     content_hash, diff, render, ConfigDiff, ConfigStore, ConfigTemplate, ConfigVersion,
     RenderContext, RenderError, SaveTemplate,
+};
+pub use observability::{
+    Alert, AlertKind, AlertLog, ConfigFetcher, ConfigSnapshot, Drift, DriftDetector,
+    FleetAggregator, FleetNode, FleetSample, FleetTotals, RecordingConfigFetcher, Severity,
+    FLEET_HISTORY_CAPACITY,
 };
 pub use operation::{
     OpOutcome, Operation, OperationAction, OperationActuator, OperationEngine, OperationRequest,
