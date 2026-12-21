@@ -507,6 +507,13 @@ impl IrohGateway {
                 ))
             })?;
 
+        // UP-04/OBS-04: feed the LIVE iroh link type into the relay-ratio
+        // window instead of leaving `record_edge_link` injection-only. One
+        // sample per proxied connection gives the "relay fallback ratio" the
+        // spec asks for. `None` means no path is selected yet (mid-handshake);
+        // skip it so an unsettled connection is not counted as a direct hit.
+        let _ = observe_link_sample(&conn, *id);
+
         let open = OpenRequest {
             target: target.clone(),
             port,
@@ -550,6 +557,25 @@ impl IrohGateway {
 #[allow(clippy::needless_pass_by_value)] // used as map_err(fn) callback — must take by value
 fn gateway_wire_err(e: WireError) -> MeowError {
     MeowError::Proxy(format!("iroh protocol: {e}"))
+}
+
+/// UP-04/OBS-04: sample the live link type of an established edge connection
+/// and feed it into the relay-ratio window. `true` means the currently
+/// selected QUIC path is relayed; `false` means a direct IP path. If no path
+/// is selected yet (connection still settling), nothing is recorded so an
+/// unsettled connection is not miscounted as a direct hit.
+///
+/// Returns `Some(via_relay)` when a sample was recorded, `None` otherwise.
+/// Kept as a free function so the link-type logic is unit-testable without a
+/// full gateway, and so the dial path stays readable.
+fn observe_link_sample(conn: &Connection, edge: EndpointId) -> Option<bool> {
+    let via_relay = conn
+        .paths()
+        .iter()
+        .find(iroh::endpoint::Path::is_selected)
+        .map(|path| path.is_relay())?;
+    crate::observability::observability().record_edge_link(edge, via_relay);
+    Some(via_relay)
 }
 
 // ─── Process-global gateway ────────────────────────────────────────────────
