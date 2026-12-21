@@ -3,7 +3,8 @@
 //! Delivery slices of `docs/specs/cluster-control-plane.md`:
 //! - **CP-01**: instance registry + health state machine (`registry`).
 //! - **CP-02**: config center — templates, rendering, versions, canary
-//!   rollout and rollback (`config`, `rollout`).
+//!   rollout and rollback (`config`, `rollout`), with real HTTP distribution
+//!   to each instance's kernel external-controller (`actuator`).
 //! - **CP-03**: bulk operation engine — bounded fan-out, stop-on-error,
 //!   per-instance results (`operation`).
 //! - **CP-04**: agent mode — outbound long-lived connection, multiplexed
@@ -17,6 +18,7 @@
 //! The meow kernel is unchanged; the control plane is a standalone service
 //! that talks to each instance's `external-controller` as an actuator.
 
+pub mod actuator;
 pub mod agent;
 pub mod audit;
 pub mod config;
@@ -28,6 +30,10 @@ pub mod rollout;
 pub mod server;
 pub mod tls;
 
+pub use actuator::{
+    EndpointResolver, HttpActuator, KernelEndpoint, RegistryEndpoints, StaticEndpoints,
+    DEFAULT_KERNEL_TIMEOUT_MS,
+};
 pub use agent::{
     duplex, Agent, AgentError, AgentHeartbeat, AgentHub, AgentLink, AgentMessage, CommandExecutor,
     CommandOutcome, CommandRequest, CommandResponse, HelloFrame, MetricsFrame,
