@@ -1692,7 +1692,7 @@ async fn update_configs(
         // re-assert the committed values (no-ops) and every tail knob
         // still lands in `finish_patch_writes`, after every fallible
         // step — the same ordering the non-TUN path below already uses.
-        let preinstalled = preinstall_global_route_binding(
+        let mut preinstalled = preinstall_global_route_binding(
             &candidate,
             PreinstallScope::Mutation {
                 named_tun_running: matches!(
@@ -1708,12 +1708,21 @@ async fn update_configs(
         // merged into the candidate — a rejected PATCH publishes none of
         // them (issue #974).
         let (lane, response) = run_owned_mutation(&state, mutation, |state| async move {
+            let tun_outcome = tun_phase_a(
+                &state,
+                &mut candidate,
+                &mut preinstalled,
+                &PendingPublish::default(),
+                &state.tunnel.resolver(),
+            )
+            .await;
             let receipt = swap_config_and_reconcile_tun(
                 &state,
                 candidate,
                 PendingPublish::default(),
                 state.tunnel.resolver(),
                 preinstalled,
+                tun_outcome,
                 TrackedTcp::Cancel,
                 Some(prior),
             )
@@ -2417,7 +2426,7 @@ async fn apply_raw_to_tunnel(
 /// critical section.
 async fn commit_raw_candidate(
     state: &Arc<AppState>,
-    candidate: RawConfig,
+    mut candidate: RawConfig,
     change: impl Into<Option<logbook::Event>>,
     lane: tokio::sync::MutexGuard<'static, ()>,
 ) -> Result<tokio::sync::MutexGuard<'static, ()>, (StatusCode, String)> {
@@ -2466,7 +2475,7 @@ async fn commit_raw_candidate(
     if let Some(msg) = routing_mark_change_refused(&candidate) {
         return Err((StatusCode::BAD_REQUEST, msg));
     }
-    let preinstalled = preinstall_global_route_binding(
+    let mut preinstalled = preinstall_global_route_binding(
         &candidate,
         PreinstallScope::Mutation {
             named_tun_running: matches!(
@@ -2482,12 +2491,21 @@ async fn commit_raw_candidate(
     // itself is committed.
     let change = change.into();
     let (lane, _receipt) = run_owned_mutation(state, lane, |state| async move {
+        let tun_outcome = tun_phase_a(
+            &state,
+            &mut candidate,
+            &mut preinstalled,
+            &publish,
+            &prior_resolver,
+        )
+        .await;
         let receipt = swap_config_and_reconcile_tun(
             &state,
             candidate,
             publish,
             prior_resolver,
             preinstalled,
+            tun_outcome,
             TrackedTcp::Cancel,
             None,
         )
@@ -4613,12 +4631,9 @@ struct TunPhaseA {
 async fn tun_phase_a(
     state: &AppState,
     candidate: &mut RawConfig,
-    old_enable: bool,
-    new_enable: bool,
-    fake_ip_changed: bool,
-    tun_changed: bool,
     preinstalled: &mut PreinstalledBinding,
-    setup_resolver: std::sync::Arc<meow_dns::Resolver>,
+    publish: &PendingPublish,
+    prior_resolver: &std::sync::Arc<meow_dns::Resolver>,
 ) -> TunPhaseA {
     // ADR-0018 fence: Phase A serialises TUN lifecycle on TUN_TRANSITION
     // and never takes CONFIG_MUTATION while holding it, so sibling
@@ -4628,6 +4643,21 @@ async fn tun_phase_a(
     let _transition = TUN_TRANSITION.lock().await;
     let mut tun_handle: Option<meow_tunnel::TunHandle> = None;
     let mut adopted_binding: Option<bool> = None;
+    // Snapshot the committed document outside any lane; the commit section
+    // re-validates against the live document before installing (ADR-0018).
+    let committed = state.raw_config.read().clone();
+    let old_enable = committed.tun.as_ref().is_some_and(|t| t.enable);
+    let new_enable = candidate.tun.as_ref().is_some_and(|t| t.enable);
+    let tun_changed = tun_reconcile_differs(&committed, candidate);
+    let fake_ip_changed = publish
+        .dns
+        .as_ref()
+        .is_some_and(|dns| tun_fake_ip_changed(prior_resolver, &dns.resolver));
+    let setup_resolver = publish
+        .dns
+        .as_ref()
+        .map_or_else(|| state.tunnel.resolver(), |dns| std::sync::Arc::clone(&dns.resolver));
+
     let result: Result<(), String> = if old_enable == new_enable {
         // on → on with changed fake-IP inputs or any real `tun:` parameter
         // change: restart the listener so the running stack matches the
@@ -4643,7 +4673,7 @@ async fn tun_phase_a(
             state.tunnel.stop_tun_if_gen(prev_gen.unwrap_or(0)).await;
             let binding = preinstalled.take_binding();
             let adopted = binding.is_some();
-            match spawn_tun_from_raw(&state.tunnel, &candidate, binding, setup_resolver.as_ref())
+            match spawn_tun_from_raw(&state.tunnel, candidate, binding, setup_resolver.as_ref())
                 .await
             {
                 Ok(Some(handle)) => {
@@ -4688,8 +4718,8 @@ async fn tun_phase_a(
         state.tunnel.stop_tun_if_gen(prev_gen.unwrap_or(0)).await;
         let binding = preinstalled.take_binding();
         let adopted = binding.is_some();
-        match spawn_tun_from_raw(&state.tunnel, &candidate, binding, setup_resolver.as_ref()).await
-        {
+        match spawn_tun_from_raw(&state.tunnel, candidate, binding, setup_resolver.as_ref()).await {
+
             Ok(Some(handle)) => {
                 tun_handle = Some(handle);
                 adopted_binding = adopted.then(|| preinstalled.interface_changed());
@@ -4734,12 +4764,18 @@ async fn tun_phase_a(
     }
 }
 
+// ADR-0018: tun_phase_a is hoisted to the call sites, so this function carries
+// both the preinstalled binding and the resulting TunPhaseA across the lane.
+#[allow(clippy::too_many_arguments)]
 async fn swap_config_and_reconcile_tun(
     state: &Arc<AppState>,
     mut candidate: RawConfig,
     publish: PendingPublish,
     prior_resolver: Arc<meow_dns::Resolver>,
-    mut preinstalled: PreinstalledBinding,
+    // tun_phase_a now consumes the binding at the call sites; this parameter is
+    // kept in the signature to avoid churning every caller but is unused here.
+    _preinstalled: PreinstalledBinding,
+    tun_outcome: TunPhaseA,
     tracked_tcp: TrackedTcp,
     rollback_doc: Option<RawConfig>,
 ) -> PublishReceipt {
@@ -4928,17 +4964,6 @@ async fn swap_config_and_reconcile_tun(
     // The spawned listener's handle is only stored inside the commit
     // section (`install_tun_handle` is synchronous; `stop_tun`/`spawn`
     // are not); `tun_result` picks `final_doc` and the receipt below.
-    let tun_outcome = tun_phase_a(
-        state,
-        &mut candidate,
-        old_enable,
-        new_enable,
-        fake_ip_changed,
-        tun_changed,
-        &mut preinstalled,
-        setup_resolver.clone(),
-    )
-    .await;
     let tun_result = tun_outcome.result;
     let tun_handle = tun_outcome.handle;
     let adopted_binding = tun_outcome.adopted_binding;
@@ -5564,7 +5589,7 @@ async fn put_configs(
         }
     }
 
-    let preinstalled = preinstall_global_route_binding(
+    let mut preinstalled = preinstall_global_route_binding(
         &raw_config,
         PreinstallScope::Mutation {
             named_tun_running: matches!(
@@ -6130,15 +6155,29 @@ async fn put_configs(
         // is still live. A TUN that fails to come up is rolled back and
         // recorded there; the document is committed, so the PUT succeeds.
         let (_lane, ()) = run_owned_mutation(&state, mutation, |state| async move {
+            // `DnsConfig` is not Clone: build the publish once, let tun_phase_a
+            // borrow it, then hand ownership to the swap below. tun_phase_a only
+            // reads `publish.dns` (resolver identity + fake-ip verdict), so a
+            // borrow is sufficient and matches the other call sites.
+            let publish = PendingPublish {
+                routing: None,
+                dns: verbatim_dns,
+            };
+            let tun_outcome = tun_phase_a(
+                &state,
+                &mut raw_config,
+                &mut preinstalled,
+                &publish,
+                &prior_resolver,
+            )
+            .await;
             let _ = swap_config_and_reconcile_tun(
                 &state,
                 raw_config,
-                PendingPublish {
-                    routing: None,
-                    dns: verbatim_dns,
-                },
+                publish,
                 prior_resolver,
                 preinstalled,
+                tun_outcome,
                 TrackedTcp::Cancel,
                 None,
             )
@@ -6375,12 +6414,21 @@ async fn put_configs(
     // that fails to come up is rolled back and recorded there; the
     // document is committed, so the PUT succeeds.
     let (_lane, receipt) = run_owned_mutation(&state, mutation, |state| async move {
+        let tun_outcome = tun_phase_a(
+            &state,
+            &mut raw_config,
+            &mut preinstalled,
+            &publish,
+            &prior_resolver,
+        )
+        .await;
         swap_config_and_reconcile_tun(
             &state,
             raw_config,
             publish,
             prior_resolver,
             preinstalled,
+            tun_outcome,
             TrackedTcp::AlreadyCancelled,
             None,
         )
