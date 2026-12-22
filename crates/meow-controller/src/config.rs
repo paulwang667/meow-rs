@@ -266,6 +266,14 @@ pub struct BillingRuntimeConfig {
     /// Interval for releasing expired reservations (default 60s).
     #[serde(default)]
     pub sweep_interval_secs: Option<u64>,
+    /// P2-6: interval for periodic audit-vs-ledger reconciliation (default
+    /// 300s). Differences raise a `billing_reconcile_drift` alert.
+    #[serde(default)]
+    pub reconcile_interval_secs: Option<u64>,
+    /// P2-6: interval for the daily close report task (default 3600s). Each
+    /// UTC day's report is emitted once to the log and audit trail.
+    #[serde(default)]
+    pub report_interval_secs: Option<u64>,
     /// Dedicated gateway ingest token (P2-1). When set, the internal ingest
     /// routes `/api/v1/billing/ingest/*` are mounted and authenticated with
     /// this token only (never an RBAC token). Must be a `SecretRef`.
@@ -354,6 +362,14 @@ impl BillingRuntimeConfig {
         Duration::from_secs(self.sweep_interval_secs.unwrap_or(60).max(1))
     }
 
+    pub fn reconcile_interval(&self) -> Duration {
+        Duration::from_secs(self.reconcile_interval_secs.unwrap_or(300).max(1))
+    }
+
+    pub fn report_interval(&self) -> Duration {
+        Duration::from_secs(self.report_interval_secs.unwrap_or(3600).max(1))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !self.enabled {
             return Ok(());
@@ -367,6 +383,12 @@ impl BillingRuntimeConfig {
         }
         if self.sweep_interval_secs == Some(0) {
             return Err("billing.sweep_interval_secs must be positive".into());
+        }
+        if self.reconcile_interval_secs == Some(0) {
+            return Err("billing.reconcile_interval_secs must be positive".into());
+        }
+        if self.report_interval_secs == Some(0) {
+            return Err("billing.report_interval_secs must be positive".into());
         }
         if let Some(token) = &self.ingest_token {
             if token.resolve()?.trim().is_empty() {

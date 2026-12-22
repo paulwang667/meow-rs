@@ -134,6 +134,8 @@ fn config(
             wal_dir: Some(dir.join("wal")),
             queue_capacity: Some(64),
             sweep_interval_secs: Some(60),
+            reconcile_interval_secs: None,
+            report_interval_secs: None,
             ingest_token: Some(file_secret(write_secret(
                 dir,
                 "ingest.token",

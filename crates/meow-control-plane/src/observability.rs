@@ -75,6 +75,12 @@ pub enum AlertKind {
         provider: String,
         expires_in_secs: u64,
     },
+    /// Billing audit-vs-ledger reconciliation found differences (P2-6).
+    BillingReconcileDrift {
+        missing: u64,
+        extra: u64,
+        bytes_mismatch: u64,
+    },
 }
 
 impl AlertKind {
@@ -86,6 +92,7 @@ impl AlertKind {
             Self::CanaryFailure { .. } => "canary_failure",
             Self::NodeDelaySpike { .. } => "node_delay_spike",
             Self::SubscriptionExpiry { .. } => "subscription_expiry",
+            Self::BillingReconcileDrift { .. } => "billing_reconcile_drift",
         }
     }
 }

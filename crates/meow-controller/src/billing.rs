@@ -21,14 +21,16 @@ use meow_billing::api::{
     EdgeOwnershipChange, EdgeOwnershipView, PricingControlError, RiskControlError,
 };
 use meow_billing::{
-    AuthenticityError, AuthenticityPolicy, AuthenticitySnapshot, EdgeAuthenticityStore,
-    EdgeEligibilityView, EligibilityEvent, EligibilityStatus, IdentityGraph, IdentityLink,
-    IdentitySnapshot, IpClassifier, Ledger, NetworkDirectory, NewRateCard, PricingSnapshot,
-    ProviderQuality, RateCard, RateTable, TermsAcceptance, BILLABLE_OUTCOME, MIN_BILLABLE_BYTES,
+    utc_date, utc_day, AuthenticityError, AuthenticityPolicy, AuthenticitySnapshot,
+    EdgeAuthenticityStore, EdgeEligibilityView, EligibilityEvent, EligibilityStatus, IdentityGraph,
+    IdentityLink, IdentitySnapshot, IpClassifier, Ledger, NetworkDirectory, NewRateCard,
+    PricingSnapshot, ProviderQuality, RateCard, RateTable, TermsAcceptance, BILLABLE_OUTCOME,
+    MIN_BILLABLE_BYTES,
 };
 use meow_common::BillingSink;
 use meow_control_plane::actuator::{EndpointResolver, HttpAuditFetcher};
 use meow_control_plane::audit::{redact_json, AuditEntry, AuditLog};
+use meow_control_plane::observability::{AlertKind, AlertLog, Severity};
 use meow_control_plane::ownership::{
     EdgeOwnership, OwnershipAction, OwnershipError, OwnershipEvent, OwnershipSnapshot,
     CURRENT_AGREEMENT_VERSION,
@@ -37,6 +39,7 @@ use meow_control_plane::rbac::{AuthStore, Principal, Role};
 use meow_control_plane::registry::InstanceRegistry;
 use meow_control_plane::server::AppState;
 use meow_iroh::ChannelBillingSink;
+use serde_json::json;
 use tokio::sync::watch;
 
 use crate::config::ControllerConfig;
@@ -904,6 +907,14 @@ pub struct BillingRuntime {
     pub ingest_router: Option<Router>,
     pub queue_capacity: usize,
     pub sweep_interval: Duration,
+    /// Gateway audit snapshot source for periodic reconciliation (P2-6).
+    pub audit_source: Arc<dyn AuditSource>,
+    /// Audit sink for periodic reconcile/report records (P2-6).
+    pub audit: Arc<dyn BillingAudit>,
+    /// Control-plane alert stream for reconcile drift alerts (P2-6).
+    pub alerts: Arc<AlertLog>,
+    pub reconcile_interval: Duration,
+    pub report_interval: Duration,
 }
 
 /// Build the billing runtime. Constructed outside an async context because
@@ -1042,11 +1053,12 @@ pub fn build(
     let authenticity_api: Arc<dyn BillingEdgeAuthenticity> = Arc::clone(&authenticity_control) as _;
     let audit_api: Arc<dyn BillingAudit> =
         Arc::new(ControllerBillingAudit(Arc::clone(&state.audit)));
+    let audit_source: Arc<dyn AuditSource> = Arc::new(KernelAuditSource { fetcher });
     let api_state = BillingApiState {
         ledger: Arc::clone(&ledger),
         auth: Arc::new(ControllerBillingAuth(Arc::clone(&state.auth))),
         audit: Arc::clone(&audit_api),
-        audit_source: Arc::new(KernelAuditSource { fetcher }),
+        audit_source: Arc::clone(&audit_source),
         ownership: Arc::clone(&ownership_api),
         risk: Arc::clone(&risk_api),
         pricing: Arc::clone(&pricing_api),
@@ -1093,6 +1105,11 @@ pub fn build(
         ingest_router,
         queue_capacity: cfg.queue(),
         sweep_interval: cfg.sweep(),
+        audit_source,
+        audit: Arc::clone(&audit_api),
+        alerts: Arc::clone(&state.alerts),
+        reconcile_interval: cfg.reconcile_interval(),
+        report_interval: cfg.report_interval(),
     }))
 }
 
@@ -1104,7 +1121,25 @@ pub fn attach(runtime: &BillingRuntime, stop: watch::Receiver<bool>) {
         runtime.queue_capacity,
     );
     meow_iroh::set_billing_sink(Some(sink));
-    spawn_sweep(Arc::clone(&runtime.ledger), runtime.sweep_interval, stop);
+    spawn_sweep(
+        Arc::clone(&runtime.ledger),
+        runtime.sweep_interval,
+        stop.clone(),
+    );
+    spawn_reconcile(
+        Arc::clone(&runtime.ledger),
+        Arc::clone(&runtime.audit_source),
+        Arc::clone(&runtime.audit),
+        Arc::clone(&runtime.alerts),
+        runtime.reconcile_interval,
+        stop.clone(),
+    );
+    spawn_daily_reports(
+        Arc::clone(&runtime.ledger),
+        Arc::clone(&runtime.audit),
+        runtime.report_interval,
+        stop,
+    );
 }
 
 fn spawn_sweep(ledger: Arc<Ledger>, interval: Duration, stop: watch::Receiver<bool>) {
@@ -1144,6 +1179,164 @@ fn spawn_sweep(ledger: Arc<Ledger>, interval: Duration, stop: watch::Receiver<bo
                             tracing::warn!(error = %e, "billing sweep/maturity task failed");
                         }
                     }
+                }
+            }
+        }
+    });
+}
+
+/// P2-6 periodic reconciliation: snapshot gateway audit facts, compare with
+/// settled ledger traces and raise a `billing_reconcile_drift` alert plus an
+/// audit record whenever audit and ledger disagree. Report-only: differences
+/// are never auto-corrected.
+fn spawn_reconcile(
+    ledger: Arc<Ledger>,
+    source: Arc<dyn AuditSource>,
+    audit: Arc<dyn BillingAudit>,
+    alerts: Arc<AlertLog>,
+    interval: Duration,
+    stop: watch::Receiver<bool>,
+) {
+    let mut stop = stop;
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = stop.changed() => break,
+                _ = tick.tick() => {
+                    let source = Arc::clone(&source);
+                    let snapshot = match tokio::task::spawn_blocking(move || source.snapshot()).await {
+                        Ok(Ok(snapshot)) => snapshot,
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "billing reconcile audit source unavailable");
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "billing reconcile task failed");
+                            continue;
+                        }
+                    };
+                    let ledger = Arc::clone(&ledger);
+                    let traces = snapshot.traces;
+                    let expected = traces.len();
+                    let diff = match tokio::task::spawn_blocking(move || ledger.reconcile(&traces)).await
+                    {
+                        Ok(diff) => diff,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "billing reconcile comparison failed");
+                            continue;
+                        }
+                    };
+                    if diff.is_clean() {
+                        tracing::debug!(expected, "billing reconcile clean");
+                        continue;
+                    }
+                    let now = crate::now_ms();
+                    let missing = diff.missing.len() as u64;
+                    let extra = diff.extra.len() as u64;
+                    let bytes_mismatch = diff.bytes_mismatch.len() as u64;
+                    tracing::warn!(
+                        expected,
+                        missing,
+                        extra,
+                        bytes_mismatch,
+                        "billing reconcile drift detected"
+                    );
+                    alerts.emit(
+                        now,
+                        Severity::Warning,
+                        AlertKind::BillingReconcileDrift {
+                            missing,
+                            extra,
+                            bytes_mismatch,
+                        },
+                    );
+                    audit.append(BillingAuditRecord {
+                        actor: "billing-reconciler".into(),
+                        action: "billing.reconcile".into(),
+                        target: String::new(),
+                        result: "drift".into(),
+                        diff: Some(json!({
+                            "expected": expected,
+                            "missing": missing,
+                            "extra": extra,
+                            "bytes_mismatch": bytes_mismatch,
+                        })),
+                    });
+                }
+            }
+        }
+    });
+}
+
+/// P2-6 daily close report task: once per UTC day, compute the previous day's
+/// deterministic report from ledger entries, log it and append an audit
+/// record (`billing.report.daily`). Duplicate emission is suppressed in memory
+/// for the lifetime of the process.
+fn spawn_daily_reports(
+    ledger: Arc<Ledger>,
+    audit: Arc<dyn BillingAudit>,
+    interval: Duration,
+    stop: watch::Receiver<bool>,
+) {
+    let mut stop = stop;
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_day: Option<u64> = None;
+        loop {
+            tokio::select! {
+                _ = stop.changed() => break,
+                _ = tick.tick() => {
+                    let today = utc_day(crate::now_ms());
+                    let Some(day) = today.checked_sub(1) else {
+                        continue;
+                    };
+                    if last_day == Some(day) {
+                        continue;
+                    }
+                    let ledger = Arc::clone(&ledger);
+                    let report = match tokio::task::spawn_blocking(move || ledger.daily_report(day)).await {
+                        Ok(report) => report,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "billing daily report task failed");
+                            continue;
+                        }
+                    };
+                    tracing::info!(
+                        day = report.day,
+                        date = %report.date,
+                        settled_events = report.settled_events,
+                        total_debits = report.total_debits,
+                        total_credits = report.total_credits,
+                        platform_fees = report.platform_fees,
+                        matured_points = report.matured_points,
+                        balanced = report.balanced,
+                        top_providers = report.top_providers.len(),
+                        top_consumers = report.top_consumers.len(),
+                        "billing daily close report"
+                    );
+                    audit.append(BillingAuditRecord {
+                        actor: "billing-reporter".into(),
+                        action: "billing.report.daily".into(),
+                        target: utc_date(day),
+                        result: "ok".into(),
+                        diff: Some(json!({
+                            "day": report.day,
+                            "date": report.date,
+                            "settled_events": report.settled_events,
+                            "total_debits": report.total_debits,
+                            "total_credits": report.total_credits,
+                            "platform_fees": report.platform_fees,
+                            "matured_points": report.matured_points,
+                            "matured_lots": report.matured_lots,
+                            "balanced": report.balanced,
+                            "top_providers": report.top_providers,
+                            "top_consumers": report.top_consumers,
+                        })),
+                    });
+                    last_day = Some(day);
                 }
             }
         }

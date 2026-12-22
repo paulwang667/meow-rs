@@ -594,6 +594,8 @@ async fn remote_billing_sink_settles_over_controller_https() {
         wal_dir: Some(dir.path().join("wal")),
         queue_capacity: Some(64),
         sweep_interval_secs: Some(1),
+        reconcile_interval_secs: None,
+        report_interval_secs: None,
         ingest_token: Some(file_secret(ingest_file)),
         ownership_file: None,
         risk: RiskPolicy::default(),

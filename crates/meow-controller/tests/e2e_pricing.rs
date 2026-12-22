@@ -80,6 +80,8 @@ fn config(dir: &Path, edge_owners: Vec<EdgeOwnerConfig>) -> ControllerConfig {
             wal_dir: Some(dir.join("wal")),
             queue_capacity: Some(64),
             sweep_interval_secs: Some(1),
+            reconcile_interval_secs: None,
+            report_interval_secs: None,
             ingest_token: None,
             ownership_file: None,
             risk: meow_billing::RiskPolicy::default(),
