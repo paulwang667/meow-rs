@@ -9,6 +9,10 @@
 //! - `health` = `GET /version` (cheap liveness probe).
 //! - `HttpConfigFetcher` (OBS-05) reads the applied config hash via
 //!   `GET /configs/hash` for control-plane drift detection.
+//! - `HttpCommandExecutor` (OBS-05) is the agent-side executor: it forwards a
+//!   command to the local kernel controller over HTTP, adding the Bearer
+//!   secret locally. The agent uses it to collect `/statistics` and
+//!   `/connections` samples for fleet metrics reporting.
 //!
 //! Transport details stay behind [`EndpointResolver`]: a resolver maps an
 //! instance id to its kernel base URL, controller secret and timeout. The
@@ -195,7 +199,7 @@ impl HttpActuator {
             Err(e) => {
                 return ApplyResult {
                     ok: false,
-                    message: format!("put /configs: {}", redact_reqwest_error(&e, ep)),
+                    message: format!("put /configs: {}", redact_reqwest_error(&e)),
                 }
             }
         };
@@ -217,7 +221,7 @@ impl HttpActuator {
             Err(e) => {
                 return ApplyResult {
                     ok: false,
-                    message: format!("post /api/config/save: {}", redact_reqwest_error(&e, ep)),
+                    message: format!("post /api/config/save: {}", redact_reqwest_error(&e)),
                 }
             }
         };
@@ -251,7 +255,7 @@ impl HttpActuator {
             },
             Err(e) => HealthProbe {
                 healthy: false,
-                detail: redact_reqwest_error(&e, ep),
+                detail: redact_reqwest_error(&e),
             },
         }
     }
@@ -417,7 +421,7 @@ impl HttpOperationActuator {
             },
             Err(e) => OpOutcome {
                 ok: false,
-                message: format!("{}: {}", action.as_str(), redact_reqwest_error(&e, ep)),
+                message: format!("{}: {}", action.as_str(), redact_reqwest_error(&e)),
             },
         }
     }
@@ -497,11 +501,77 @@ impl crate::observability::ConfigFetcher for HttpConfigFetcher {
     }
 }
 
+/// The agent-side real [`CommandExecutor`](crate::agent::CommandExecutor).
+///
+/// Unlike the control-plane actuators, this runs on the agent host: it calls
+/// meow's local `external-controller` and injects the controller secret into
+/// the outbound request only. The secret is never returned in the outcome and
+/// never appears in an error string. It is the production seam behind
+/// [`Agent::collect_metrics`](crate::agent::Agent::collect_metrics), which
+/// reads `/statistics` + `/connections` for OBS-05 fleet reporting.
+#[derive(Debug)]
+pub struct HttpCommandExecutor {
+    base_url: String,
+    client: Client,
+}
+
+impl HttpCommandExecutor {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            client: Client::builder()
+                .pool_max_idle_per_host(4)
+                .build()
+                .unwrap_or_else(|_| Client::new()),
+        }
+    }
+}
+
+impl crate::agent::CommandExecutor for HttpCommandExecutor {
+    fn execute(
+        &self,
+        req: &crate::agent::CommandRequest,
+        secret: Option<&str>,
+    ) -> crate::agent::CommandOutcome {
+        let method = req
+            .method
+            .parse::<reqwest::Method>()
+            .unwrap_or(reqwest::Method::GET);
+        let url = format!("{}{}", self.base_url, req.path);
+        let mut builder = self
+            .client
+            .request(method, url)
+            .timeout(Duration::from_secs(10));
+        if let Some(secret) = secret.filter(|s| !s.is_empty()) {
+            builder = builder.bearer_auth(secret);
+        }
+        if let Some(body) = &req.body {
+            builder = builder.json(body);
+        }
+        match builder.send() {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let body = resp.json::<Value>().ok();
+                crate::agent::CommandOutcome {
+                    status,
+                    body,
+                    error: None,
+                }
+            }
+            Err(err) => crate::agent::CommandOutcome {
+                status: 0,
+                body: None,
+                error: Some(redact_reqwest_error(&err)),
+            },
+        }
+    }
+}
+
 /// reqwest error strings can embed the full URL. Since the base URL may carry
 /// userinfo (`http://user:pass@host`), reduce the message to a stable category
 /// and never echo the secret. This keeps the log-minimization invariant
 /// (spec §10) even on transport failures.
-fn redact_reqwest_error(err: &reqwest::Error, _ep: &KernelEndpoint) -> String {
+fn redact_reqwest_error(err: &reqwest::Error) -> String {
     if err.is_timeout() {
         "request timeout".into()
     } else if err.is_connect() {

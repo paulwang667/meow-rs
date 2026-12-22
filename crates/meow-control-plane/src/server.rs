@@ -44,6 +44,8 @@ pub struct AppState {
     pub config: Arc<ConfigStore>,
     pub rollout: Arc<RolloutEngine>,
     pub operation: Arc<OperationEngine>,
+    /// Agent-mode hub. Build it with `AgentHub::with_fleet(fleet.clone())`
+    /// so accepted metrics frames land in the same aggregator as `fleet`.
     pub agent: Arc<AgentHub>,
     /// SEC-04 transport-encryption configuration store.
     pub security: Arc<SecurityStore>,

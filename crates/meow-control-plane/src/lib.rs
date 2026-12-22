@@ -15,7 +15,9 @@
 //!   and agent mTLS config with fail-closed validation; real sockets deferred.
 //! - **OBS-05**: control-plane alerting, config-drift detection and fleet
 //!   aggregation (`observability`), with real config read-back via
-//!   `GET /configs/hash` (`actuator::HttpConfigFetcher`).
+//!   `GET /configs/hash` (`actuator::HttpConfigFetcher`) and real agent metrics
+//!   from `/statistics` + `/connections` (`agent::MetricsCollector`,
+//!   `actuator::HttpCommandExecutor`).
 //!
 //! The meow kernel is unchanged; the control plane is a standalone service
 //! that talks to each instance's `external-controller` as an actuator.
@@ -33,12 +35,12 @@ pub mod server;
 pub mod tls;
 
 pub use actuator::{
-    EndpointResolver, HttpActuator, HttpConfigFetcher, HttpOperationActuator, KernelEndpoint,
-    RegistryEndpoints, StaticEndpoints, DEFAULT_KERNEL_TIMEOUT_MS,
+    EndpointResolver, HttpActuator, HttpCommandExecutor, HttpConfigFetcher, HttpOperationActuator,
+    KernelEndpoint, RegistryEndpoints, StaticEndpoints, DEFAULT_KERNEL_TIMEOUT_MS,
 };
 pub use agent::{
     duplex, Agent, AgentError, AgentHeartbeat, AgentHub, AgentLink, AgentMessage, CommandExecutor,
-    CommandOutcome, CommandRequest, CommandResponse, HelloFrame, MetricsFrame,
+    CommandOutcome, CommandRequest, CommandResponse, HelloFrame, MetricsCollector, MetricsFrame,
     RecordingCommandExecutor, TlsConfig,
 };
 pub use audit::{redact_json, AuditEntry, AuditLog, REDACTED};

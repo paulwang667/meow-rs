@@ -152,6 +152,9 @@ async fn connect_agent(f: &Fixture, id: &str) -> tokio::task::JoinHandle<()> {
             &agent_link,
             MetricsFrame {
                 ts_ms: 12345,
+                traffic_up: 100,
+                traffic_down: 200,
+                active_connections: 5,
                 statistics: json!({"upload_total": 1000}),
                 connections: json!({"active": 5}),
                 logbook: vec![json!({"event": "connected"})],
