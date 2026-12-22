@@ -25,7 +25,7 @@ P2 要解决的是「把单机可信账本升级为可多实例运营的站内�
 
 按依赖排序，每批可独立提交；上批的产出是下批的事实来源。
 
-### P2-1 跨进程计费 ingest（多 gateway 记账）— 进行中
+### P2-1 跨进程计费 ingest（多 gateway 记账）— 已完成（2026-12-22）
 
 - 问题：`set_billing_sink` 是进程级注入，只作用于链接 `meow-iroh` 的进程；分离部署的多个 gateway 无法共用 controller 的 WAL 账本。
 - 方案：
@@ -39,6 +39,11 @@ P2 要解决的是「把单机可信账本升级为可多实例运营的站内�
   - controller 停机时 finalize/release 进入 spool，恢复后自动补投，重建账本余额一致；重复投递幂等。
   - 预扣余额不足/Suspended 返回 409 并拒绝拨号；网络失败默认降级放行并告警，`fail_closed` 时拒绝。
   - 无/错 ingest token 返回 401；未配置 `ingest_token` 时路由不存在。
+- 落地记录：
+  - ingest token 由 controller 独立 `AuthStore` 承载（常量时间校验），与 SEC-03 RBAC token 完全不相交；`billing.ingest_token` 仅接受 `SecretRef`，为空在校验阶段拒绝。
+  - `RemoteBillingSink` 的 HTTP 客户端构建/释放在独立 OS 线程内完成，规避 `reqwest::blocking` 在 Tokio 上下文中的运行时限制；spool 为单个 JSON 文件原子重写，目录 0700、文件 0600，损坏时移为 `.corrupt` 后重新开始。
+  - 对账/告警：进入离线时发一次 `BillingUnavailable` 告警；重放成功记日志并压缩 spool 为 `[]`。
+  - 测试：`meow-billing` ingest API 单测；`meow-iroh` 5 项配置/spool 单测 + 4 项真实 HTTP 集成测试（结算与错误码、断线 spool 与重启重放、永久错误/上限、fail_closed 透传）+ 真实 relay e2e fail-closed 拒绝；`meow-controller` e2e 验证专用 token、WAL 结算与真实 BoringSSL HTTPS + CA 校验下的远程 sink。
 
 ### P2-2 权威 owner 归属与授权协议
 
@@ -96,10 +101,10 @@ P2 要解决的是「把单机可信账本升级为可多实例运营的站内�
 
 ## 5. 实施提交顺序
 
-1. `docs(billing): add P2 roadmap and implementation order` — 本文件。
-2. `feat(billing): add ingest API for remote gateway accounting` — ingest 路由、鉴权 trait 与单测。
-3. `feat(iroh): add remote billing sink with durable spool` — 远程 sink、fail-closed、内核环境变量装配与测试。
-4. `feat(controller): mount billing ingest with dedicated token` — 配置、路由合并与 e2e。
-5. `docs(billing): document P2-1 remote ingest deployment` — 示例配置、清单与 P2 进度勾选。
+1. [x] `docs(billing): add P2 roadmap and implementation order` — 本文件。
+2. [x] `feat(billing): add ingest API for remote gateway accounting` — ingest 路由、鉴权 trait 与单测。
+3. [x] `feat(iroh): add remote billing sink with durable spool` — 远程 sink、fail-closed、内核环境变量装配与测试。
+4. [x] `feat(controller): mount billing ingest with dedicated token` — 配置、路由合并与 e2e。
+5. [x] `docs(billing): document P2-1 remote ingest deployment` — 示例配置、清单与 P2 进度勾选。
 
 后续 P2-2~P2-6 在各自启动时补对应设计章节并更新本表进度。

@@ -97,7 +97,7 @@ Status: 汇总清单，2026-12-22
 - [x] **BILL-01 双分录账本与控制面接线**
   验收：gateway 侧 `TrafficFlow` 为唯一计费事实源；`trace_id` 幂等；整数积分守恒 `debit == credit + platform_fee`；拨号前预扣、隧道关闭按实结算；viewer 读 / operator 对账 / admin 冲正的 RBAC 与脱敏审计；Prometheus 指标；账本不可用时降级不阻塞转发（spec `meow-billing-p1.md`）。
   实现：`crates/meow-billing`（`WalLedger` 长度+CRC32 帧、`fsync`、坏尾截断重放；`Ledger` 的 reserve/capture/release/TTL sweep/冲正/对账；`api` 提供 `/api/v1/billing/accounts/{id}`、`.../entries`、`/events/{trace_id}`、`/reconcile`、`.../adjust`、`/metrics/prometheus`）。`meow-common::BillingSink` 契约下沉使数据面不依赖账本；`meow-iroh` 在 `dial_tcp` 提前生成 `trace_id` 并串接 `check_quota → reserve → audit → BillingConn`，`ChannelBillingSink` 有界队列把 WAL fsync 移出转发路径，队列满/故障只发 `BillingBackpressure`/`BillingUnavailable` 告警并降级。`meow-control-plane::actuator::HttpAuditFetcher` 从内核 `/api/iroh/audit` + `/api/iroh/alerts` 取对账事实与降级计数；`meow-controller` 按 `controller.json` 的 `billing` 段（默认关闭）装配 WAL、注入 sink、挂载路由、周期释放过期预扣。示例见 `deploy/controller/controller.json.example`，`issue-material.sh` 生成的本地配置含默认关闭的同名段。
-  **剩余（P2 及物理环境）**：多 gateway 分布式账本与跨进程 sink 注入（当前 sink 注入作用于链接 `meow-iroh` 的进程，分离部署需在每个 gateway 进程复用同一账本或改 HTTP ingest）；edge owner 静态映射接入 CP-01 registry + 明确授权协议；反作弊图谱与质量/地区定价；生产主机启用 `billing.enabled` 并配置 `wal_dir`、`edge_owners`、`grants` 后抓取 `/api/v1/billing/metrics/prometheus` 到 Prometheus/VictoriaMetrics。积分仅站内闭环，不提现、不交易。
+  **P2 进展**：P2-1 跨进程计费 ingest 已完成（spec `meow-billing-p2-plan.md`）：`meow-billing` 提供 `/api/v1/billing/ingest/{reserve,finalize,release}`（专用 ingest token，与 RBAC 分离，未配置不挂载）；`meow-iroh::RemoteBillingSink` 在独立线程同步执行 HTTP 预扣、finalize/release 失败先持久化 spool 再按间隔或重启重放（`trace_id` 幂等），`BillingSink::fail_closed` 可切拒绝拨号；`meow` 内核按 `MEOW_BILLING_ENDPOINT` / `MEOW_BILLING_TOKEN(_FILE)` / `MEOW_BILLING_CA_CERT` / `MEOW_BILLING_SPOOL` 等环境变量装配；controller 以 `billing.ingest_token`（`SecretRef`）启用 ingest；`issue-material.sh` 生成 `secrets/ingest.token`，`e2e_runtime.rs` 验证真实 BoringSSL HTTPS + CA 校验下的远程结算。**剩余（P2 与物理环境）**：P2-2 权威 owner 归属与授权协议、P2-3 反作弊与风控护栏、P2-4 质量与地区定价、P2-5 住宅 IP 真实性校验、P2-6 定时对账与运营报表；生产主机启用 `billing.enabled` 并配置 `wal_dir`、`edge_owners`、`grants`、`ingest_token` 后抓取内置指标到 Prometheus/VictoriaMetrics；分离部署的每个 gateway 需配置 `MEOW_BILLING_*` 并共享同一 controller 账本。积分仅站内闭环，不提现、不交易。
 
 ---
 
@@ -107,6 +107,6 @@ Status: 汇总清单，2026-12-22
 1. **数据面可信**：SEC-01/02 → UP-01/02/03/04 → OBS-01/02/03/04 → ROUTE-01/02 → ROUTE-03
 2. **管控面补齐**：SEC-04 → CP-01 → CP-02 → CP-03 → CP-04 → SEC-03 → OBS-05
 3. **合规收口与可观测增强**：OBS-06 → OBS-07 → OBS-08 → 全量勾验
-4. **可选商业化**（不影响代理转发上线）：BILL-01 启用 `billing.enabled` 并配置 WAL/owner/grants → 站内侧灰度对账 → P2 风控与质量定价
+4. **可选商业化**（不影响代理转发上线）：BILL-01 启用 `billing.enabled` 并配置 WAL/owner/grants/`ingest_token` → 站内侧灰度对账 → P2-1 跨进程 ingest（已完成）→ P2-2 归属与授权 → P2-3 风控 → P2-4 定价 → P2-5 IP 校验 → P2-6 运营化
 
 内部灰度可在第 1 步完成后启动；对外商业化需第 0、1、2 步全部完成（含 UP-01~04 物理真机执行与生产证书/secret 填写）；第 3 步是发布闸门。

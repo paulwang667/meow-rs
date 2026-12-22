@@ -304,6 +304,29 @@ reports the gateway's configured `relay_urls` (empty = n0 default). Note that
 this wires the **client-side** configuration entry; running an authenticated
 relay server and its WebSocket front remains a deployment task.
 
+## Remote billing (P2-1)
+
+Gateways deployed apart from the controller settle through the controller's
+`/api/v1/billing/ingest/{reserve,finalize,release}` routes with a dedicated
+ingest token. Enable the remote sink by exporting these variables before
+starting `meow` (with the `iroh` feature):
+
+| Variable | Purpose |
+|---|---|
+| `MEOW_BILLING_ENDPOINT` | controller base URL (`https://cp.example.com:9091`); unset disables the sink |
+| `MEOW_BILLING_TOKEN` / `MEOW_BILLING_TOKEN_FILE` | dedicated ingest token (file trailing newline trimmed; keep it 0600) |
+| `MEOW_BILLING_CA_CERT` | PEM CA bundle used to verify the controller certificate |
+| `MEOW_BILLING_SPOOL` | durable spool file, default `billing-spool.json` |
+| `MEOW_BILLING_TIMEOUT_MS` | per-request HTTP timeout, default `2000` |
+| `MEOW_BILLING_RETRY_INTERVAL_SECS` | spool replay interval, default `5` |
+| `MEOW_BILLING_MAX_SPOOL` | maximum spooled operations, default `20000` |
+| `MEOW_BILLING_FAIL_CLOSED` | `1`/`true` refuses dials when authorization is unavailable |
+
+`finalize`/`release` spool on transient failures and replay at-least-once
+(`trace_id` keeps settlement idempotent); `reserve` stays synchronous and
+defaults to the P1 fail-open degradation unless `MEOW_BILLING_FAIL_CLOSED`
+is set. Covered by `tests/remote_billing.rs`.
+
 ## Tests
 
 ```bash

@@ -26,6 +26,14 @@
 # Replace the root CA as well (invalidates all previously issued certs):
 #   ./issue-material.sh --out-dir /etc/meow-controller --rotate-ca --force
 #
+# Remote gateway settlement (P2-1): the billing section references
+# secrets/ingest.token. On each separately deployed gateway export before
+# starting the kernel:
+#   MEOW_BILLING_ENDPOINT=https://<server-name>:9091
+#   MEOW_BILLING_TOKEN_FILE=<out-dir>/secrets/ingest.token
+#   MEOW_BILLING_CA_CERT=<out-dir>/tls/ca.pem
+#   MEOW_BILLING_SPOOL=/var/lib/meow/billing-spool.json
+#
 # Requires: openssl (3.x), POSIX sh utilities.
 
 set -euo pipefail
@@ -54,7 +62,7 @@ while [[ $# -gt 0 ]]; do
     --force) FORCE=1; shift ;;
     --rotate-ca) ROTATE_CA=1; FORCE=1; shift ;;
     -h|--help)
-      sed -n '2,26p' "$0"
+      sed -n '2,35p' "$0"
       exit 0
       ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -151,7 +159,7 @@ openssl x509 -req -in "$OUT_DIR/agent.csr" -CA "$CA_PEM" -CAkey "$CA_KEY" \
 cat "$OUT_DIR/agent.leaf.pem" "$CA_PEM" > "$AGENT_PEM"
 
 # --- Out-of-band secrets (0600, never in JSON) -----------------------------
-for name in admin.token viewer.token "${AGENT_ID}.token" controller.token; do
+for name in admin.token viewer.token "${AGENT_ID}.token" controller.token ingest.token; do
   openssl rand -hex 32 > "$OUT_DIR/secrets/$name"
   chmod 600 "$OUT_DIR/secrets/$name"
 done
@@ -205,6 +213,7 @@ cat > "$CTRL_JSON" <<EOF
     "wal_dir": "${OUT_DIR}/billing",
     "queue_capacity": 8192,
     "sweep_interval_secs": 60,
+    "ingest_token": { "file": "$OUT_DIR/secrets/ingest.token" },
     "edge_owners": [],
     "grants": []
   }
