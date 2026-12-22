@@ -99,11 +99,17 @@ P2 要解决的是「把单机可信账本升级为可多实例运营的站内�
   - 测试：`meow-billing` `authenticity` 单测（最长前缀与 unknown、机房/代理/重复出口拒绝、人工恢复与被审 edge 隔离、条款版本/必需/可撤销及撤销压过人工恢复、域名归一化与子域匹配、未验证 edge 与 spans 迁移、快照校验与往返）与 `tests/authenticity.rs`（不可用区间释放不计分、恢复后结算）及 `tests/api.rs` 合规 API/ingest egress/角色/审计/掩码/指标；`meow-iroh` `compliance`/`pool` 黑名单单测与 `remote_authorization.rs` 远端黑名单同步、`pool.rs` 黑名单目标在计费前拒绝；`meow-controller` 新增 `e2e_authenticity.rs` 覆盖严格模式未验证不派单、机房/代理/重复出口拒绝、条款与策略生命周期、人工恢复/暂停、黑名单同步、脱敏审计、违规事件释放与指标、重启持久化 0600/重放 spans，以及非法配置/网络表/快照 fail-closed。
   - 剩余：网关侧目前只同步授权集与黑名单，出口 IP 需由外部心跳/运维按授权 edge 周期调用 egress ingest API 上报（controller 已提供接口与全链路验证）；离线 `networks.json` 需运维按 ASN/BGP 数据生成并随 IP 段变化更新。
 
-### P2-6 运营化：定时对账、报表与可观测
+### P2-6 运营化：定时对账、报表与可观测 — 已完成（2026-12-22）
 
 - 依赖：P2-1–P2-5。
 - 内容：定时 `reconcile` 将 audit 与 ledger 差异转告警；Prometheus 增加 pending/mature、风控拒绝数、ingest 失败/积压；日结报表（总分叉、平台费、top provider/consumer）；冻结/解冻周期任务；同步配置样例、runbook 与上线清单。
 - 验收：差异在周期任务内可见告警；报表可由账本重算复现；指标可被抓取。
+- 落地记录（详见 §10）：
+  - 日结报表为纯函数 `build_daily_report(day, entries)`，只由该 UTC 日的不可变分录重算，无独立状态，WAL 重放后逐字段一致；`GET /api/v1/billing/reports/daily?day=YYYY-MM-DD` 默认上一 UTC 日，非法日期 `400 invalid_report_date`。`meow-billing::report` 另提供 `utc_day_bounds`、`utc_date`、`parse_utc_date`。
+  - 控制面 `BillingRuntime::attach` 启动周期任务：`spawn_reconcile` 按 `reconcile_interval_secs`（默认 300s）对比内核 audit 与账本，差异发 `AlertKind::BillingReconcileDrift`（`kind=billing_reconcile_drift`、`/api/v1/alerts` 与 `meow_cp_alert_total` 可见）并写 `billing.reconcile` 审计，只报不自动补账；`spawn_daily_reports` 按 `report_interval_secs`（默认 3600s）对上一 UTC 日出日结，写 `billing.report.daily` 审计与 `billing daily close report` 日志。配置 `Some(0)` 启动校验拒绝。
+  - 指标可抓取：控制面 `meow_billing_pending_lots`、`meow_billing_matured_points`、`meow_billing_matured_lots`、`meow_billing_ingest_requests`、`meow_billing_ingest_failures`、`meow_billing_ingest_auth_failures`（ingest 外层中间件对 `>=400` 与 401 计数）；网关侧 `meow_billing_ingest_pending`、`meow_billing_ingest_spooled_total`、`meow_billing_ingest_delivered_total`、`meow_billing_ingest_dropped_total`、`meow_billing_ingest_errors_total`。冻结/解冻仍由既有 `spawn_sweep`（`sweep_expired` + `mature_pending`）执行，P2-6 补齐计数与观测。
+  - 同步产物：`deploy/controller/controller.json.example` 与 `issue-material.sh` 新增 `reconcile_interval_secs`/`report_interval_secs`；`docs/runbooks/billing.md`；`crates/meow-iroh/README.md` 指标段；本文件 §10 与 `launch-readiness-checklist.md` 进度。
+  - 测试：`meow-billing` `tests/reports.rs`（日结聚合/排名/解冻/WAL 重放复现、ingest 指标计数）与 `tests/api.rs`（日报端点、日期校验、Prometheus 指标）；`meow-iroh` `observability` 指标抓取断言；`meow-controller` `tests/e2e_operations.rs`（真实内核 audit 驱动周期漂移告警与审计、日结任务与端点复现、指标随解冻/ingest 变化、零周期配置拒绝）。
 
 ## 4. P2-1 技术落点
 
@@ -193,7 +199,12 @@ P2-5（2026-12-22）：
 21. [x] `feat(controller): persist authenticity policy and gate dispatch on edge eligibility` — authenticity 持久化、controller 装配、授权过滤与 e2e。
 22. [x] `docs(billing): document P2-5 authenticity and compliance deployment` — 示例配置、签发脚本、清单、README 与进度勾选。
 
-后续 P2-6 在启动时补对应设计章节并更新本表进度。
+P2-6（2026-12-22）：
+
+23. [x] `feat(billing): add daily close reports and operations metrics` — `report.rs` 纯函数日结与日期工具、账本 `daily_report`/`matured_*` 计数/ingest 指标、日报 API 与 Prometheus 指标、单测与 API 测试。
+24. [x] `feat(iroh): expose remote ingest backlog and failure metrics` — 远程 sink 全局计数与 `meow_billing_ingest_*` 指标。
+25. [x] `feat(controller): schedule periodic reconcile alerts and daily reports` — `AlertKind::BillingReconcileDrift`、`reconcile_interval_secs`/`report_interval_secs`、周期对账告警与日结任务、e2e 配置补齐与 `e2e_operations.rs`。
+26. [x] `docs(billing): document P2-6 operations, runbook and metrics` — 本文件 §10、runbook、配置样例、签发脚本、README 与上线清单进度。
 
 ## 7. P2-3 技术落点
 
@@ -278,3 +289,30 @@ P2-5（2026-12-22）：
 - `meow-iroh::compliance`：进程级 `blocked_domains`（`None` 关闭，`Some(set)` 启用；条目归一化）；`RemoteBillingSink` 授权轮询解析 `blocked_domains` 并安装，轮询失败保留上次集合；`ResidentialPoolGroup::dial_tcp` 在生成 `trace_id` 后、quota/reserve 前检查 `is_target_blocked(host)`，命中时写 `DialOutcome::Blocked` 审计并返回 `MeowError::Proxy`，不冻结积分。
 - Controller：`billing.authenticity`（`require_verification`、`terms_version`、`blocked_domains`、`network_table_file`）与 `billing.authenticity_file`（默认 `wal_dir/authenticity.json`）；`validate()` 归一化校验配置。`ControllerAuthenticityControl` 在 0700 目录/0600 文件下原子持久化（临时文件+fsync+rename+父目录 fsync），写失败 `restore` 回滚后返回 `Storage`；每次提交与启动时 `sync_all`：同步进程内网关授权集/黑名单并把所有已记录及已绑定 edge 的 `ineligible_spans` 写入账本。`build()` 打开账本后先加载网络表与真实性快照，seed 归属后执行首次同步。`issue-material.sh` 生成默认空 `networks.json` 占位（空表 fail-closed），示例配置给出 `authenticity_file` 与 `authenticity`。
 - 运维边界：`networks.json` 由 ASN/BGP 离线数据生成并由运维按 CIDR 变更更新；出口 IP 由网关心跳/外部探针携带 `egress_ip` 调 ingest egress API 上报（`RemoteBillingSink` 当前不自动上报，仅同步授权集与黑名单）；误判经 admin `review` 恢复/暂停并留脱敏历史与审计。
+
+## 10. P2-6 技术落点
+
+### 10.1 日结报表与运营指标（`crates/meow-billing`）
+
+- `report.rs`（`pub mod report`）：`utc_day_bounds(day) -> (u64, u64)`（`DAY_MS = 86_400_000`，半开区间 `[start_ts_ms, end_ts_ms)`）；`utc_day(ts_ms)`、`utc_date(day) -> "YYYY-MM-DD"`（proleptic Gregorian）；`parse_utc_date("YYYY-MM-DD") -> Option<u64>` 严格校验长度、连字符、数字、年月日范围与闰年，拒绝 1970 之前与带时间后缀的输入。
+- `build_daily_report(day, entries) -> DailyReport` 为纯函数：只统计 `ts_ms ∈ [start, end)` 的不可变分录，无独立状态，重启后由 WAL 重放必然复现同一结果。聚合规则：`EntryKind::Capture` 计入 `total_debits += |amount|` 与 `top_consumers`（按 `account_id` 汇总积分与事件数，`event_id` 计入 `settled_events` 去重集合）；`Credit` 计入 `total_credits += amount`，`provider:` 前缀账号计入 `top_providers`；`PlatformFee` 计入 `platform_fees`；`Mature` 计入 `matured_points`/`matured_lots`；`Reservation|Release|Reversal` 不计入报表。
+- `DailyReport { day, date, start_ts_ms, end_ts_ms, settled_events, total_debits, total_credits, platform_fees, matured_points, matured_lots, balanced, top_providers, top_consumers }`（`serde(deny_unknown_fields)`）；`ReportRank { account_id, points, events }`；`top_*` 截断到 `REPORT_TOP_N = 10`，按 `points` 降序、同分 `account_id` 升序；`balanced = total_debits == total_credits + platform_fees`。
+- 账本：`LedgerCounters` 增加 `matured_lots`、`matured_points`（由 `Mature` 分录在重放/追加时累加，新增后默认 0，兼容旧 WAL）；`Ledger::daily_report(day)` 持锁取分录副本后调用纯函数，`daily_report_at(ts_ms)` 按 `utc_day(ts_ms)` 取日。新增 `IngestMetrics { requests, failures, auth_failures }`、`Ledger::record_ingest_status(status: u16)`（每次调用 `requests + 1`；`>= 400` 计 `failures`；`== 401` 额外计 `auth_failures`）与 `ingest_metrics()`。
+- API（`api.rs`）：`GET /api/v1/billing/reports/daily?day=YYYY-MM-DD`（viewer）返回 `DailyReport`；省略 `day` 默认上一 UTC 日（`utc_day(now_ms()).saturating_sub(1)`）；非法日期 `400 {"error":"invalid_report_date"}`。ingest 路由外层挂 `ingest_metrics_middleware`，对全部响应（含 401 与 400/409/429/500）调用 `record_ingest_status`。Prometheus 新增 gauge `meow_billing_pending_lots`、`meow_billing_matured_points`、`meow_billing_matured_lots`、`meow_billing_ingest_requests`、`meow_billing_ingest_failures`、`meow_billing_ingest_auth_failures`（原有 `meow_billing_pending_points`、`meow_billing_risk_rejections`、`meow_billing_compliance_rejections` 保持不变）。
+- 模型：`ReconcileDiff::is_clean()` 判定 `missing`/`extra`/`bytes_mismatch` 均为空。
+
+### 10.2 定时对账、日结任务与告警（`crates/meow-controller`、`crates/meow-control-plane`）
+
+- `AlertKind::BillingReconcileDrift { missing, extra, bytes_mismatch }`，`metric_name() = "billing_reconcile_drift"`，经 `GET /api/v1/alerts` 与 `meow_cp_alert_total{kind="billing_reconcile_drift"}` 可见。
+- 配置 `billing.reconcile_interval_secs`（默认 300s，`reconcile_interval()`）与 `billing.report_interval_secs`（默认 3600s，`report_interval()`），`validate()` 拒绝 `Some(0)`（`billing.reconcile_interval_secs must be positive` / `billing.report_interval_secs must be positive`）。
+- `BillingRuntime` 持有 `audit_source`、`audit`、`alerts` 与两个间隔；`attach()` 在既有 `spawn_sweep`（过期预扣释放 + `mature_pending` 冻结/解冻任务）之外启动 `spawn_reconcile` 与 `spawn_daily_reports`，均用 `tokio::time::interval` + `MissedTickBehavior::Skip` 并通过 `watch` 停机。
+  - `spawn_reconcile`：`spawn_blocking` 取内核 audit 快照（失败 `warn` 并跳过本轮），再对账本执行 `reconcile(&traces)`；`diff.is_clean()` 只记 debug 日志；有漂移时 `warn` 日志 + `alerts.emit(now, Severity::Warning, BillingReconcileDrift { missing, extra, bytes_mismatch })` + 审计 `actor="billing-reconciler"`、`action="billing.reconcile"`、`result="drift"`、`diff={expected, missing, extra, bytes_mismatch}`。只报警不自动补账，需 admin 经 `adjust` 冲正。
+  - `spawn_daily_reports`：每次 tick 计算上一 UTC 日，内存 `last_day` 去重（进程重启后当天可能重发一次，报表由账本重算结果一致）；计算 `ledger.daily_report(day)`，输出 `tracing::info!("billing daily close report")` 并审计 `actor="billing-reporter"`、`action="billing.report.daily"`、`target=utc_date(day)`、`result="ok"`、`diff` 含报表全部汇总字段与 top 列表。
+- Controller e2e 既有 6 个文件（`e2e_{authenticity,billing,ownership,pricing,risk,runtime}.rs`）仅为 `BillingConfig` 字面量补齐两个 `None` 字段；新增 `tests/e2e_operations.rs`。
+
+### 10.3 数据面指标与运维产物（`crates/meow-iroh`、`docs`、`deploy`）
+
+- `remote_billing.rs`：远程 sink 计数器以进程级 `OnceLock<Arc<Counters>>` 暴露，`pub fn global_stats() -> Option<RemoteBillingStats>`（`lib.rs` 重导出为 `remote_billing_stats`）；`install_from_env()` 成功装配后登记。`observability::prometheus_text()` 追加 `meow_billing_ingest_pending`（gauge，spool 待投递数）、`meow_billing_ingest_spooled_total`、`meow_billing_ingest_delivered_total`、`meow_billing_ingest_dropped_total`、`meow_billing_ingest_errors_total`（counter）；未装配远程 sink 时全部为 0。
+- `docs/runbooks/billing.md`：配置表、控制面/网关指标与建议告警、周期对账与 `billing_reconcile_drift` 处置（只报不自动补账、admin `adjust`）、日结任务与报表端点字段/恒等式、冻结解冻任务、常见故障处置、数据保留与安全。
+- `deploy/controller/controller.json.example` 与 `deploy/controller/issue-material.sh` 生成配置补充 `reconcile_interval_secs: 300`、`report_interval_secs: 3600`；`crates/meow-iroh/README.md` 记录 `meow_billing_ingest_*` 指标。
+- 运维注意：报表按 UTC 日聚合，`?day=` 只接受 `YYYY-MM-DD`（UTC）；网关侧 `meow_billing_ingest_*` 需从各 gateway 内核 `/api/iroh/metrics/prometheus` 抓取（与控制面 `/api/v1/billing/metrics/prometheus` 分开）；对账间隔不宜短于内核 audit 快照刷新周期。

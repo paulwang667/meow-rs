@@ -63,6 +63,17 @@
 # or unmatched prefixes classify as unknown (fail-closed). Set
 # require_verification=false only for legacy deployments.
 #
+# Operations (P2-6): billing.reconcile_interval_secs (default 300) runs a
+# periodic audit-vs-ledger reconcile; differences raise a
+# billing_reconcile_drift alert on GET /api/v1/alerts and a drift audit record
+# (report-only, never auto-adjusted). billing.report_interval_secs (default
+# 3600) emits the previous UTC day's deterministic daily report once per day
+# (audit billing.report.daily); fetch it on demand from
+# GET /api/v1/billing/reports/daily?day=YYYY-MM-DD. Scrape
+# /api/v1/billing/metrics/prometheus for pending/mature, risk/compliance
+# rejections and ingest failures; gateway /api/iroh/metrics/prometheus exposes
+# spool backlog and ingest error counters. See docs/runbooks/billing.md.
+#
 # Requires: openssl (3.x), POSIX sh utilities.
 
 set -euo pipefail
@@ -91,7 +102,7 @@ while [[ $# -gt 0 ]]; do
     --force) FORCE=1; shift ;;
     --rotate-ca) ROTATE_CA=1; FORCE=1; shift ;;
     -h|--help)
-      sed -n '2,66p' "$0"
+      sed -n '2,77p' "$0"
       exit 0
       ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -251,6 +262,8 @@ cat > "$CTRL_JSON" <<EOF
     "wal_dir": "${OUT_DIR}/billing",
     "queue_capacity": 8192,
     "sweep_interval_secs": 60,
+    "reconcile_interval_secs": 300,
+    "report_interval_secs": 3600,
     "ingest_token": { "file": "$OUT_DIR/secrets/ingest.token" },
     "ownership_file": "$OUT_DIR/billing/ownership.json",
     "identities_file": "$OUT_DIR/billing/identities.json",

@@ -1,0 +1,111 @@
+# 站内积分计费运维手册（P2 收口）
+
+适用范围：`meow-controller` 的 `billing` 段与 `meow` 内核的远程计费 sink（`MEOW_BILLING_*`）。积分仅站内闭环，不提现、不交易；P2 不涉及现金结算。
+
+相关文档：
+
+- 设计：`docs/specs/meow-billing-p1.md`、`docs/specs/meow-billing-p2-plan.md`（§4–§10 技术落点）
+- 上线清单：`docs/specs/launch-readiness-checklist.md`（BILL-01）
+- 部署样例：`deploy/controller/controller.json.example`、`deploy/controller/issue-material.sh`
+
+## 1. 关键配置
+
+`controller.json` 的 `billing` 段（默认 `enabled: false`）：
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `wal_dir` | `billing` | WAL 与状态文件目录（0700/0600） |
+| `sweep_interval_secs` | `60` | 过期预扣释放 + pending→mature 解冻周期 |
+| `reconcile_interval_secs` | `300` | 周期对账：audit vs ledger 差异告警（P2-6） |
+| `report_interval_secs` | `3600` | 日结报表任务检查周期；每个 UTC 日只发布一次（P2-6） |
+| `ingest_token` | 必填才能启用 ingest | 专用网关 ingest Bearer token（`SecretRef`，与 RBAC 分离） |
+| `ownership_file` / `identities_file` / `rates_file` / `authenticity_file` | `wal_dir/*.json` | 归属、身份图谱、费率表、合规状态持久化（0600） |
+| `authenticity` | `require_verification: true` | 离线网络表 `network_table_file`、条款版本、目标域名黑名单 |
+| `risk` | 默认整数限额 | 信任冻结期 `trust_freeze_ms`（默认 24h）、日计分/预扣上限等 |
+
+`reconcile_interval_secs` / `report_interval_secs` 为 `0` 会在配置校验阶段拒绝。旧部署可设 `authenticity.require_verification = false` 保持 P1 行为。
+
+## 2. 指标抓取
+
+### 2.1 控制面账本指标
+
+`GET /api/v1/billing/metrics/prometheus`（viewer token，`text/plain; version=0.0.4`）：
+
+| 指标 | 类型 | 含义 |
+|---|---|---|
+| `meow_billing_total_debits` / `meow_billing_total_credits` / `meow_billing_platform_fees` | counter | 累计扣分 / 供给分 / 平台费 |
+| `meow_billing_settled_events` / `meow_billing_entries` | counter | 已结算事件 / 分录数 |
+| `meow_billing_open_reservations` | gauge | 未结预扣 |
+| `meow_billing_pending_points` / `meow_billing_pending_lots` | gauge | 信任冻结中的供给分及 lot 数（P2-3/P2-6） |
+| `meow_billing_matured_points` / `meow_billing_matured_lots` | counter | 已解冻供给分 / lot 数（P2-6） |
+| `meow_billing_risk_rejections` | counter | 风控拒绝/释放次数 |
+| `meow_billing_compliance_rejections` | counter | 不合规 edge 释放预扣次数 |
+| `meow_billing_ingest_requests` / `meow_billing_ingest_failures` / `meow_billing_ingest_auth_failures` | counter | 网关 ingest 请求 / 非 2xx / 401 次数（P2-6） |
+| `meow_billing_dropped_events` / `meow_billing_sink_errors` | counter | 数据面队列丢弃 / sink 故障降级（来自内核 `/api/iroh/alerts`） |
+| `meow_billing_rate_version` / `meow_billing_rate_info` | gauge | 当前生效费率卡 |
+
+### 2.2 网关侧 ingest 积压与失败
+
+`GET /api/iroh/metrics/prometheus`（内核 API，沿用其 Bearer/来源策略）：
+
+| 指标 | 类型 | 含义 |
+|---|---|---|
+| `meow_billing_ingest_pending` | gauge | 本地 spool 中待重放的操作数（ingest 积压） |
+| `meow_billing_ingest_spooled_total` | counter | 因瞬态失败写入 spool 的累计次数 |
+| `meow_billing_ingest_delivered_total` | counter | 直接或重放成功投递的累计次数 |
+| `meow_billing_ingest_dropped_total` | counter | 永久拒绝（如 409/422）被丢弃的操作数 |
+| `meow_billing_ingest_errors_total` | counter | spool 写入失败或溢出拒绝次数 |
+
+建议告警：
+
+- `meow_billing_ingest_pending > 100` 持续 5 分钟，或 `rate(meow_billing_ingest_errors_total[5m]) > 0`：controller 不可达 / ingest token 或 TLS 故障。
+- `meow_billing_ingest_auth_failures` 持续增长：token 轮换不一致或未授权探测。
+- `meow_billing_pending_points` 长期不降且 `meow_billing_matured_points` 不增：检查 `sweep_interval_secs` 与账本锁/写盘错误（日志关键字 `billing sweep/maturity`）。
+
+## 3. 周期对账与漂移告警
+
+- 调度：controller 启动后按 `reconcile_interval_secs` 调度（默认 5 分钟）。对账事实源为 `HttpAuditFetcher` 从各 `kernel_endpoints` 的 `GET /api/iroh/audit` + `/api/iroh/alerts` 抓取的成功且 ≥4 KiB 的 trace（`edge` 自报统计不参与）。
+- 差异产生时：
+  - `GET /api/v1/alerts`（viewer+）新增 `{"kind":"billing_reconcile_drift","missing":N,"extra":N,"bytes_mismatch":N}`（severity `warning`），同时写入日志 `billing reconcile drift detected`；
+  - 审计动作 `billing.reconcile`，`actor=billing-reconciler`，`result=drift`，diff 仅含 expected/missing/extra/bytes_mismatch 计数；
+  - **只报不自动补账**。手动排查使用 `GET /api/v1/billing/reconcile`（operator）查看完整差异列表，确认后由 admin 通过 `POST /api/v1/billing/accounts/{id}/adjust`（必填 reason）写反向冲正；调整写入 `Reversal` 分录并进入审计。
+- 审计源不可达或抓取失败不会伪造差异：日志记录 `billing reconcile audit source unavailable`，周期任务跳过本轮。
+- 排查顺序：
+  1. 检查 `GET /api/v1/billing/reconcile` 的 `missing` / `extra` / `bytes_mismatch`。
+  2. 用 `GET /api/v1/billing/events/{trace_id}` 核对已结算分录；`missing` 常见原因：settlement 队列丢弃（`meow_billing_dropped_events`）、controller 停机期间 gateway spool 尚未重放、时钟/字节事实不一致。
+  3. 检查网关 `/api/iroh/metrics/prometheus` 的 `meow_billing_ingest_pending` 与 gateway 日志 `billing event spooled while controller is offline`。
+  4. `extra` 通常是内核审计 ring 已淘汰旧 trace 或 audit 尚未落盘；确认非真实多记后再决定是否冲正。
+
+## 4. 日结报表
+
+- 周期任务：按 `report_interval_secs` 检查，每个 UTC 日对**上一个 UTC 日**生成一次报表，写日志 `billing daily close report` 并追加审计 `billing.report.daily`（`actor=billing-reporter`，`target=YYYY-MM-DD`，diff 含总量与 top 列表）。进程重启后内存去重状态清空，可能为同一日再发一次审计。
+- 按需查询：`GET /api/v1/billing/reports/daily?day=YYYY-MM-DD`（viewer），省略 `day` 默认为上一个 UTC 日；非法日期返回 `400 {"error":"invalid_report_date"}`。
+- 字段：`day`（UTC 天数）、`date`、`start_ts_ms`/`end_ts_ms`、`settled_events`、`total_debits`、`total_credits`、`platform_fees`（总分叉：扣分 = 供给分 + 平台费）、`matured_points`/`matured_lots`、`balanced`、`top_providers`、`top_consumers`（按积分降序、同分按 account_id 升序，最多 10 条）。
+- 报表完全由该 UTC 日 `[start, end)` 内的不可变分录按 `ts_ms` 聚合（`Capture` → 扣分、`Credit` → 供给分、`PlatformFee` → 平台费、`Mature` → 解冻），无独立报表状态。重启 WAL 重放后调用同一接口得到逐字节相同的 JSON，可用于审计复核或对账复算。
+- 核对恒等式：`total_debits == total_credits + platform_fees` 时 `balanced=true`；出现 `false` 说明存在异常分录，应按 §3 排查。
+
+## 5. 冻结 / 解冻周期任务
+
+- 与对账/报表任务同属 controller 的周期任务；`spawn_sweep` 每 `sweep_interval_secs` 执行：
+  - `sweep_expired`：释放超过 TTL（`RESERVATION_TTL_MS`）仍未结算的预扣；
+  - `mature_pending`：将到期的 pending 供给分写 `Mature` 分录转入可消费余额。
+- 观测：`meow_billing_pending_points` / `meow_billing_pending_lots` 下降，`meow_billing_matured_points` / `meow_billing_matured_lots` 上升；日志 `matured pending provider credits`。
+- 信任冻结期由 `billing.risk.trust_freeze_ms` 控制（默认 86400000；测试/灰度可调小，设为 0 关闭冻结）。新账户/新 edge 的 `Credit` 记 `pending`，`available = balance - hold - pending`；负向 `Reversal` 可扣回 pending（详见 P2 plan §7）。
+
+## 6. 常见故障处置
+
+| 现象 | 检查 | 处理 |
+|---|---|---|
+| `billing_reconcile_drift` 告警 | `GET /api/v1/billing/reconcile`、审计 `billing.reconcile`、网关 `/api/iroh/audit` 与 spool 指标 | 确认差异明细；spool 积压等待重放；确认多记/漏记后 admin `adjust` 冲正，不改自动对账为自动补账 |
+| ingest 401 增长 | controller `billing.ingest_token` 与网关 `MEOW_BILLING_TOKEN(_FILE)` 是否同步轮换 | 更新 token 文件（0600）并重启相应进程；旧 token 立即失效 |
+| `meow_billing_ingest_pending` 持续高 | controller 进程/HTTPS 端口、CA 证书、`meow_billing_ingest_failures`、网关日志 | 恢复 controller 可达性；sink 会按 `MEOW_BILLING_RETRY_INTERVAL_SECS` 重放，`trace_id` 保证幂等；spool 满会拒绝并告警 |
+| 报表总量为 0 | `day` 时区是否为 UTC；事件 `end_ts_ms` 是否落在该日；`settled_events` | 用 UTC 日期重查；确认事件已完成结算而非仅预扣 |
+| pending 未解冻 | `sweep_interval_secs`、`trust_freeze_ms`、账本写日志 | 检查 controller 日志 `billing sweep/maturity failed`；WAL 可写后重启进程会重放 pending lot 并继续周期解冻 |
+| 风控/合规拒绝升高 | `meow_billing_risk_rejections`、`meow_billing_compliance_rejections`、合规历史与审计 `billing.compliance.*` | 按 P2 plan §7/§9 核查限额、身份图谱、edge 资格；误判由 admin `review` 恢复并留脱敏审计 |
+
+## 7. 数据保留与安全
+
+- 审计、合规历史和报表接口均不返回原始凭证、token 或完整出口 IP；日志禁止输出 secret。
+- 状态文件（`ownership.json`、`identities.json`、`rates.json`、`authenticity.json`）为 0600 原子重写；损坏或版本不符时启动 fail-closed，修复前不会带病对外服务。
+- 报表与 top 列表含账号 id（`provider:{owner}` / `consumer:{credential_hash}`），仅供管控面 viewer+ 查看；对外分享前请脱敏。
+- 长期指标留存：由 Prometheus/VictoriaMetrics 抓取上述两个端点；本进程仅保留有界内存/累计计数。

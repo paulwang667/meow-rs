@@ -368,6 +368,17 @@ the address offline and returns the masked eligibility view. Ineligible edges
 disappear from the authorized poll response and settlement releases their holds
 as `compliance:ineligible`. See `docs/specs/meow-billing-p2-plan.md` §9.
 
+**Operations metrics (P2-6).** `GET /api/iroh/metrics/prometheus` also exposes
+the remote sink's ingest backlog and failure counters:
+`meow_billing_ingest_pending` (spooled operations awaiting replay),
+`meow_billing_ingest_spooled_total`, `meow_billing_ingest_delivered_total`,
+`meow_billing_ingest_dropped_total` and `meow_billing_ingest_errors_total`.
+All are zero when remote billing is not installed. Controller-side pending /
+mature, risk/compliance rejections and ingest HTTP failures are on
+`GET /api/v1/billing/metrics/prometheus`; periodic reconcile drift alerts and
+daily reports are described in `docs/runbooks/billing.md` and
+`docs/specs/meow-billing-p2-plan.md` §10.
+
 ## Tests
 
 ```bash
