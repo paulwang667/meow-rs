@@ -34,6 +34,11 @@ parking_lot = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
+# UP-01~04 real-relay acceptance harness: spawn an in-process iroh-relay
+# server (real TLS/QUIC handshake) and force edge↔gateway traffic over the
+# relay path. `test-utils` also exposes the access-control hook used by UP-02.
+iroh = { workspace = true, features = ["test-utils"] }
+iroh-relay = { version = "=1.7.0", default-features = false, features = ["server", "test-utils", "tls-ring"] }
 
 [lints]
 workspace = true
