@@ -328,9 +328,19 @@ cargo test -p meow-iroh
   reloads, reconnect under the same id after kick, N-edge × M-flow concurrency
   with no cross-talk/leak, and breaker open→half-open→closed recovery. Also
   asserts the OBS-04 relay-ratio window is fed from the live iroh link type.
+- `tests/e2e_realnode_relay.rs` — UP-01~04: the same invariants over a REAL
+  in-process iroh-relay server (real TLS/QUIC/real relay transport). Edge↔gateway
+  dials use a relay-only `EndpointAddr`; UP-04 additionally removes both ends'
+  IP transports so a direct path is impossible (modelling a NAT-ed home PC),
+  and asserts the live relay-ratio window is predominantly relay. UP-02 injects
+  an access-control policy and proves an un-admitted EndpointId is denied at
+  the relay. UP-03 covers `wss://` config acceptance and the relay handshake.
 
-All are fully offline: relay-disabled endpoints over loopback UDP, a local
-echo server as the target, and injected static probe values.
+`e2e_realnode_readiness.rs` is fully offline (relay-disabled endpoints over
+loopback UDP, local echo target, injected probe values). `e2e_realnode_relay.rs`
+is **not** mocked: it spawns a real relay and exercises the real relay path;
+only the physical two-home / public-relay / UDP-443-block / long-soak form is
+left to `deploy/iroh-relay/verify-realnode.sh`.
 
 The REST views are covered in `meow-api` with the feature enabled:
 
@@ -352,10 +362,12 @@ cargo test -p meow-api --features iroh --lib iroh::tests
   sticky (ROUTE-02), read + write REST endpoints (ROUTE-01), auditing/metering,
   drift/duplicate-exit detection, alert log, and relay/wss configuration
   entries (UP-02/03). The authenticated relay + wss deployment templates and
-  the real-node runbook live in `deploy/iroh-relay/`; offline models of the
-  real-node checks are in `tests/e2e_realnode_readiness.rs`. Still pending:
-  actually deploying relays in ≥2 regions and running the PC/soak checks —
-  see `docs/specs/launch-readiness-checklist.md`.
+  the real-node runbook live in `deploy/iroh-relay/`. Real-relay acceptance
+  runs over an in-process iroh-relay server in `tests/e2e_realnode_relay.rs`
+  (UP-01~04); offline models are in `tests/e2e_realnode_readiness.rs`. Still
+  pending: actually deploying relays in ≥2 regions and running the physical
+  PC / UDP-443-block / hour-long-soak checks — see
+  `docs/specs/launch-readiness-checklist.md`.
 - **Allow-list semantics**: the admission set is process-global and grows as
   configs are parsed; a config reload that removes an edge does not evict its
   id from the in-memory list (restart the gateway to shrink it). Repeated ids

@@ -15,16 +15,16 @@ Status: 汇总清单，2026-12-21
 
 - [ ] **UP-01 真实住宅 PC 真机验证**
   验收：≥2 台不同家庭的住宅 PC 跑 `meow iroh-edge`，gateway 配置其完整 EndpointId；curl 经 SOCKS5 的出口 IP == edge 本机 egress 探测 IP；覆盖重启后 id 稳定、断线重连、无需端口转发。当前只有模拟 edge + N0 relay 验证。
-  代码侧就绪：`tests/e2e_realnode_readiness.rs`（出口 IP==egress 探测、id 跨重启稳定、kick 后同 id 重连）；真机运行手册 `deploy/iroh-relay/verify-realnode.sh`。**剩余**：在 ≥2 台家庭 PC 上实际执行。
+  代码侧就绪：`tests/e2e_realnode_readiness.rs`（离线模型）+ `tests/e2e_realnode_relay.rs`（**真实 relay 路径**：真实 TLS/QUIC 中继 + relay-only 地址，出口 IP==egress 探测、id 跨重启稳定、kick 后同 id 重连均经 relay 验证）；真机运行手册 `deploy/iroh-relay/verify-realnode.sh`（已扩展覆盖 UP-01~04）。**剩余**：在 ≥2 台家庭 PC 上实际执行物理脚本。
 - [ ] **UP-02 自建认证 relay（≥2 区域）**
   验收：独立部署 `iroh-relay`，TLS/ACME，认证只允许白名单 EndpointId；关闭公网 n0 relay 后 edge 仍能注册并承载流量（spec §4/§11）。
-  进展：客户端配置入口已实现（`relay-urls:` / `MEOW_IROH_RELAY_URLS` / `--relay-url`，非空即切 `RelayMode::custom`，不含 n0 默认舰队）。部署产物：`deploy/iroh-relay/relay.toml.example` + `relay-eu-west.toml.example`（LetsEncrypt、`access.allowlist` 仅放行 gateway+edge id、QUIC 地址发现、relay v3）。**剩余**：≥2 区域实际部署 + 断网验证。
+  进展：客户端配置入口已实现（`relay-urls:` / `MEOW_IROH_RELAY_URLS` / `--relay-url`，非空即切 `RelayMode::custom`，不含 n0 默认舰队）。部署产物：`deploy/iroh-relay/relay.toml.example` + `relay-eu-west.toml.example`（LetsEncrypt、`access.allowlist` 仅放行 gateway+edge id、QUIC 地址发现、relay v3）。`tests/e2e_realnode_relay.rs` 用真实 iroh-relay server + 注入 `AccessControl` 白名单验证：允许的 EndpointId 经 relay 连通、未授权的被 relay 拒绝。**剩余**：≥2 区域实际部署 + 断网验证。
 - [ ] **UP-03 wss 回退**
   验收：在 UDP 443 被阻断的网络下，edge 仍能经 wss 连上 gateway 并跑通一条 SOCKS5 流量（spec §4/§11）。
-  进展：`wss://` URL 已被配置入口接受；iroh 将 `wss` 映射为 TCP 443 上的 WebSocket-over-TLS，复用 UP-02 的 relay。部署产物：`deploy/iroh-relay/wss-fallback.conf.example`（配置 + nftables UDP/443 阻断步骤）。**剩余**：真机阻断验证。
+  进展：`wss://` URL 已被配置入口接受；iroh 将 `wss` 映射为 TCP 443 上的 WebSocket-over-TLS，复用 UP-02 的 relay。部署产物：`deploy/iroh-relay/wss-fallback.conf.example`（配置 + nftables UDP/443 阻断步骤）。`tests/e2e_realnode_relay.rs` 覆盖 wss 配置解析 + 真实 relay 握手；`verify-realnode.sh` 在配置 wss URL 时验证 SOCKS5 流量仍通。**剩余**：真机 UDP/443 阻断验证。
 - [ ] **UP-04 长稳与并发验证**
   验收：N edge × M 并发连接持续运行，无连接泄漏、无串线、出口 IP 与目标一致；覆盖 circuit open/half-open 恢复期。
-  代码侧就绪：`e2e_realnode_readiness.rs` 覆盖 3×8 并发无串线/无泄漏、熔断 open→half-open→closed 恢复；OBS-04 relay 比例改为从 iroh 真实选中路径采样（此前为注入式）。**剩余**：真机小时级 soak（长时泄漏观察）。
+  代码侧就绪：`e2e_realnode_readiness.rs` 覆盖 3×8 并发无串线/无泄漏、熔断 open→half-open→closed 恢复；`e2e_realnode_relay.rs` 在**真实 relay 路径**上重跑 3×8 并发（两端移除 IP 传输模拟 NAT，强制全部走 relay），并从 iroh 真实选中路径采样确认 relay 比例以 relay 为主（≥0.8）；OBS-04 relay 比例从 iroh 真实选中路径采样（此前为注入式）。`verify-realnode.sh` 已加入并发 SOCKS5 流 + 可选小时级 soak（`SOAK_SECS=3600`）。**剩余**：真机小时级 soak（长时泄漏观察）。
 
 ## 二、安全、准入与身份
 
