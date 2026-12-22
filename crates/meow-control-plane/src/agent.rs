@@ -277,6 +277,15 @@ impl AgentLink {
     pub fn sender(&self) -> mpsc::UnboundedSender<AgentMessage> {
         self.tx.clone()
     }
+
+    /// Build a link from a concrete transport's message channels. Used by a
+    /// framed TLS stream to implement `AgentLink` over a real socket.
+    pub fn from_channels(
+        tx: mpsc::UnboundedSender<AgentMessage>,
+        rx: mpsc::UnboundedReceiver<AgentMessage>,
+    ) -> Self {
+        Self { tx, rx }
+    }
 }
 
 /// Create an in-process linked pair `(agent_side, hub_side)`.
@@ -446,6 +455,17 @@ impl Agent {
         link: &AgentLink,
         ts_ms: u64,
     ) -> Result<Option<MetricsFrame>, AgentError> {
+        let Some(frame) = self.sample_metrics(ts_ms) else {
+            return Ok(None);
+        };
+        self.metrics(link, frame.clone())?;
+        Ok(Some(frame))
+    }
+
+    /// Collect one real metrics sample without sending it on a link. A
+    /// long-lived daemon calls this on a blocking worker and sends the frame
+    /// through its own channel, so the link stays free for command responses.
+    pub fn sample_metrics(&self, ts_ms: u64) -> Option<MetricsFrame> {
         let secret = self.secret.as_deref();
         let stats_req = CommandRequest {
             request_id: self.metric_seq.fetch_add(1, Ordering::Relaxed),
@@ -455,11 +475,9 @@ impl Agent {
         };
         let stats = self.executor.execute(&stats_req, secret);
         if stats.status < 200 || stats.status >= 300 {
-            return Ok(None);
+            return None;
         }
-        let Some(statistics) = stats.body else {
-            return Ok(None);
-        };
+        let statistics = stats.body?;
 
         let conn_req = CommandRequest {
             request_id: self.metric_seq.fetch_add(1, Ordering::Relaxed),
@@ -474,21 +492,29 @@ impl Agent {
             Value::Null
         };
 
-        let Some(frame) = self.collector.sample(ts_ms, &statistics, &connections) else {
-            return Ok(None);
-        };
-        self.metrics(link, frame.clone())?;
-        Ok(Some(frame))
+        self.collector.sample(ts_ms, &statistics, &connections)
     }
 
     /// Serve inbound commands until the link closes. Each command is executed
-    /// locally with the secret and answered on the same connection.
+    /// locally with the secret and answered on the same connection. The real
+    /// executor uses `reqwest::blocking`, so it runs on a blocking worker to
+    /// keep the async agent loop responsive.
     pub async fn serve(&self, link: &mut AgentLink) -> Result<(), AgentError> {
         while let Some(msg) = link.recv().await {
             if let AgentMessage::CommandReq(req) = msg {
-                let outcome = self.executor.execute(&req, self.secret.as_deref());
+                let request_id = req.request_id;
+                let executor = Arc::clone(&self.executor);
+                let secret = self.secret.clone();
+                let outcome =
+                    tokio::task::spawn_blocking(move || executor.execute(&req, secret.as_deref()))
+                        .await
+                        .unwrap_or(CommandOutcome {
+                            status: 502,
+                            body: None,
+                            error: Some("local command executor failed".into()),
+                        });
                 link.send(AgentMessage::CommandResp(CommandResponse {
-                    request_id: req.request_id,
+                    request_id,
                     status: outcome.status,
                     body: outcome.body,
                     error: outcome.error,
@@ -594,7 +620,14 @@ impl AgentHub {
             match msg {
                 AgentMessage::Heartbeat(hb) => {
                     self.heartbeats.insert(instance_id.clone(), hb.clone());
-                    let _ = self.registry.heartbeat(&instance_id, (&hb).into(), now_ms);
+                    // Refresh with wall-clock time on every heartbeat: a
+                    // long-lived link must keep the CP-01 TTL fresh, not
+                    // freeze it at the accept timestamp.
+                    let _ = self.registry.heartbeat(
+                        &instance_id,
+                        (&hb).into(),
+                        crate::server::now_ms().max(now_ms),
+                    );
                 }
                 AgentMessage::Metrics(frame) => {
                     // OBS-05: the agent computed the windowed byte deltas
