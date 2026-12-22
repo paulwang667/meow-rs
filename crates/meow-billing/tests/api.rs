@@ -8,14 +8,15 @@ use axum::http::{header, Request, StatusCode};
 use http_body_util::BodyExt;
 use meow_billing::api::{
     billing_ingest_router, billing_router, AuditSnapshot, AuditSource, BillingApiState,
-    BillingAudit, BillingAuditRecord, BillingAuth, BillingEdgeOwnership, BillingIngestAuth,
-    BillingIngestState, BillingPricingControl, BillingPrincipal, BillingRiskControl, BillingRole,
-    BillingRuntimeMetrics, EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView,
-    PricingControlError, RiskControlError, StaticAuditSource,
+    BillingAudit, BillingAuditRecord, BillingAuth, BillingEdgeAuthenticity, BillingEdgeOwnership,
+    BillingIngestAuth, BillingIngestState, BillingPricingControl, BillingPrincipal,
+    BillingRiskControl, BillingRole, BillingRuntimeMetrics, EdgeOwnerError, EdgeOwnershipChange,
+    EdgeOwnershipView, PricingControlError, RiskControlError, StaticAuditSource,
 };
 use meow_billing::{
-    consumer_account, provider_account, AccountStatus, IdentityError, IdentityGraph, IdentityLink,
-    Ledger, MemoryLedger, NewRateCard, PricingSnapshot, ProviderQuality, RateCard, RateTable,
+    consumer_account, provider_account, AccountStatus, AuthenticityPolicy, EdgeAuthenticityStore,
+    IdentityError, IdentityGraph, IdentityLink, Ledger, MemoryLedger, NetworkDirectory,
+    NetworkEntry, NetworkKind, NewRateCard, PricingSnapshot, ProviderQuality, RateCard, RateTable,
     RiskPolicy, MIB,
 };
 use serde_json::{json, Value};
@@ -335,9 +336,23 @@ struct Fixture {
     audit: Arc<TestAudit>,
     ledger: Arc<Ledger>,
     risk: Arc<TestRiskControl>,
+    ownership: Arc<TestOwnership>,
+    authenticity: Arc<EdgeAuthenticityStore>,
 }
 
 fn fixture(source: Arc<dyn AuditSource>) -> Fixture {
+    let ownership = Arc::new(TestOwnership::default());
+    let authenticity = Arc::new(EdgeAuthenticityStore::permissive(Arc::new(
+        NetworkDirectory::default(),
+    )));
+    fixture_with(source, ownership, authenticity)
+}
+
+fn fixture_with(
+    source: Arc<dyn AuditSource>,
+    ownership: Arc<TestOwnership>,
+    authenticity: Arc<EdgeAuthenticityStore>,
+) -> Fixture {
     let rates = Arc::new(RateTable::new());
     let ledger = Arc::new(
         Ledger::with_store_and_risk_and_rates(
@@ -375,15 +390,18 @@ fn fixture(source: Arc<dyn AuditSource>) -> Fixture {
         auth: Arc::new(TestAuth),
         audit: Arc::clone(&audit) as Arc<dyn BillingAudit>,
         audit_source: source,
-        ownership: Arc::new(TestOwnership::default()),
+        ownership: Arc::clone(&ownership) as Arc<dyn BillingEdgeOwnership>,
         risk: Arc::clone(&risk) as Arc<dyn BillingRiskControl>,
         pricing: Arc::clone(&pricing) as Arc<dyn BillingPricingControl>,
+        authenticity: Arc::clone(&authenticity) as Arc<dyn BillingEdgeAuthenticity>,
     };
     Fixture {
         router: billing_router(state),
         audit,
         ledger,
         risk,
+        ownership,
+        authenticity,
     }
 }
 
@@ -715,6 +733,10 @@ async fn ingest_requires_dedicated_token_and_is_idempotent() {
         ledger: Arc::clone(&ledger),
         auth: Arc::new(TestIngestAuth),
         ownership: Arc::new(TestOwnership::default()),
+        authenticity: Arc::new(EdgeAuthenticityStore::permissive(Arc::new(
+            NetworkDirectory::default(),
+        ))),
+        audit: Arc::new(TestAudit::default()),
     });
 
     // RBAC tokens and missing tokens are rejected: ingest has its own credential.
@@ -1022,6 +1044,10 @@ async fn ingest_authorized_edges_returns_only_active_agreements() {
         ledger,
         auth: Arc::new(TestIngestAuth),
         ownership,
+        authenticity: Arc::new(EdgeAuthenticityStore::permissive(Arc::new(
+            NetworkDirectory::default(),
+        ))),
+        audit: Arc::new(TestAudit::default()),
     });
 
     for token in [None, Some("viewer-token"), Some("wrong")] {
@@ -1253,6 +1279,9 @@ async fn ingest_risk_rejections_are_429_and_pending_credit_is_visible() {
     let risk = Arc::new(TestRiskControl::default());
     let pricing = Arc::new(TestPricingControl::new(rates));
     let audit = Arc::new(TestAudit::default());
+    let authenticity = Arc::new(EdgeAuthenticityStore::permissive(Arc::new(
+        NetworkDirectory::default(),
+    )));
     let api_state = BillingApiState {
         ledger: Arc::clone(&ledger),
         auth: Arc::new(TestAuth),
@@ -1261,11 +1290,14 @@ async fn ingest_risk_rejections_are_429_and_pending_credit_is_visible() {
         ownership: Arc::new(TestOwnership::default()),
         risk: Arc::clone(&risk) as Arc<dyn BillingRiskControl>,
         pricing: Arc::clone(&pricing) as Arc<dyn BillingPricingControl>,
+        authenticity: Arc::clone(&authenticity) as Arc<dyn BillingEdgeAuthenticity>,
     };
     let ingest = billing_ingest_router(BillingIngestState {
         ledger: Arc::clone(&ledger),
         auth: Arc::new(TestIngestAuth),
         ownership: Arc::new(TestOwnership::default()),
+        authenticity: Arc::clone(&authenticity) as Arc<dyn BillingEdgeAuthenticity>,
+        audit: Arc::new(TestAudit::default()),
     });
     let router = billing_router(api_state).merge(ingest);
 
@@ -1643,4 +1675,475 @@ async fn rate_crud_rbac_audit_and_effective_versions() {
     assert!(log.iter().any(|r| r.action == "billing.pricing.quality.set"
         && r.result == "ok"
         && r.actor == "operator-1"));
+}
+
+fn network_directory() -> NetworkDirectory {
+    NetworkDirectory::from_entries(vec![
+        NetworkEntry {
+            prefix: "203.0.113.0/24".into(),
+            asn: Some(64500),
+            kind: NetworkKind::Residential,
+        },
+        NetworkEntry {
+            prefix: "198.51.100.0/24".into(),
+            asn: Some(64501),
+            kind: NetworkKind::Datacenter,
+        },
+        NetworkEntry {
+            prefix: "192.0.2.0/24".into(),
+            asn: Some(64502),
+            kind: NetworkKind::ProxyVpn,
+        },
+    ])
+    .unwrap()
+}
+
+#[tokio::test]
+async fn compliance_controls_report_review_terms_and_audit() {
+    let ownership = Arc::new(TestOwnership::default());
+    ownership
+        .bind_internal(EDGE, "owner-a", "residential-edge-v1", "op-1", 10)
+        .unwrap();
+    let other = "cd".repeat(32);
+    ownership
+        .bind_internal(&other, "owner-b", "residential-edge-v1", "op-1", 10)
+        .unwrap();
+    let authenticity = Arc::new(
+        EdgeAuthenticityStore::new(Arc::new(network_directory()), AuthenticityPolicy::default())
+            .unwrap(),
+    );
+    let f = fixture_with(
+        Arc::new(StaticAuditSource::default()),
+        Arc::clone(&ownership),
+        Arc::clone(&authenticity),
+    );
+    let ingest = billing_ingest_router(BillingIngestState {
+        ledger: Arc::clone(&f.ledger),
+        auth: Arc::new(TestIngestAuth),
+        ownership: Arc::clone(&f.ownership) as Arc<dyn BillingEdgeOwnership>,
+        authenticity: Arc::clone(&f.authenticity) as Arc<dyn BillingEdgeAuthenticity>,
+        audit: Arc::clone(&f.audit) as Arc<dyn BillingAudit>,
+    });
+    let router = f.router.clone().merge(ingest);
+
+    // Strict default: owned but unverified edges are not dispatchable.
+    let (status, body, _) = call(
+        &router,
+        "GET",
+        "/api/v1/billing/ingest/edges/authorized",
+        Some("ingest-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["require_verification"], true);
+    assert_eq!(body["terms_version"], "residential-use-v1");
+    assert!(body["edges"].as_array().unwrap().is_empty());
+    assert_eq!(body["blocked_domains"], json!([]));
+
+    // Reports require the dedicated ingest token.
+    let report_path = format!("/api/v1/billing/ingest/edges/{EDGE}/egress");
+    let (status, _, _) = call(
+        &router,
+        "POST",
+        &report_path,
+        Some("viewer-token"),
+        Some(json!({"egress_ip": "198.51.100.7"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call(
+        &router,
+        "POST",
+        &report_path,
+        Some("ingest-token"),
+        Some(json!({"egress_ip": "not-an-ip"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Datacenter allocation is classified and rejected; responses are masked.
+    let (status, body, text) = call(
+        &router,
+        "POST",
+        &report_path,
+        Some("ingest-token"),
+        Some(json!({"egress_ip": "198.51.100.7"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["edge"]["status"], "ineligible");
+    assert_eq!(
+        body["edge"]["reasons"],
+        json!(["terms_not_accepted", "datacenter_asn"])
+    );
+    assert_eq!(body["edge"]["egress_ip"], "198.51.100.0/24");
+    assert_eq!(body["edge"]["asn"], 64501);
+    assert_eq!(body["edge"]["network_kind"], "datacenter");
+    assert!(!text.contains("198.51.100.7"), "raw IP leaked: {text}");
+
+    // Acceptable-use terms: operator accepts, viewer cannot; datacenter stays rejected.
+    let terms_path = format!("/api/v1/billing/compliance/edges/{EDGE}/terms");
+    let (status, _, _) = call(
+        &router,
+        "POST",
+        &terms_path,
+        Some("viewer-token"),
+        Some(json!({"version": "residential-use-v1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        &terms_path,
+        Some("operator-token"),
+        Some(json!({"version": "residential-use-v1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["terms"]["version"], "residential-use-v1");
+    let (_, body, _) = call(
+        &router,
+        "POST",
+        &report_path,
+        Some("ingest-token"),
+        Some(json!({"egress_ip": "198.51.100.7"})),
+    )
+    .await;
+    assert_eq!(body["edge"]["status"], "ineligible");
+    assert_eq!(body["edge"]["reasons"], json!(["datacenter_asn"]));
+
+    // A residential address with terms accepted becomes eligible and dispatchable.
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        &report_path,
+        Some("ingest-token"),
+        Some(json!({"egress_ip": "203.0.113.7"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["edge"]["status"], "eligible");
+    assert_eq!(body["edge"]["reasons"], json!([]));
+    let (_, body, _) = call(
+        &router,
+        "GET",
+        "/api/v1/billing/ingest/edges/authorized",
+        Some("ingest-token"),
+        None,
+    )
+    .await;
+    let edges = body["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0]["edge_id"], EDGE);
+
+    // A second edge using the same egress IP is a duplicate exit: both rejected.
+    let other_report = format!("/api/v1/billing/ingest/edges/{other}/egress");
+    let (_, body, _) = call(
+        &router,
+        "POST",
+        &other_report,
+        Some("ingest-token"),
+        Some(json!({"egress_ip": "203.0.113.7"})),
+    )
+    .await;
+    assert_eq!(body["edge"]["status"], "ineligible");
+    assert_eq!(
+        body["edge"]["reasons"],
+        json!(["terms_not_accepted", "duplicate_egress"])
+    );
+    let (_, body, _) = call(
+        &router,
+        "GET",
+        &format!("/api/v1/billing/compliance/edges/{EDGE}"),
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(body["edge"]["status"], "ineligible");
+    assert_eq!(body["edge"]["reasons"], json!(["duplicate_egress"]));
+    let (_, body, _) = call(
+        &router,
+        "GET",
+        "/api/v1/billing/ingest/edges/authorized",
+        Some("ingest-token"),
+        None,
+    )
+    .await;
+    assert!(body["edges"].as_array().unwrap().is_empty());
+
+    // Manual review is admin-only and restores only the reviewed edge.
+    let review_path = format!("/api/v1/billing/compliance/edges/{EDGE}/review");
+    let (status, _, _) = call(
+        &router,
+        "POST",
+        &review_path,
+        Some("operator-token"),
+        Some(json!({"decision": "eligible", "reason": "ISP confirmed residential line"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        &review_path,
+        Some("admin-token"),
+        Some(json!({"decision": "eligible", "reason": "ISP confirmed residential line"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["edge"]["status"], "eligible");
+    assert_eq!(body["edge"]["manual_override"]["status"], "eligible");
+    assert_eq!(body["edge"]["manual_override"]["actor"], "admin-1");
+    let (_, body, _) = call(
+        &router,
+        "GET",
+        "/api/v1/billing/ingest/edges/authorized",
+        Some("ingest-token"),
+        None,
+    )
+    .await;
+    let edges = body["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0]["edge_id"], EDGE);
+    let (status, _, _) = call(
+        &router,
+        "POST",
+        &review_path,
+        Some("admin-token"),
+        Some(json!({"decision": "maybe", "reason": "bad"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let unknown_review = format!(
+        "/api/v1/billing/compliance/edges/{}/review",
+        "ee".repeat(32)
+    );
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        &unknown_review,
+        Some("admin-token"),
+        Some(json!({"decision": "eligible", "reason": "unknown"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "compliance_not_found");
+
+    // History lists the decision trail with masked addresses only.
+    let (_, body, text) = call(
+        &router,
+        "GET",
+        &format!("/api/v1/billing/compliance/edges/{EDGE}"),
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    let actions: Vec<&str> = body["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"report"));
+    assert!(actions.contains(&"review"));
+    assert!(actions.contains(&"terms_accept"));
+    assert!(
+        !text.contains("203.0.113.7"),
+        "raw IP leaked in history: {text}"
+    );
+    assert!(!text.contains("198.51.100.7"));
+    let (status, _, _) = call(
+        &router,
+        "GET",
+        &format!("/api/v1/billing/compliance/edges/{}", "ff".repeat(32)),
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Moving the other edge to its own exit IP clears the duplicate conflict.
+    let (_, body, _) = call(
+        &router,
+        "POST",
+        &other_report,
+        Some("ingest-token"),
+        Some(json!({"egress_ip": "203.0.113.8"})),
+    )
+    .await;
+    assert_eq!(body["edge"]["reasons"], json!(["terms_not_accepted"]));
+    let (_, body, _) = call(
+        &router,
+        "GET",
+        &format!("/api/v1/billing/compliance/edges/{EDGE}"),
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(body["edge"]["status"], "eligible");
+
+    // Policy updates normalize domains, require admin and propagate to gateways.
+    let policy_path = "/api/v1/billing/compliance/policy";
+    let (status, _, _) = call(
+        &router,
+        "PUT",
+        policy_path,
+        Some("operator-token"),
+        Some(json!({
+            "require_verification": true,
+            "terms_version": "residential-use-v2",
+            "blocked_domains": ["Example.COM."]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body, _) = call(
+        &router,
+        "PUT",
+        policy_path,
+        Some("admin-token"),
+        Some(json!({
+            "require_verification": true,
+            "terms_version": "residential-use-v2",
+            "blocked_domains": ["Example.COM.", "bank.example"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["policy"]["terms_version"], "residential-use-v2");
+    assert_eq!(
+        body["policy"]["blocked_domains"],
+        json!(["bank.example", "example.com"])
+    );
+    let (_, body, _) = call(
+        &router,
+        "GET",
+        "/api/v1/billing/ingest/edges/authorized",
+        Some("ingest-token"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        body["blocked_domains"],
+        json!(["bank.example", "example.com"])
+    );
+    assert_eq!(body["terms_version"], "residential-use-v2");
+    assert!(body["edges"].as_array().unwrap().is_empty());
+    let (_, body, _) = call(
+        &router,
+        "GET",
+        &format!("/api/v1/billing/compliance/edges/{EDGE}"),
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(body["edge"]["status"], "ineligible");
+    assert_eq!(body["edge"]["reasons"], json!(["terms_not_accepted"]));
+    assert!(body["edge"].get("manual_override").is_none());
+
+    // Accepting the new terms version restores eligibility; revoking is audit-logged.
+    let (status, _, _) = call(
+        &router,
+        "POST",
+        &terms_path,
+        Some("operator-token"),
+        Some(json!({"version": "residential-use-v2"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, body, _) = call(
+        &router,
+        "GET",
+        "/api/v1/billing/ingest/edges/authorized",
+        Some("ingest-token"),
+        None,
+    )
+    .await;
+    assert_eq!(body["edges"].as_array().unwrap().len(), 1);
+    let (status, _, _) = call(
+        &router,
+        "POST",
+        &format!("/api/v1/billing/compliance/edges/{EDGE}/terms/revoke"),
+        Some("operator-token"),
+        Some(json!({"reason": "not allowed"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        &format!("/api/v1/billing/compliance/edges/{EDGE}/terms/revoke"),
+        Some("admin-token"),
+        Some(json!({"reason": "consent withdrawn"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["revoked"], "residential-use-v2");
+    let (_, body, _) = call(
+        &router,
+        "GET",
+        "/api/v1/billing/ingest/edges/authorized",
+        Some("ingest-token"),
+        None,
+    )
+    .await;
+    assert!(body["edges"].as_array().unwrap().is_empty());
+
+    // Audit trail covers every action and never contains a raw egress IP.
+    {
+        let audit = f.audit.0.lock().unwrap();
+        for action in [
+            "billing.compliance.egress.report",
+            "billing.compliance.terms.accept",
+            "billing.compliance.terms.revoke",
+            "billing.compliance.eligibility.review",
+            "billing.compliance.policy.set",
+        ] {
+            assert!(
+                audit.iter().any(|r| r.action == action),
+                "missing audit action {action}"
+            );
+        }
+        assert!(audit.iter().any(|r| {
+            r.action == "billing.compliance.eligibility.review"
+                && r.result == "ok"
+                && r.diff
+                    .as_ref()
+                    .is_some_and(|d| d["reason"] == "ISP confirmed residential line")
+        }));
+        let rendered = audit
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} {} {} {}",
+                    r.action,
+                    r.result,
+                    r.target,
+                    r.diff.as_ref().map_or_else(String::new, Value::to_string)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !rendered.contains("203.0.113.7"),
+            "raw IP leaked into audit"
+        );
+        assert!(
+            !rendered.contains("198.51.100.7"),
+            "raw IP leaked into audit"
+        );
+    }
+
+    // The metrics endpoint counts compliance releases (none yet, metric exists).
+    let (_, _, text) = call(
+        &router,
+        "GET",
+        "/api/v1/billing/metrics/prometheus",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert!(text.contains("meow_billing_compliance_rejections 0"));
 }

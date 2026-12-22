@@ -40,6 +40,9 @@ pub struct LedgerCounters {
     pub total_fees: i64,
     /// Risk-rejected reserve/settlement attempts (P2-3).
     pub risk_rejected: u64,
+    /// Settlements released without points because the edge was ineligible
+    /// under the authenticity/compliance policy (P2-5).
+    pub compliance_rejected: u64,
 }
 
 /// One half-open ownership span `[from_ts_ms, until_ts_ms)` for an edge.
@@ -48,6 +51,14 @@ pub struct LedgerCounters {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeOwnerSpan {
     pub owner_id: String,
+    pub from_ts_ms: u64,
+    pub until_ts_ms: Option<u64>,
+}
+
+/// One half-open interval `[from_ts_ms, until_ts_ms)` in which an edge was
+/// ineligible for provider credit (P2-5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeIneligibleSpan {
     pub from_ts_ms: u64,
     pub until_ts_ms: Option<u64>,
 }
@@ -88,6 +99,9 @@ struct State {
     /// attribution). In-memory only: the controller replays the authoritative
     /// registry history into the ledger on startup.
     edge_history: HashMap<String, Vec<EdgeOwnerSpan>>,
+    /// Ineligible intervals per edge derived from the persisted authenticity
+    /// history (P2-5). Empty means the edge was never ineligible.
+    edge_ineligible: HashMap<String, Vec<EdgeIneligibleSpan>>,
     /// Immature provider credits keyed by their credit entry `seq` (P2-3).
     pending_lots: BTreeMap<u64, PendingLot>,
     /// `(utc_day, edge_id) -> provider points credited`.
@@ -98,6 +112,7 @@ struct State {
     /// high-frequency and circular-flow detection.
     settled_flows: HashMap<(String, String), Vec<u64>>,
     risk_rejected: u64,
+    compliance_rejected: u64,
     policy: RiskPolicy,
     graph: Arc<IdentityGraph>,
     rates: Arc<RateTable>,
@@ -171,11 +186,13 @@ impl Ledger {
             settled: HashMap::new(),
             reservations: HashMap::new(),
             edge_history: HashMap::new(),
+            edge_ineligible: HashMap::new(),
             pending_lots: BTreeMap::new(),
             daily_edge_credit: HashMap::new(),
             daily_account_reserve: HashMap::new(),
             settled_flows: HashMap::new(),
             risk_rejected: 0,
+            compliance_rejected: 0,
             policy,
             graph,
             rates,
@@ -190,6 +207,7 @@ impl Ledger {
         state.counters.open_reservations = state.reservations.len() as u64;
         state.counters.settled_events = state.settled.len() as u64;
         state.counters.risk_rejected = state.risk_rejected;
+        state.counters.compliance_rejected = state.compliance_rejected;
         ensure_account(&mut state, PLATFORM_ACCOUNT, OwnerType::Platform, 0);
         Ok(Self {
             state: Mutex::new(state),
@@ -266,6 +284,33 @@ impl Ledger {
     pub fn edge_owner_at(&self, edge_id: &str, ts_ms: u64) -> Option<String> {
         let state = self.state.lock();
         owner_at(&state, edge_id, ts_ms)
+    }
+
+    /// Replace the ineligible intervals for `edge_id` from the authoritative
+    /// authenticity store (P2-5). Spans are half-open `[from, until)`; an
+    /// open-ended span uses `None`. In-memory only: the controller replays the
+    /// persisted store on startup and after every compliance mutation.
+    pub fn set_edge_ineligible_spans(&self, edge_id: &str, spans: Vec<(u64, Option<u64>)>) {
+        let mut state = self.state.lock();
+        let spans: Vec<EdgeIneligibleSpan> = spans
+            .into_iter()
+            .filter(|(from, until)| until.is_none_or(|u| u > *from))
+            .map(|(from_ts_ms, until_ts_ms)| EdgeIneligibleSpan {
+                from_ts_ms,
+                until_ts_ms,
+            })
+            .collect();
+        if spans.is_empty() {
+            state.edge_ineligible.remove(edge_id);
+        } else {
+            state.edge_ineligible.insert(edge_id.to_owned(), spans);
+        }
+    }
+
+    /// Whether `edge_id` was eligible for provider credit at `ts_ms`.
+    pub fn edge_eligible_at(&self, edge_id: &str, ts_ms: u64) -> bool {
+        let state = self.state.lock();
+        edge_eligible_in(&state, edge_id, ts_ms)
     }
 
     pub fn set_account_status(&self, account_id: &str, status: AccountStatus) {
@@ -408,10 +453,17 @@ impl Ledger {
                 .graph
                 .same_subject(&event.credential_hash, owner_id, &event.edge_id)
         });
-        let eligible = is_billable(event) && owner.is_some() && !same_subject;
+        let edge_eligible = edge_eligible_in(&state, &event.edge_id, event.start_ts_ms);
+        let eligible = is_billable(event) && owner.is_some() && !same_subject && edge_eligible;
         if !eligible {
-            let reason = if owner.is_some() && is_billable(event) && same_subject {
-                Some("risk:same_subject".to_owned())
+            let reason = if owner.is_some() && is_billable(event) {
+                if same_subject {
+                    Some("risk:same_subject".to_owned())
+                } else if !edge_eligible {
+                    Some("compliance:ineligible".to_owned())
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -607,6 +659,12 @@ impl Ledger {
                     trace_id = %event.trace_id,
                     reason = code,
                     "billing risk: settlement released without points"
+                );
+            } else if code.starts_with("compliance:") {
+                tracing::warn!(
+                    trace_id = %event.trace_id,
+                    reason = code,
+                    "billing compliance: settlement released without points"
                 );
             }
         }
@@ -834,6 +892,7 @@ impl Ledger {
         counters.settled_events = state.settled.len() as u64;
         counters.open_reservations = state.reservations.len() as u64;
         counters.risk_rejected = state.risk_rejected;
+        counters.compliance_rejected = state.compliance_rejected;
         counters
     }
 
@@ -866,6 +925,14 @@ impl Ledger {
         }
         diff
     }
+}
+
+fn edge_eligible_in(state: &State, edge_id: &str, ts_ms: u64) -> bool {
+    !state.edge_ineligible.get(edge_id).is_some_and(|spans| {
+        spans.iter().any(|span| {
+            span.from_ts_ms <= ts_ms && span.until_ts_ms.is_none_or(|until| ts_ms < until)
+        })
+    })
 }
 
 fn owner_at(state: &State, edge_id: &str, ts_ms: u64) -> Option<String> {
@@ -1078,12 +1145,12 @@ fn apply_entry(state: &mut State, entry: &LedgerEntry) {
         EntryKind::Release => {
             snap.hold = snap.hold.saturating_sub(entry.amount.max(0));
             state.reservations.remove(&entry.event_id);
-            if entry
-                .reason
-                .as_deref()
-                .is_some_and(|r| r.starts_with("risk:"))
-            {
-                state.risk_rejected = state.risk_rejected.saturating_add(1);
+            if let Some(reason) = entry.reason.as_deref() {
+                if reason.starts_with("risk:") {
+                    state.risk_rejected = state.risk_rejected.saturating_add(1);
+                } else if reason.starts_with("compliance:") {
+                    state.compliance_rejected = state.compliance_rejected.saturating_add(1);
+                }
             }
         }
         EntryKind::Credit => {

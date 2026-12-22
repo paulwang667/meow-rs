@@ -86,6 +86,7 @@ fn double_entry_conserves_points_and_releases_unused_hold() {
             total_credits: 70,
             total_fees: 30,
             risk_rejected: 0,
+            compliance_rejected: 0,
         }
     );
 }

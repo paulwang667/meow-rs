@@ -5,6 +5,7 @@
 //! point, no inline secrets.
 
 pub mod api;
+pub mod authenticity;
 pub mod ledger;
 pub mod model;
 pub mod pricing;
@@ -13,6 +14,14 @@ pub mod risk;
 pub mod sink;
 pub mod wal;
 
+pub use authenticity::{
+    host_matches_blocklist, mask_ip, AuthenticityError, AuthenticityPolicy, AuthenticitySnapshot,
+    EdgeAuthenticityStore, EdgeEligibilityRecord, EdgeEligibilityView, EligibilityAction,
+    EligibilityEvent, EligibilityStatus, IneligibilityReason, IpClassification, IpClassifier,
+    ManualOverride, ManualOverrideView, NetworkDirectory, NetworkEntry, NetworkKind,
+    TermsAcceptance, AUTHENTICITY_SNAPSHOT_VERSION, CURRENT_TERMS_VERSION, MAX_BLOCKED_DOMAINS,
+    NETWORK_TABLE_VERSION,
+};
 pub use ledger::{
     consumer_account, provider_account, EdgeOwnerSpan, Ledger, LedgerCounters, MatureReport,
     PLATFORM_ACCOUNT,

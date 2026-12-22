@@ -20,6 +20,10 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::authenticity::{
+    AuthenticityError, AuthenticityPolicy, EdgeAuthenticityStore, EdgeEligibilityView,
+    EligibilityEvent, EligibilityStatus, TermsAcceptance,
+};
 use crate::ledger::Ledger;
 use crate::model::{BillingError, BillingEvent};
 use crate::pricing::{BILLABLE_OUTCOME, MIN_BILLABLE_BYTES};
@@ -270,6 +274,152 @@ pub trait BillingPricingControl: Send + Sync {
     ) -> Result<(), PricingControlError>;
 }
 
+/// Error returned by the injected edge authenticity/compliance store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthenticityControlError {
+    Invalid(String),
+    NotFound,
+    Storage(String),
+}
+
+impl From<AuthenticityError> for AuthenticityControlError {
+    fn from(err: AuthenticityError) -> Self {
+        match err {
+            AuthenticityError::Invalid(msg) => Self::Invalid(msg),
+            AuthenticityError::NotFound => Self::NotFound,
+        }
+    }
+}
+
+/// Hook for the authoritative edge authenticity and compliance store (P2-5).
+/// Production wires the durable [`EdgeAuthenticityStore`]; mutations persist
+/// before returning and surface storage failures.
+pub trait BillingEdgeAuthenticity: Send + Sync {
+    fn policy(&self) -> AuthenticityPolicy;
+    fn record(&self, edge_id: &str) -> Option<EdgeEligibilityView>;
+    fn records(&self) -> Vec<EdgeEligibilityView>;
+    fn terms(&self, edge_id: &str) -> Option<TermsAcceptance>;
+    fn history(&self, edge_id: Option<&str>) -> Vec<EligibilityEvent>;
+    /// Whether the edge is eligible for dispatch and provider credit.
+    fn is_eligible(&self, edge_id: &str) -> bool;
+    fn report(
+        &self,
+        edge_id: &str,
+        egress_ip: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<EdgeEligibilityView, AuthenticityControlError>;
+    fn review(
+        &self,
+        edge_id: &str,
+        decision: EligibilityStatus,
+        reason: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<EdgeEligibilityView, AuthenticityControlError>;
+    fn accept_terms(
+        &self,
+        edge_id: &str,
+        version: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<TermsAcceptance, AuthenticityControlError>;
+    fn revoke_terms(
+        &self,
+        edge_id: &str,
+        reason: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<TermsAcceptance, AuthenticityControlError>;
+    fn set_policy(
+        &self,
+        policy: &AuthenticityPolicy,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<AuthenticityPolicy, AuthenticityControlError>;
+}
+
+impl BillingEdgeAuthenticity for EdgeAuthenticityStore {
+    fn policy(&self) -> AuthenticityPolicy {
+        EdgeAuthenticityStore::policy(self)
+    }
+
+    fn record(&self, edge_id: &str) -> Option<EdgeEligibilityView> {
+        EdgeAuthenticityStore::record(self, edge_id)
+    }
+
+    fn records(&self) -> Vec<EdgeEligibilityView> {
+        EdgeAuthenticityStore::records(self)
+    }
+
+    fn terms(&self, edge_id: &str) -> Option<TermsAcceptance> {
+        EdgeAuthenticityStore::terms(self, edge_id)
+    }
+
+    fn history(&self, edge_id: Option<&str>) -> Vec<EligibilityEvent> {
+        EdgeAuthenticityStore::history(self, edge_id)
+    }
+
+    fn is_eligible(&self, edge_id: &str) -> bool {
+        EdgeAuthenticityStore::is_eligible(self, edge_id)
+    }
+
+    fn report(
+        &self,
+        edge_id: &str,
+        egress_ip: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<EdgeEligibilityView, AuthenticityControlError> {
+        EdgeAuthenticityStore::report(self, edge_id, egress_ip, actor, ts_ms)
+            .map_err(AuthenticityControlError::from)
+    }
+
+    fn review(
+        &self,
+        edge_id: &str,
+        decision: EligibilityStatus,
+        reason: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<EdgeEligibilityView, AuthenticityControlError> {
+        EdgeAuthenticityStore::review(self, edge_id, decision, reason, actor, ts_ms)
+            .map_err(AuthenticityControlError::from)
+    }
+
+    fn accept_terms(
+        &self,
+        edge_id: &str,
+        version: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<TermsAcceptance, AuthenticityControlError> {
+        EdgeAuthenticityStore::accept_terms(self, edge_id, version, actor, ts_ms)
+            .map_err(AuthenticityControlError::from)
+    }
+
+    fn revoke_terms(
+        &self,
+        edge_id: &str,
+        reason: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<TermsAcceptance, AuthenticityControlError> {
+        EdgeAuthenticityStore::revoke_terms(self, edge_id, actor, reason, ts_ms)
+            .map_err(AuthenticityControlError::from)
+    }
+
+    fn set_policy(
+        &self,
+        policy: &AuthenticityPolicy,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<AuthenticityPolicy, AuthenticityControlError> {
+        EdgeAuthenticityStore::set_policy(self, policy.clone(), actor, ts_ms)
+            .map_err(AuthenticityControlError::from)
+    }
+}
+
 /// Shared state behind every billing handler.
 #[derive(Clone)]
 pub struct BillingApiState {
@@ -280,6 +430,7 @@ pub struct BillingApiState {
     pub ownership: Arc<dyn BillingEdgeOwnership>,
     pub risk: Arc<dyn BillingRiskControl>,
     pub pricing: Arc<dyn BillingPricingControl>,
+    pub authenticity: Arc<dyn BillingEdgeAuthenticity>,
 }
 
 #[derive(Debug)]
@@ -306,6 +457,23 @@ fn require(actor: &BillingPrincipal, required: BillingRole) -> Result<(), ApiErr
     }
 }
 
+fn audit_to(
+    audit_log: &Arc<dyn BillingAudit>,
+    actor: &str,
+    action: &str,
+    target: &str,
+    result: &str,
+    diff: Option<Value>,
+) {
+    audit_log.append(BillingAuditRecord {
+        actor: actor.to_owned(),
+        action: action.to_owned(),
+        target: target.to_owned(),
+        result: result.to_owned(),
+        diff,
+    });
+}
+
 fn audit(
     state: &BillingApiState,
     actor: &str,
@@ -314,13 +482,7 @@ fn audit(
     result: &str,
     diff: Option<Value>,
 ) {
-    state.audit.append(BillingAuditRecord {
-        actor: actor.to_owned(),
-        action: action.to_owned(),
-        target: target.to_owned(),
-        result: result.to_owned(),
-        diff,
-    });
+    audit_to(&state.audit, actor, action, target, result, diff);
 }
 
 fn ledger_status(err: &BillingError) -> ApiError {
@@ -631,6 +793,11 @@ async fn get_prometheus_metrics(
         "meow_billing_risk_rejections",
         "Reserve/settlement attempts released or rejected by risk guardrails.",
         counters.risk_rejected,
+    );
+    gauge(
+        "meow_billing_compliance_rejections",
+        "Settlements released without points because the edge was ineligible.",
+        counters.compliance_rejected,
     );
     let rate_card = state.ledger.rate_table().current(now_ms());
     let _ = write!(
@@ -1302,6 +1469,327 @@ async fn put_pricing_quality(
     }
 }
 
+// ---------------------------------------------------------------------------
+// P2-5: authenticity and compliance surface.
+// ---------------------------------------------------------------------------
+
+fn compliance_error(err: &AuthenticityControlError) -> ApiError {
+    match err {
+        AuthenticityControlError::Invalid(_) => {
+            ApiError(StatusCode::BAD_REQUEST, "invalid_compliance_request")
+        }
+        AuthenticityControlError::NotFound => {
+            ApiError(StatusCode::NOT_FOUND, "compliance_not_found")
+        }
+        AuthenticityControlError::Storage(_) => ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "compliance_storage_error",
+        ),
+    }
+}
+
+fn compliance_reason(err: &AuthenticityControlError) -> Option<&str> {
+    match err {
+        AuthenticityControlError::Invalid(msg) | AuthenticityControlError::Storage(msg) => {
+            Some(msg)
+        }
+        AuthenticityControlError::NotFound => None,
+    }
+}
+
+fn audit_compliance_error(
+    audit_log: &Arc<dyn BillingAudit>,
+    actor: &str,
+    action: &str,
+    target: &str,
+    err: &AuthenticityControlError,
+    diff: Option<Value>,
+) -> ApiError {
+    let api_err = compliance_error(err);
+    if let Some(reason) = compliance_reason(err) {
+        tracing::warn!(
+            action,
+            error = reason,
+            "billing compliance request rejected"
+        );
+    }
+    audit_to(audit_log, actor, action, target, api_err.1, diff);
+    api_err
+}
+
+/// `GET /api/v1/billing/compliance/policy` — verification toggle, terms
+/// version and target domain blocklist (viewer+).
+async fn get_compliance_policy(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Viewer)?;
+    Ok(Json(json!({"policy": state.authenticity.policy()})))
+}
+
+/// `PUT /api/v1/billing/compliance/policy` — replace the compliance policy
+/// (admin only). Domains are normalized and the change is audited.
+async fn put_compliance_policy(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Json(body): Json<AuthenticityPolicy>,
+) -> Result<Json<Value>, ApiError> {
+    let ts_ms = now_ms();
+    if let Err(e) = require(&actor, BillingRole::Admin) {
+        audit(
+            &state,
+            &actor.id,
+            "billing.compliance.policy.set",
+            "policy",
+            e.1,
+            None,
+        );
+        return Err(e);
+    }
+    match state.authenticity.set_policy(&body, &actor.id, ts_ms) {
+        Ok(policy) => {
+            audit(
+                &state,
+                &actor.id,
+                "billing.compliance.policy.set",
+                "policy",
+                "ok",
+                Some(json!({
+                    "require_verification": policy.require_verification,
+                    "terms_version": policy.terms_version,
+                    "blocked_domains": policy.blocked_domains.len(),
+                })),
+            );
+            Ok(Json(json!({"policy": policy})))
+        }
+        Err(err) => Err(audit_compliance_error(
+            &state.audit,
+            &actor.id,
+            "billing.compliance.policy.set",
+            "policy",
+            &err,
+            Some(json!({
+                "require_verification": body.require_verification,
+                "terms_version": body.terms_version,
+                "blocked_domains": body.blocked_domains.len(),
+            })),
+        )),
+    }
+}
+
+/// `GET /api/v1/billing/compliance/edges` — every edge eligibility view
+/// (viewer+). Egress IPs are masked.
+async fn get_compliance_edges(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Viewer)?;
+    Ok(Json(json!({"edges": state.authenticity.records()})))
+}
+
+/// `GET /api/v1/billing/compliance/edges/{edge_id}` — one edge's eligibility
+/// decision, terms acceptance and redacted decision history (viewer+).
+async fn get_compliance_edge(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(edge_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Viewer)?;
+    let edge = state.authenticity.record(&edge_id);
+    let terms = state.authenticity.terms(&edge_id);
+    let history = state.authenticity.history(Some(&edge_id));
+    if edge.is_none() && terms.is_none() && history.is_empty() {
+        return Err(ApiError(StatusCode::NOT_FOUND, "compliance_not_found"));
+    }
+    Ok(Json(
+        json!({"edge": edge, "terms": terms, "history": history}),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TermsRequest {
+    version: String,
+}
+
+/// `POST /api/v1/billing/compliance/edges/{edge_id}/terms` — record the edge's
+/// acceptance of the current acceptable-use terms (operator+).
+async fn post_compliance_terms(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(edge_id): Path<String>,
+    Json(body): Json<TermsRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let ts_ms = now_ms();
+    if let Err(e) = require(&actor, BillingRole::Operator) {
+        audit(
+            &state,
+            &actor.id,
+            "billing.compliance.terms.accept",
+            &edge_id,
+            e.1,
+            None,
+        );
+        return Err(e);
+    }
+    match state
+        .authenticity
+        .accept_terms(&edge_id, &body.version, &actor.id, ts_ms)
+    {
+        Ok(terms) => {
+            audit(
+                &state,
+                &actor.id,
+                "billing.compliance.terms.accept",
+                &edge_id,
+                "ok",
+                Some(json!({"version": terms.version})),
+            );
+            Ok(Json(json!({"terms": terms})))
+        }
+        Err(err) => Err(audit_compliance_error(
+            &state.audit,
+            &actor.id,
+            "billing.compliance.terms.accept",
+            &edge_id,
+            &err,
+            Some(json!({"version": body.version})),
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeTermsRequest {
+    reason: String,
+}
+
+/// `POST /api/v1/billing/compliance/edges/{edge_id}/terms/revoke` — revoke an
+/// edge's terms acceptance, clearing any manual restore (admin only).
+async fn post_compliance_terms_revoke(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(edge_id): Path<String>,
+    Json(body): Json<RevokeTermsRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let ts_ms = now_ms();
+    if let Err(e) = require(&actor, BillingRole::Admin) {
+        audit(
+            &state,
+            &actor.id,
+            "billing.compliance.terms.revoke",
+            &edge_id,
+            e.1,
+            None,
+        );
+        return Err(e);
+    }
+    match state
+        .authenticity
+        .revoke_terms(&edge_id, &body.reason, &actor.id, ts_ms)
+    {
+        Ok(terms) => {
+            audit(
+                &state,
+                &actor.id,
+                "billing.compliance.terms.revoke",
+                &edge_id,
+                "ok",
+                Some(json!({"version": terms.version, "reason": body.reason})),
+            );
+            Ok(Json(json!({"revoked": terms.version})))
+        }
+        Err(err) => Err(audit_compliance_error(
+            &state.audit,
+            &actor.id,
+            "billing.compliance.terms.revoke",
+            &edge_id,
+            &err,
+            Some(json!({"reason": body.reason})),
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewRequest {
+    decision: String,
+    reason: String,
+}
+
+/// `POST /api/v1/billing/compliance/edges/{edge_id}/review` — manual review of
+/// an edge's authenticity decision (admin only): `eligible` restores a
+/// misjudged edge, `ineligible` holds it. Audited and appended to history.
+async fn post_compliance_review(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(edge_id): Path<String>,
+    Json(body): Json<ReviewRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let ts_ms = now_ms();
+    if let Err(e) = require(&actor, BillingRole::Admin) {
+        audit(
+            &state,
+            &actor.id,
+            "billing.compliance.eligibility.review",
+            &edge_id,
+            e.1,
+            None,
+        );
+        return Err(e);
+    }
+    let decision = match body.decision.as_str() {
+        "eligible" => EligibilityStatus::Eligible,
+        "ineligible" => EligibilityStatus::Ineligible,
+        _ => {
+            audit(
+                &state,
+                &actor.id,
+                "billing.compliance.eligibility.review",
+                &edge_id,
+                "invalid_compliance_request",
+                Some(json!({"decision": body.decision})),
+            );
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "invalid_compliance_request",
+            ));
+        }
+    };
+    match state
+        .authenticity
+        .review(&edge_id, decision, &body.reason, &actor.id, ts_ms)
+    {
+        Ok(edge) => {
+            audit(
+                &state,
+                &actor.id,
+                "billing.compliance.eligibility.review",
+                &edge_id,
+                "ok",
+                Some(json!({
+                    "decision": decision.as_str(),
+                    "reason": body.reason,
+                    "status": edge.status,
+                    "reasons": edge.reasons,
+                    "egress_ip": edge.egress_ip,
+                    "asn": edge.asn,
+                    "network_kind": edge.network_kind,
+                })),
+            );
+            Ok(Json(json!({"edge": edge})))
+        }
+        Err(err) => Err(audit_compliance_error(
+            &state.audit,
+            &actor.id,
+            "billing.compliance.eligibility.review",
+            &edge_id,
+            &err,
+            Some(json!({"decision": decision.as_str(), "reason": body.reason})),
+        )),
+    }
+}
+
 /// Build the billing router. Mount with `Router::merge` on the control plane;
 /// the Bearer middleware only wraps billing routes.
 pub fn billing_router(state: BillingApiState) -> Router {
@@ -1354,6 +1842,30 @@ pub fn billing_router(state: BillingApiState) -> Router {
             "/api/v1/billing/pricing/quality/{edge_id}",
             put(put_pricing_quality),
         )
+        .route(
+            "/api/v1/billing/compliance/policy",
+            get(get_compliance_policy).put(put_compliance_policy),
+        )
+        .route(
+            "/api/v1/billing/compliance/edges",
+            get(get_compliance_edges),
+        )
+        .route(
+            "/api/v1/billing/compliance/edges/{edge_id}",
+            get(get_compliance_edge),
+        )
+        .route(
+            "/api/v1/billing/compliance/edges/{edge_id}/terms",
+            post(post_compliance_terms),
+        )
+        .route(
+            "/api/v1/billing/compliance/edges/{edge_id}/terms/revoke",
+            post(post_compliance_terms_revoke),
+        )
+        .route(
+            "/api/v1/billing/compliance/edges/{edge_id}/review",
+            post(post_compliance_review),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -1383,6 +1895,8 @@ pub struct BillingIngestState {
     pub ledger: Arc<Ledger>,
     pub auth: Arc<dyn BillingIngestAuth>,
     pub ownership: Arc<dyn BillingEdgeOwnership>,
+    pub authenticity: Arc<dyn BillingEdgeAuthenticity>,
+    pub audit: Arc<dyn BillingAudit>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1505,7 +2019,68 @@ async fn post_ingest_release(
 /// and exclude any other edge from pool selection; revocation is visible on
 /// the next poll.
 async fn get_ingest_authorized_edges(State(state): State<BillingIngestState>) -> Json<Value> {
-    Json(json!({"edges": state.ownership.authorized()}))
+    let policy = state.authenticity.policy();
+    let edges: Vec<_> = state
+        .ownership
+        .authorized()
+        .into_iter()
+        .filter(|record| state.authenticity.is_eligible(&record.edge_id))
+        .collect();
+    Json(json!({
+        "edges": edges,
+        "blocked_domains": policy.blocked_domains,
+        "require_verification": policy.require_verification,
+        "terms_version": policy.terms_version,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EgressReportRequest {
+    egress_ip: String,
+}
+
+/// `POST /api/v1/billing/ingest/edges/{edge_id}/egress` — gateway heartbeat
+/// reporting the observed edge egress IP (P2-5). The controller resolves ASN
+/// and network kind offline, records the redacted decision and returns the
+/// eligibility view. Decisions are also written to the audit log with a
+/// masked IP.
+async fn post_ingest_edge_egress(
+    State(state): State<BillingIngestState>,
+    Path(edge_id): Path<String>,
+    Json(body): Json<EgressReportRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let ts_ms = now_ms();
+    match state
+        .authenticity
+        .report(&edge_id, &body.egress_ip, "gateway-ingest", ts_ms)
+    {
+        Ok(edge) => {
+            audit_to(
+                &state.audit,
+                "gateway-ingest",
+                "billing.compliance.egress.report",
+                &edge_id,
+                "ok",
+                Some(json!({
+                    "egress_ip": edge.egress_ip,
+                    "asn": edge.asn,
+                    "network_kind": edge.network_kind,
+                    "status": edge.status,
+                    "reasons": edge.reasons,
+                })),
+            );
+            Ok(Json(json!({"edge": edge})))
+        }
+        Err(err) => Err(audit_compliance_error(
+            &state.audit,
+            "gateway-ingest",
+            "billing.compliance.egress.report",
+            &edge_id,
+            &err,
+            None,
+        )),
+    }
 }
 
 /// Build the gateway ingest router. Not mounted by [`billing_router`]; the
@@ -1521,6 +2096,10 @@ pub fn billing_ingest_router(state: BillingIngestState) -> Router {
         .route(
             "/api/v1/billing/ingest/edges/authorized",
             get(get_ingest_authorized_edges),
+        )
+        .route(
+            "/api/v1/billing/ingest/edges/{edge_id}/egress",
+            post(post_ingest_edge_egress),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
