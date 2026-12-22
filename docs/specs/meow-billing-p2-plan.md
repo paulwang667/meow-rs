@@ -72,11 +72,18 @@ P2 要解决的是「把单机可信账本升级为可多实例运营的站内�
   - 数据面：`ResidentialPoolGroup::dial_tcp` 对 `BillingError::RiskRejected` 立即拒绝拨号（与 `InsufficientPoints` / `Suspended` 同路径），`RemoteBillingSink` 将 `429 risk_rejected` 映射为 `RiskRejected`；spool 仅承载 finalize/release，风险拒绝不进入无限重试。
   - 测试：`meow-billing` 新增 `tests/risk.rs`（冻结/解冻/WAL 重启、冻结余额冲正、身份图谱同主体、隧道/突发/日上限/并发上限、高频与循环、旧 WAL 升级重放）与 `tests/api.rs` 风控 API/429/pending 用例；`meow-control-plane` 无改动（图谱归 billing）；`meow-iroh` 新增远程 `risk_rejected` 映射与真实 relay 拒绝拨号用例；`meow-controller` 新增 `e2e_risk.rs` 覆盖策略端点、身份绑定/冲突/审计、同主体拦截、ingest 429、重启持久化与 pending→mature。
 
-### P2-4 质量与地区差异化定价
+### P2-4 质量与地区差异化定价 — 已完成（2026-12-22）
 
 - 依赖：P2-2 地区归属、CP-01 与 OBS 质量指标。
 - 内容：费率表版本化，`rate_version` 与整数基点系数写入事件/分录，历史事件可按旧费率重算；provider 侧按地区稀缺度、时段与质量（成功率、延迟、relay ratio、掉线率）调系数；consumer 侧按等级/套餐；`billable_bytes` 可选只算下行；admin 费率 CRUD + 生效时间 + 审计。
 - 验收：同一事件用旧费率重放结果一致；切换费率只影响生效后的新事件；全部计算保持整数与 `debit = credit + fee`。
+- 落地记录：
+  - 费率表与整数定价（`meow-billing::rates`）：`RateCard` 版本（v1 `p1-flat` 固定 10/7 点/MiB、`total` 计费字节为基线；`effective_from_ts_ms` 严格递增、版本号单调且删除后不复用），消费侧按 `consumer_points_per_mib` × tier 基点系数（`consumer_tiers` + credential→tier 分配）；供给侧按 `provider_points_per_mib` × 组合系数（`region_modifiers`、UTC 时段 `time_windows`、质量 `QualityModifiers`：成功率缺口/延迟超基线/relay 比例/掉线率逐项整数扣减并下限 `min_quality_bps`）；`combine_coeffs` 逐步整数向下取整并夹到 `1..=100_000` bps；`billable_basis = total | downlink`；`debit = apply_bps(points(rated_bytes, consumer_ppm), consumer_bps)`、`credit = min(apply_bps(points(rated_bytes, provider_ppm), provider_bps), debit)`、`fee = debit - credit`，全程整数且守恒。`RateTable::create/update/delete` 只允许改/删未生效版本，v1 与已生效版本不可变（`PricingError::Locked`），`recompute(rate_version, rated_bytes, coeffs)` 按旧卡重算历史事件。
+  - 账本：`Ledger::open_with_risk_and_rates` / `with_store_and_risk_and_rates` 注入共享 `Arc<RateTable>`；`finalize` 按 `event.start_ts_ms` 选卡并报价，`LedgerEntry` 追加向后兼容的 `rate_version`（默认 1）、`rated_bytes`、`consumer_coeff_bps`（默认 10_000）、`provider_coeff_bps`（默认 10_000），旧 WAL 缺省即 v1/1.0x 重放且金额余额不变；`Settlement`、`PendingLot` 与 `Mature` 分录携带费率戳；`billable_bytes` 仍保留 gateway 总字节事实用于对账，`rated_bytes` 记录实际计价字节；随后仍按 P2-3 日计分上限截断 `credit`（差额进平台费），`debit = credit + fee` 恒成立。
+  - API 与审计：`BillingPricingControl` trait + `PricingControlError`；`GET /api/v1/billing/rates`、`GET .../rates/{version}`（viewer），`POST .../rates`、`PUT .../rates/{version}`、`DELETE .../rates/{version}`（admin），`PUT .../pricing/tiers/{credential_hash}`（admin）、`PUT .../pricing/regions/{edge_id}`（admin）、`PUT .../pricing/quality/{edge_id}`（operator）；错误码 `400 invalid_pricing_request`、`404 rate_not_found`、`409 rate_card_locked|rate_conflict`、`500 pricing_storage_error`；每次成功/拒绝写 `billing.rate.create|update|delete`、`billing.pricing.tier|region|quality.set` 脱敏审计；Prometheus 新增 `meow_billing_rate_version` 并在 `meow_billing_rate_info` 暴露 `rate_id/rate_version/billable_basis`。
+  - Controller：`billing.rates_file`（默认 `wal_dir/rates.json`，0700 目录 / 0600 文件 / 临时文件+fsync+rename+父目录 fsync；缺失视为新部署默认 v1，损坏或版本不符 fail-closed；写失败 `restore` 回滚），`ControllerPricingControl` 让账本与 API 共享同一 `RateTable`，启动先加载费率表再打开账本。
+  - 测试：`meow-billing` `rates` 单测（默认卡复现 P1、整数系数与质量惩罚、tier/region/time/quality 报价、downlink、校验、CRUD 生效锁与快照往返）与 `tests/pricing.rs`（旧费率重算与 WAL 重启一致、仅生效后新事件用新卡、质量+地区+时段系数记录、tier+downlink 守恒、provider 溢价夹到 debit 守恒）及 `tests/api.rs` 费率 CRUD/RBAC/审计/锁定/指标；`tests/risk.rs` 旧 WAL 默认费率字段；`meow-controller` 新增 `e2e_pricing.rs` 覆盖 CRUD/RBAC/审计/生效锁、重启持久化 0600 与按新卡结算。
+  - 剩余：生产 OBS 管道需以 operator token 将各 edge 的成功率/延迟/relay 比例/掉线率经 `PUT /api/v1/billing/pricing/quality/{edge}` 推送（账本不主动抓取内核指标）；tier 分配与地区标签由 admin 经对应 API 维护并留审计。
 
 ### P2-5 住宅 IP 真实性校验与合规收口
 
@@ -164,7 +171,14 @@ P2-3（2026-12-22）：
 13. [x] `feat(controller): persist identity graph and run pending maturity sweep` — identities 持久化、周期解冻与 controller e2e。
 14. [x] `docs(billing): document P2-3 risk guardrails deployment` — 示例配置、签发脚本、清单、README 与进度勾选。
 
-后续 P2-4~P2-6 在各自启动时补对应设计章节并更新本表进度。
+P2-4（2026-12-22）：
+
+15. [x] `feat(billing): add versioned rate cards and integer pricing engine` — 费率卡片、整数基点定价、分录费率戳与账本/重放测试。
+16. [x] `feat(billing): expose rate card CRUD and pricing inputs API` — RBAC/审计 CRUD、tier/region/quality 输入、指标与 API 测试。
+17. [x] `feat(controller): persist rate table and wire differentiated pricing` — rates 持久化、controller 装配与 e2e。
+18. [x] `docs(billing): document P2-4 differentiated pricing deployment` — 示例配置、签发脚本、清单、README 与进度勾选。
+
+后续 P2-5~P2-6 在各自启动时补对应设计章节并更新本表进度。
 
 ## 7. P2-3 技术落点
 
@@ -193,3 +207,29 @@ P2-3（2026-12-22）：
 - `pool.rs` 的 reserve 拒绝分支增加 `BillingError::RiskRejected(_)`，走 `reject_billing`（`QuotaExceeded` 审计 + 告警 + 拨号错误），不依赖 `fail_closed`。
 - `remote_billing.rs` 的 `reserve_remote` 将 `"risk_rejected"` 映射为 `BillingError::RiskRejected("remote")`；finalize/release 的风险释放由账本返回 200，不会被 spool 无限重放。
 
+
+## 8. P2-4 技术落点
+
+### 8.1 费率卡片与整数定价（`crates/meow-billing/src/rates.rs`）
+
+- `RateCard { version, rate_id, effective_from_ts_ms, consumer_points_per_mib, provider_points_per_mib, billable_basis, consumer_tiers, region_modifiers, time_windows, quality, created_ts_ms, created_by }`；`NewRateCard` 为 admin 输入（不含 version/created）；`BillableBasis` 为 `total`（默认，`event.billable_bytes`）或 `downlink`（`event.bytes_in`）。
+- `ProviderQuality { success_bps, latency_ms, relay_ratio_bps, disconnect_bps }`；`QualityModifiers` 默认成功率缺口权重 10_000 bps、延迟基线 200ms 每 10ms 扣 5 bps、relay 权重 5_000 bps、掉线权重 10_000 bps、下限 5_000 bps；`coefficient_bps` 逐项整数扣减后夹到 `[min_quality_bps, 10_000]`。
+- `TimeWindow { start_hour, end_hour, coeff_bps }` 为 UTC 半开区间，可跨午夜（`start > end`），校验不重叠；`combine_coeffs` 将地区/时段/质量三个系数以 u128 逐步向下取整并夹到 `[1, 100_000]` bps；`apply_bps` 与 `points` 均整数向下取整。
+- `RateTable`（`RwLock`）：`create/update/delete` 只允许未生效卡片（`effective_from_ts_ms > now`），版本号由 `next_version` 单调分配且删除后不复用；v1 与已生效卡片不可变（`PricingError::Locked`），`effective_from_ts_ms` 必须严格递增；`set_tier/set_region/set_quality` 管理定价输入；`quote(event)` 按 `event.start_ts_ms` 选卡；`recompute(rate_version, rated_bytes, consumer_bps, provider_bps)` 供历史重算；`PricingSnapshot { version, next_version, cards, consumer_tiers, edge_regions, quality }` 持久化并逐项校验（版本严格递增、首卡必须 v1 且 effective=0）。
+
+### 8.2 账本与分录（`model.rs`、`ledger.rs`）
+
+- `LedgerEntry` 追加 `rate_version`（默认 1）、`consumer_coeff_bps`/`provider_coeff_bps`（默认 10_000）、`rated_bytes: Option<u64>`（旧 WAL 缺省 `None`），保持 `rate_id` 与 `billable_bytes`（gateway 总字节事实，用于对账）；`Settlement` 暴露 `rate_id/rate_version/rated_bytes/consumer_coeff_bps/provider_coeff_bps`。
+- `finalize` 在风控检查后 `rates.quote(event)` 取 `debit/raw_credit`，写入分录时 `stamp_rate` 记录费率卡版本、计价字节与两个系数；随后仍按 P2-3 每 edge 日上限截断 `credit`（差额进平台费），因此 `debit = credit + fee` 始终成立；`billable_basis = downlink` 时按 `bytes_in` 计价但 `billable_bytes` 保持总字节。
+- `PendingLot` 与 `Mature` 分录沿用原 Credit 的费率戳；`Ledger::rate_table()` 暴露共享表；旧 `open_with_risk` / `with_store_and_risk` 仍可用并使用默认 `p1-flat` 表。
+
+### 8.3 API 与 controller 装配（`api.rs`、`crates/meow-controller`）
+
+- `BillingPricingControl` trait 方法 `snapshot/get/create/update/delete/set_tier/set_region/set_quality`；`PricingControlError { Invalid|NotFound|Locked|Conflict|Storage }` 由 `PricingError` 转换。
+- 路由：`GET /api/v1/billing/rates`、`GET .../rates/{version}`（viewer）；`POST .../rates`、`PUT .../rates/{version}`、`DELETE .../rates/{version}`、`PUT .../pricing/tiers/{credential_hash}`、`PUT .../pricing/regions/{edge_id}`（admin）；`PUT .../pricing/quality/{edge_id}`（operator）。错误：`400 invalid_pricing_request`、`404 rate_not_found`、`409 rate_card_locked|rate_conflict`、`500 pricing_storage_error`。审计动作：`billing.rate.create|update|delete`、`billing.pricing.tier|region|quality.set`（含拒绝与冲突结果）。
+- Prometheus：`meow_billing_rate_info{rate_id,rate_version,billable_basis,min_billable_bytes,billable_outcome}` 与 `meow_billing_rate_version` 反映当前生效卡。
+- Controller：`billing.rates_file`（默认 `wal_dir/rates.json`），`ControllerPricingControl` 复用 0700/0600/原子重写+fsync 模式，写失败 `restore` 回滚并返回 `Storage`；`build()` 先加载费率表再 `Ledger::open_with_risk_and_rates`，同一 `RateTable` 注入账本与 API。
+
+### 8.4 质量指标输入边界
+
+- 账本只在结算时读取 `RateTable` 中已写入的质量快照，不在转发或结算路径做任何外部查询。生产由 OBS 聚合器以 operator token 定期调 `PUT /api/v1/billing/pricing/quality/{edge_id}` 推送每条 edge 的成功率/延迟/relay 比例/掉线率；未推送的 edge 质量系数为 1.0x。tier 分配与地区标签由 admin 通过对应 API 维护并在审计中留痕。

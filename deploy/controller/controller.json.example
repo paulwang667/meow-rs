@@ -48,6 +48,7 @@
     "ingest_token": { "env": "MEOW_CP_BILLING_INGEST_TOKEN" },
     "ownership_file": "/var/lib/meow-controller/billing/ownership.json",
     "identities_file": "/var/lib/meow-controller/billing/identities.json",
+    "rates_file": "/var/lib/meow-controller/billing/rates.json",
     "risk": {
       "per_edge_daily_credit_cap": 1000000,
       "per_account_daily_reserve_cap": 1000000,

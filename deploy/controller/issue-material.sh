@@ -45,6 +45,12 @@
 # (unlink) tokens. New accounts/edges earn pending provider points until the
 # T+1 trust window matures them.
 #
+# Differentiated pricing (P2-4): the versioned rate table and current tier/
+# region/quality inputs persist to billing/rates.json (0600). Manage cards with
+# admin tokens via GET/POST/PUT/DELETE /api/v1/billing/rates; pricing inputs
+# use PUT /api/v1/billing/pricing/{tiers,regions,quality}/{id} (admin for
+# tiers/regions, operator for quality). Defaults keep the P1 flat rate.
+#
 # Requires: openssl (3.x), POSIX sh utilities.
 
 set -euo pipefail
@@ -73,7 +79,7 @@ while [[ $# -gt 0 ]]; do
     --force) FORCE=1; shift ;;
     --rotate-ca) ROTATE_CA=1; FORCE=1; shift ;;
     -h|--help)
-      sed -n '2,48p' "$0"
+      sed -n '2,54p' "$0"
       exit 0
       ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -227,6 +233,7 @@ cat > "$CTRL_JSON" <<EOF
     "ingest_token": { "file": "$OUT_DIR/secrets/ingest.token" },
     "ownership_file": "$OUT_DIR/billing/ownership.json",
     "identities_file": "$OUT_DIR/billing/identities.json",
+    "rates_file": "$OUT_DIR/billing/rates.json",
     "risk": {
       "per_edge_daily_credit_cap": 1000000,
       "per_account_daily_reserve_cap": 1000000,

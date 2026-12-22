@@ -347,6 +347,15 @@ byte cap, burst/velocity/circular-flow checks) are enforced by the ledger and
 return no provider points; the gateway still receives 200. Covered by
 `tests/remote_billing.rs` and `tests/e2e_billing.rs`.
 
+**Differentiated pricing (P2-4).** Gateways keep reporting raw gateway facts
+(`bytes_out`/`bytes_in`, `billable_bytes`, start/end timestamps); the controller
+prices each settlement with the versioned rate card in effect at
+`start_ts_ms`, applying consumer tier and provider region/time/quality integer
+basis-point coefficients (optionally pricing downlink `bytes_in` only). The
+applied `rate_version`, `rated_bytes` and coefficients are stored on the ledger
+entries, so no gateway configuration changes are needed and historical events
+replay with their original rate. See `docs/specs/meow-billing-p2-plan.md` §8.
+
 ## Tests
 
 ```bash
