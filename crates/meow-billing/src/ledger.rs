@@ -126,17 +126,19 @@ impl Ledger {
     pub fn bind_edge_at(&self, edge_id: &str, owner_id: &str, ts_ms: u64) {
         let mut state = self.state.lock();
         let spans = state.edge_history.entry(edge_id.to_owned()).or_default();
+        let mut effective_from = ts_ms;
         if let Some(last) = spans.last_mut() {
+            effective_from = effective_from.max(last.from_ts_ms);
             if last.until_ts_ms.is_none() {
-                if last.owner_id == owner_id && last.from_ts_ms <= ts_ms {
+                if last.owner_id == owner_id {
                     return;
                 }
-                last.until_ts_ms = Some(ts_ms.max(last.from_ts_ms));
+                last.until_ts_ms = Some(effective_from);
             }
         }
         spans.push(EdgeOwnerSpan {
             owner_id: owner_id.to_owned(),
-            from_ts_ms: ts_ms,
+            from_ts_ms: effective_from,
             until_ts_ms: None,
         });
     }

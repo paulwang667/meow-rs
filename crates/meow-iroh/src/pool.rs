@@ -114,6 +114,12 @@ impl std::fmt::Debug for ResidentialPoolGroup {
     }
 }
 
+/// P2-2: pool selection only considers edges with an active owner agreement
+/// once the controller has installed an authorization set.
+fn member_authorized(member: &IrohAdapter) -> bool {
+    crate::authorization::is_edge_authorized(&crate::billing::edge_id_hex(member.endpoint_id()))
+}
+
 impl ResidentialPoolGroup {
     pub fn new(config: PoolConfig, members: Vec<Arc<IrohAdapter>>) -> Self {
         // Config parsing is synchronous (no Tokio runtime), so we do NOT
@@ -187,8 +193,9 @@ impl ResidentialPoolGroup {
     }
 
     /// Resolve the candidate member set for a flow: online edges whose
-    /// declared tags satisfy the targeting and whose circuit is not open.
-    /// Fail-closed when targeting is present but nothing matches.
+    /// declared tags satisfy the targeting, whose circuit is not open and,
+    /// when a controller authorization set is installed, whose owner
+    /// agreement is active (P2-2). Fail-closed when nothing matches.
     fn candidates(&self, targeting: &Targeting) -> Result<Vec<Arc<IrohAdapter>>> {
         let mut out: Vec<Arc<IrohAdapter>> = self
             .members
@@ -197,6 +204,7 @@ impl ResidentialPoolGroup {
                 m.is_online()
                     && (!self.config.targeting || targeting::tags_match(m.tags(), targeting))
                     && !self.breaker.is_open(&m.endpoint_id())
+                    && member_authorized(m)
             })
             .cloned()
             .collect();
@@ -212,8 +220,13 @@ impl ResidentialPoolGroup {
             )));
         }
         if out.is_empty() {
+            let suffix = if crate::authorization::enforcement_enabled() {
+                " (authorization enforced)"
+            } else {
+                ""
+            };
             return Err(MeowError::Proxy(format!(
-                "residential-pool '{}': no online edge available",
+                "residential-pool '{}': no online edge available{suffix}",
                 self.config.name
             )));
         }
@@ -529,7 +542,7 @@ impl ProxyAdapter for ResidentialPoolGroup {
                     .members
                     .iter()
                     .find(|m| m.endpoint_id() == bound)
-                    .filter(|m| m.is_online());
+                    .filter(|m| m.is_online() && member_authorized(m));
                 if let Some(member) = member {
                     return match member.dial_tcp(metadata).await {
                         Ok(conn) => {
@@ -585,7 +598,7 @@ impl ProxyAdapter for ResidentialPoolGroup {
                 // re-picking, so the session never leaks to a different geo.
                 if self.config.sticky_strict {
                     let err = MeowError::Proxy(format!(
-                        "residential-pool '{}': sticky edge {} is offline (strict mode)",
+                        "residential-pool '{}': sticky edge {} is offline or unauthorized (strict mode)",
                         self.config.name,
                         bound.fmt_short()
                     ));
@@ -781,7 +794,7 @@ mod tests {
     use crate::gateway::IrohGateway;
     use crate::targeting::EdgeTags;
     use smol_str::SmolStr;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     fn adapter(name: &str, byte: u8, region: Option<&str>, city: Option<&str>) -> Arc<IrohAdapter> {
         let gw = IrohGateway::new([0x11; 32], Some(HashMap::new()), Duration::from_secs(1));
@@ -805,8 +818,15 @@ mod tests {
         Arc::new(adapter)
     }
 
+    fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+        crate::authorization::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn candidates_fail_closed_on_unmatched_geo() {
+        let _guard = test_guard();
         let g = ResidentialPoolGroup::new(
             PoolConfig::default(),
             vec![adapter("la", 1, Some("us"), Some("la"))],
@@ -817,6 +837,7 @@ mod tests {
 
     #[test]
     fn candidates_match_geo() {
+        let _guard = test_guard();
         let g = ResidentialPoolGroup::new(
             PoolConfig::default(),
             vec![
@@ -832,6 +853,7 @@ mod tests {
 
     #[test]
     fn sticky_reuses_same_edge_across_picks() {
+        let _guard = test_guard();
         let g = ResidentialPoolGroup::new(
             PoolConfig::default(),
             vec![
@@ -848,6 +870,7 @@ mod tests {
 
     #[test]
     fn no_session_round_robins() {
+        let _guard = test_guard();
         let g = ResidentialPoolGroup::new(
             PoolConfig::default(),
             vec![
@@ -863,12 +886,14 @@ mod tests {
 
     #[test]
     fn validate_rejects_untagged_member_when_targeting() {
+        let _guard = test_guard();
         let g = ResidentialPoolGroup::new(PoolConfig::default(), vec![adapter("a", 1, None, None)]);
         assert!(g.validate().is_err());
     }
 
     #[test]
     fn member_proxies_and_members_agree() {
+        let _guard = test_guard();
         let g = ResidentialPoolGroup::new(
             PoolConfig::default(),
             vec![
@@ -879,5 +904,50 @@ mod tests {
         let names: Vec<String> = g.members().unwrap();
         assert_eq!(names, vec!["a", "b"]);
         assert_eq!(g.member_proxies().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn unauthorized_edges_are_excluded_from_selection() {
+        let _guard = test_guard();
+        let a = adapter("a", 1, Some("us"), None);
+        let b = adapter("b", 2, Some("us"), None);
+        let a_id = crate::billing::edge_id_hex(a.endpoint_id());
+        let b_id = crate::billing::edge_id_hex(b.endpoint_id());
+        let g = ResidentialPoolGroup::new(PoolConfig::default(), vec![a, b]);
+        let t = targeting::parse_username("acme");
+
+        // Enforcement off: both edges are candidates.
+        crate::authorization::set_authorized_edges(None);
+        let names: Vec<String> = g
+            .candidates(&t)
+            .unwrap()
+            .iter()
+            .map(|m| m.name().to_string())
+            .collect();
+        assert_eq!(names, vec!["a", "b"]);
+
+        // Only `a` is authorized: `b` can never be picked.
+        let mut set = HashSet::new();
+        set.insert(a_id);
+        crate::authorization::set_authorized_edges(Some(set));
+        let c = g.candidates(&t).unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].name(), "a");
+
+        // Revoking the last authorized edge leaves no dispatchable candidate.
+        let mut set = HashSet::new();
+        set.insert(b_id);
+        crate::authorization::set_authorized_edges(Some(set));
+        let names: Vec<String> = g
+            .candidates(&t)
+            .unwrap()
+            .iter()
+            .map(|m| m.name().to_string())
+            .collect();
+        assert_eq!(names, vec!["b"]);
+        crate::authorization::set_authorized_edges(Some(HashSet::new()));
+        assert!(g.candidates(&t).is_err());
+
+        crate::authorization::set_authorized_edges(None);
     }
 }

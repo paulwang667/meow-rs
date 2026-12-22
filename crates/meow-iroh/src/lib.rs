@@ -15,6 +15,7 @@
 
 pub mod acl;
 pub mod adapter;
+pub mod authorization;
 pub mod billing;
 pub mod breaker;
 pub mod compliance;
@@ -34,6 +35,7 @@ pub use adapter::{
     adapter_by_name, all_adapters, register_adapter, shared_adapter, IrohAdapter,
     IrohAdapterConfig, SharedAdapter,
 };
+pub use authorization::{enforcement_enabled, is_edge_authorized, set_authorized_edges};
 pub use billing::{
     credential_hash, edge_id_hex, BillingConn, BillingContext, ChannelBillingSink,
     BILLING_CHANNEL_CAPACITY,

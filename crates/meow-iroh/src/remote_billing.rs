@@ -55,6 +55,7 @@ const REPLY_GRACE: Duration = Duration::from_secs(2);
 const RESERVE_PATH: &str = "/api/v1/billing/ingest/reserve";
 const FINALIZE_PATH: &str = "/api/v1/billing/ingest/finalize";
 const RELEASE_PATH: &str = "/api/v1/billing/ingest/release";
+const AUTHORIZED_EDGES_PATH: &str = "/api/v1/billing/ingest/edges/authorized";
 
 /// Gateway-side remote settlement configuration. Secrets are carried only in
 /// memory and redacted from `Debug`.
@@ -425,6 +426,10 @@ struct RemoteWorker {
     max_spool: usize,
     pending: Vec<SpoolOp>,
     offline: bool,
+    /// Whether the authorization feed has been synced at least once. Until
+    /// then enforcement stays disabled so a cold start with a temporarily
+    /// unreachable controller does not black-hole every edge.
+    authorization_synced: bool,
     counters: Arc<Counters>,
 }
 
@@ -460,6 +465,7 @@ impl RemoteWorker {
             retry_interval: config.retry_interval,
             max_spool: config.max_spool,
             offline: !pending.is_empty(),
+            authorization_synced: false,
             pending,
             counters,
         })
@@ -467,11 +473,63 @@ impl RemoteWorker {
 
     fn run(&mut self, rx: &Receiver<Command>) {
         self.flush_pending();
+        self.refresh_authorized_edges();
         loop {
             match rx.recv_timeout(self.retry_interval) {
                 Ok(command) => self.handle(command),
-                Err(RecvTimeoutError::Timeout) => self.flush_pending(),
+                Err(RecvTimeoutError::Timeout) => {
+                    self.flush_pending();
+                    self.refresh_authorized_edges();
+                }
                 Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+
+    /// Poll the controller's dispatchable edge set (P2-2). Once installed,
+    /// the pool refuses any edge outside the last known set; a poll failure
+    /// keeps the previous set rather than silently re-admitting revoked edges.
+    fn refresh_authorized_edges(&mut self) {
+        #[derive(Deserialize)]
+        struct Edge {
+            edge_id: String,
+        }
+        #[derive(Deserialize)]
+        struct Body {
+            #[serde(default)]
+            edges: Vec<Edge>,
+        }
+        let url = format!("{}{}", self.base, AUTHORIZED_EDGES_PATH);
+        let result = self
+            .client
+            .get(url)
+            .bearer_auth(&self.token)
+            .send()
+            .and_then(reqwest::blocking::Response::error_for_status)
+            .and_then(reqwest::blocking::Response::json::<Body>);
+        match result {
+            Ok(body) => {
+                let edges: std::collections::HashSet<String> =
+                    body.edges.into_iter().map(|e| e.edge_id).collect();
+                let count = edges.len();
+                crate::authorization::set_authorized_edges(Some(edges));
+                if !self.authorization_synced {
+                    tracing::info!(
+                        authorized_edges = count,
+                        "billing edge authorization synced"
+                    );
+                }
+                self.authorization_synced = true;
+            }
+            Err(e) => {
+                if self.authorization_synced {
+                    tracing::debug!(error = %e, "billing edge authorization refresh failed; keeping last known set");
+                } else {
+                    tracing::warn!(
+                        error = %e,
+                        "billing edge authorization feed unavailable; enforcement stays off until first sync"
+                    );
+                }
             }
         }
     }

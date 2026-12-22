@@ -6,20 +6,29 @@
 //! plane, and sweeps expired reservations. Billing stays off by default.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
 use meow_billing::api::{
     billing_ingest_router, billing_router, AuditSnapshot, AuditSource, BillingApiState,
-    BillingAudit, BillingAuditRecord, BillingAuth, BillingIngestAuth, BillingIngestState,
-    BillingPrincipal, BillingRole, BillingRuntimeMetrics,
+    BillingAudit, BillingAuditRecord, BillingAuth, BillingEdgeOwnership, BillingIngestAuth,
+    BillingIngestState, BillingPrincipal, BillingRole, BillingRuntimeMetrics, EdgeOwnerError,
+    EdgeOwnershipChange, EdgeOwnershipView,
 };
 use meow_billing::{Ledger, BILLABLE_OUTCOME, MIN_BILLABLE_BYTES};
 use meow_common::BillingSink;
 use meow_control_plane::actuator::{EndpointResolver, HttpAuditFetcher};
 use meow_control_plane::audit::{redact_json, AuditEntry, AuditLog};
+use meow_control_plane::ownership::{
+    EdgeOwnership, OwnershipAction, OwnershipError, OwnershipEvent, OwnershipSnapshot,
+    CURRENT_AGREEMENT_VERSION,
+};
 use meow_control_plane::rbac::{AuthStore, Principal, Role};
+use meow_control_plane::registry::InstanceRegistry;
 use meow_control_plane::server::AppState;
 use meow_iroh::ChannelBillingSink;
 use tokio::sync::watch;
@@ -99,6 +108,247 @@ impl AuditSource for KernelAuditSource {
     }
 }
 
+/// P2-2 authoritative ownership bridge: wraps the registry's ownership store
+/// with durable persistence, keeps the ledger's event-time attribution spans
+/// and the gateway authorization set in sync, and maps registry errors to the
+/// billing API contract.
+pub struct ControllerEdgeOwnership {
+    registry: Arc<InstanceRegistry>,
+    ledger: Arc<Ledger>,
+    path: PathBuf,
+    persist_lock: Mutex<()>,
+}
+
+impl ControllerEdgeOwnership {
+    pub fn new(registry: Arc<InstanceRegistry>, ledger: Arc<Ledger>, path: PathBuf) -> Self {
+        Self {
+            registry,
+            ledger,
+            path,
+            persist_lock: Mutex::new(()),
+        }
+    }
+
+    fn lock_persist(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.persist_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Load the persisted ownership snapshot into the registry. A missing
+    /// file is a fresh deployment; a corrupt one fails closed.
+    pub fn load_from_disk(&self) -> Result<bool, String> {
+        let bytes = match fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(format!(
+                    "cannot read ownership file {}: {e}",
+                    self.path.display()
+                ))
+            }
+        };
+        let snapshot: OwnershipSnapshot = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("invalid ownership file {}: {e}", self.path.display()))?;
+        self.registry.ownership().restore(snapshot)?;
+        Ok(true)
+    }
+
+    /// Atomically rewrite the ownership snapshot (0700 dir, 0600 file, fsync).
+    pub fn persist(&self) -> Result<(), String> {
+        let snapshot = self.registry.ownership().snapshot();
+        let body = serde_json::to_vec_pretty(&snapshot)
+            .map_err(|e| format!("ownership serialization failed: {e}"))?;
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create ownership directory: {e}"))?;
+                restrict_mode(parent, 0o700);
+            }
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        let mut options = OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
+            .map_err(|e| format!("ownership file open failed: {e}"))?;
+        file.write_all(&body)
+            .map_err(|e| format!("ownership write failed: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("ownership fsync failed: {e}"))?;
+        drop(file);
+        fs::rename(&tmp, &self.path).map_err(|e| format!("ownership rename failed: {e}"))?;
+        restrict_mode(&self.path, 0o600);
+        if let Some(dir) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(d) = fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    }
+
+    /// Replay the append-only ownership history into the ledger as
+    /// effective-dated spans (startup after restore + config seeding).
+    pub fn replay_into_ledger(&self) {
+        for event in self.registry.ownership().all_history() {
+            match event.action {
+                OwnershipAction::Bind | OwnershipAction::Change => {
+                    self.ledger
+                        .bind_edge_at(&event.edge_id, &event.owner_id, event.ts_ms);
+                }
+                OwnershipAction::Revoke => {
+                    self.ledger.revoke_edge_at(&event.edge_id, event.ts_ms);
+                }
+            }
+        }
+    }
+}
+
+fn sync_gateway_authorization(registry: &InstanceRegistry) {
+    let edges: HashSet<String> = registry
+        .ownership()
+        .authorized()
+        .into_iter()
+        .map(|record| record.edge_id)
+        .collect();
+    meow_iroh::set_authorized_edges(Some(edges));
+}
+
+fn ownership_view(record: &EdgeOwnership) -> EdgeOwnershipView {
+    EdgeOwnershipView {
+        edge_id: record.edge_id.clone(),
+        owner_id: record.owner_id.clone(),
+        agreement_version: record.agreement_version.clone(),
+        accepted_ts_ms: record.accepted_ts_ms,
+        accepted_by: record.accepted_by.clone(),
+        active: record.is_active(),
+        revoked_ts_ms: record.revoked_ts_ms,
+        revoked_by: record.revoked_by.clone(),
+        revoke_reason: record.revoke_reason.clone(),
+    }
+}
+
+fn ownership_change(event: &OwnershipEvent) -> EdgeOwnershipChange {
+    EdgeOwnershipChange {
+        seq: event.seq,
+        ts_ms: event.ts_ms,
+        actor: event.actor.clone(),
+        edge_id: event.edge_id.clone(),
+        action: event.action.as_str().to_owned(),
+        owner_id: event.owner_id.clone(),
+        previous_owner_id: event.previous_owner_id.clone(),
+        agreement_version: event.agreement_version.clone(),
+        reason: event.reason.clone(),
+    }
+}
+
+fn ownership_error(err: OwnershipError) -> EdgeOwnerError {
+    match err {
+        OwnershipError::Invalid(msg) => EdgeOwnerError::Invalid(msg),
+        OwnershipError::NotFound => EdgeOwnerError::NotFound,
+    }
+}
+
+impl BillingEdgeOwnership for ControllerEdgeOwnership {
+    fn bind(
+        &self,
+        edge_id: &str,
+        owner_id: &str,
+        agreement_version: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<EdgeOwnershipView, EdgeOwnerError> {
+        let _guard = self.lock_persist();
+        let before = self.registry.ownership().snapshot();
+        let record = self
+            .registry
+            .ownership()
+            .bind(edge_id, owner_id, agreement_version, actor, ts_ms)
+            .map_err(ownership_error)?;
+        if let Err(e) = self.persist() {
+            let _ = self.registry.ownership().restore(before);
+            return Err(EdgeOwnerError::Storage(e));
+        }
+        self.ledger
+            .bind_edge_at(edge_id, &record.owner_id, record.accepted_ts_ms);
+        sync_gateway_authorization(&self.registry);
+        Ok(ownership_view(&record))
+    }
+
+    fn revoke(
+        &self,
+        edge_id: &str,
+        actor: &str,
+        reason: &str,
+        ts_ms: u64,
+    ) -> Result<EdgeOwnershipView, EdgeOwnerError> {
+        let _guard = self.lock_persist();
+        let before = self.registry.ownership().snapshot();
+        let record = self
+            .registry
+            .ownership()
+            .revoke(edge_id, actor, reason, ts_ms)
+            .map_err(ownership_error)?;
+        if let Err(e) = self.persist() {
+            let _ = self.registry.ownership().restore(before);
+            return Err(EdgeOwnerError::Storage(e));
+        }
+        self.ledger.revoke_edge_at(edge_id, ts_ms);
+        sync_gateway_authorization(&self.registry);
+        Ok(ownership_view(&record))
+    }
+
+    fn get(&self, edge_id: &str) -> Option<EdgeOwnershipView> {
+        self.registry
+            .ownership()
+            .get(edge_id)
+            .as_ref()
+            .map(ownership_view)
+    }
+
+    fn list(&self) -> Vec<EdgeOwnershipView> {
+        self.registry
+            .ownership()
+            .list()
+            .iter()
+            .map(ownership_view)
+            .collect()
+    }
+
+    fn history(&self, edge_id: &str) -> Vec<EdgeOwnershipChange> {
+        self.registry
+            .ownership()
+            .history(edge_id)
+            .iter()
+            .map(ownership_change)
+            .collect()
+    }
+
+    fn authorized(&self) -> Vec<EdgeOwnershipView> {
+        self.registry
+            .ownership()
+            .authorized()
+            .iter()
+            .map(ownership_view)
+            .collect()
+    }
+}
+
+fn restrict_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
 /// Everything `serve_state` needs to mount and drive billing.
 pub struct BillingRuntime {
     pub ledger: Arc<Ledger>,
@@ -124,9 +374,52 @@ pub fn build(
     }
     let wal = cfg.wal_path();
     let ledger = Arc::new(Ledger::open(&wal).map_err(|e| format!("billing WAL open failed: {e}"))?);
+    // P2-2: the registry is authoritative for edge ownership. Restore the
+    // durable history first, then seed legacy static config only for edges
+    // that have no persisted record yet.
+    let ownership = Arc::new(ControllerEdgeOwnership::new(
+        Arc::clone(&state.registry),
+        Arc::clone(&ledger),
+        cfg.ownership_path(),
+    ));
+    ownership
+        .load_from_disk()
+        .map_err(|e| format!("billing ownership load failed: {e}"))?;
+    let now = crate::now_ms();
+    let mut seeded_edges = Vec::new();
     for owner in &cfg.edge_owners {
-        ledger.link_edge(&owner.edge_id, &owner.owner_id);
+        if state.registry.ownership().get(&owner.edge_id).is_none() {
+            state
+                .registry
+                .ownership()
+                .bind(
+                    &owner.edge_id,
+                    &owner.owner_id,
+                    CURRENT_AGREEMENT_VERSION,
+                    "config:billing.edge_owners",
+                    now,
+                )
+                .map_err(|e| format!("billing.edge_owners seed failed: {e}"))?;
+            seeded_edges.push(owner.edge_id.clone());
+        }
     }
+    if !seeded_edges.is_empty() {
+        ownership
+            .persist()
+            .map_err(|e| format!("billing ownership persist failed: {e}"))?;
+    }
+    ownership.replay_into_ledger();
+    // Compatibility for pre-P2-2 static deployments: a seeded config owner
+    // covers events that started before this upgrade (effective from ts 0).
+    for edge_id in &seeded_edges {
+        if let Some(record) = state.registry.ownership().get(edge_id) {
+            ledger.link_edge(edge_id, &record.owner_id);
+        }
+    }
+    // P2-2: unconfigured/revoked edges must not be dispatchable in the
+    // in-process gateway either. Remote gateways poll the same set over the
+    // ingest authorization endpoint.
+    sync_gateway_authorization(&state.registry);
     // Initial grants are idempotent across restarts: WAL replay already
     // restored the account's entries, so skip accounts that are not new.
     for grant in &cfg.grants {
@@ -149,11 +442,13 @@ pub fn build(
             .map(|e| e.instance_id.clone())
             .collect(),
     );
+    let ownership_api: Arc<dyn BillingEdgeOwnership> = Arc::clone(&ownership) as _;
     let api_state = BillingApiState {
         ledger: Arc::clone(&ledger),
         auth: Arc::new(ControllerBillingAuth(Arc::clone(&state.auth))),
         audit: Arc::new(ControllerBillingAudit(Arc::clone(&state.audit))),
         audit_source: Arc::new(KernelAuditSource { fetcher }),
+        ownership: Arc::clone(&ownership_api),
     };
     // P2-1: gateway ingest is mounted only with a dedicated token. The token
     // lives in its own AuthStore so it is disjoint from RBAC principals.
@@ -176,6 +471,7 @@ pub fn build(
             Some(billing_ingest_router(BillingIngestState {
                 ledger: Arc::clone(&ledger),
                 auth: Arc::new(ControllerBillingIngestAuth(Arc::new(ingest_auth))),
+                ownership: Arc::clone(&ownership_api),
             }))
         }
         None => None,

@@ -146,6 +146,7 @@ fn enabled_billing(dir: &Path) -> BillingRuntimeConfig {
         queue_capacity: Some(64),
         sweep_interval_secs: Some(1),
         ingest_token: None,
+        ownership_file: None,
         edge_owners: vec![EdgeOwnerConfig {
             edge_id: EDGE.into(),
             owner_id: "owner-a".into(),
@@ -592,6 +593,7 @@ async fn ingest_route_requires_configured_token_and_rejects_empty_secret() {
         queue_capacity: Some(16),
         sweep_interval_secs: Some(1),
         ingest_token: Some(file_secret(write_secret(dir2.path(), "empty.token", ""))),
+        ownership_file: None,
         edge_owners: Vec::new(),
         grants: Vec::new(),
     };

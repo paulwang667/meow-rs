@@ -99,6 +99,16 @@ pub struct OwnershipEvent {
     pub reason: Option<String>,
 }
 
+impl OwnershipAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bind => "bind",
+            Self::Change => "change",
+            Self::Revoke => "revoke",
+        }
+    }
+}
+
 /// Durable snapshot of the ownership registry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnershipSnapshot {
@@ -381,14 +391,16 @@ impl EdgeOwnershipStore {
         for edge in snapshot.edges {
             edges.insert(edge.edge_id.clone(), edge);
         }
+        let mut history = snapshot.history;
+        history.sort_by_key(|event| event.seq);
         let mut next_seq = 0;
-        for event in &snapshot.history {
+        for event in &history {
             validate_edge_id(&event.edge_id).map_err(|e| format!("ownership history: {e}"))?;
             next_seq = next_seq.max(event.seq + 1);
         }
         let mut inner = self.write();
         inner.edges = edges;
-        inner.history = snapshot.history;
+        inner.history = history;
         inner.next_seq = next_seq;
         Ok(())
     }

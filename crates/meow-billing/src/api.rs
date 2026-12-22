@@ -17,7 +17,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::ledger::Ledger;
@@ -102,6 +102,77 @@ impl AuditSource for StaticAuditSource {
     }
 }
 
+/// Public view of one edge ownership agreement (P2-2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeOwnershipView {
+    pub edge_id: String,
+    pub owner_id: String,
+    pub agreement_version: String,
+    pub accepted_ts_ms: u64,
+    pub accepted_by: String,
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_ts_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoke_reason: Option<String>,
+}
+
+/// One audit-visible ownership history record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeOwnershipChange {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub actor: String,
+    pub edge_id: String,
+    /// `bind` | `change` | `revoke`.
+    pub action: String,
+    pub owner_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_owner_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agreement_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Error returned by the injected ownership store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EdgeOwnerError {
+    Invalid(&'static str),
+    NotFound,
+    Storage(String),
+}
+
+/// Hook for the authoritative edge ownership registry (CP-01
+/// `InstanceRegistry` in production). Implementations persist bind/revoke
+/// changes and sync the ledger attribution spans.
+pub trait BillingEdgeOwnership: Send + Sync {
+    fn bind(
+        &self,
+        edge_id: &str,
+        owner_id: &str,
+        agreement_version: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<EdgeOwnershipView, EdgeOwnerError>;
+
+    fn revoke(
+        &self,
+        edge_id: &str,
+        actor: &str,
+        reason: &str,
+        ts_ms: u64,
+    ) -> Result<EdgeOwnershipView, EdgeOwnerError>;
+
+    fn get(&self, edge_id: &str) -> Option<EdgeOwnershipView>;
+    fn list(&self) -> Vec<EdgeOwnershipView>;
+    fn history(&self, edge_id: &str) -> Vec<EdgeOwnershipChange>;
+    /// Currently authorized edges only (dispatchable set).
+    fn authorized(&self) -> Vec<EdgeOwnershipView>;
+}
+
 /// Shared state behind every billing handler.
 #[derive(Clone)]
 pub struct BillingApiState {
@@ -109,6 +180,7 @@ pub struct BillingApiState {
     pub auth: Arc<dyn BillingAuth>,
     pub audit: Arc<dyn BillingAudit>,
     pub audit_source: Arc<dyn AuditSource>,
+    pub ownership: Arc<dyn BillingEdgeOwnership>,
 }
 
 #[derive(Debug)]
@@ -463,6 +535,150 @@ async fn get_prometheus_metrics(
         .into_response())
 }
 
+fn ownership_error(err: &EdgeOwnerError) -> ApiError {
+    match err {
+        EdgeOwnerError::Invalid(msg) => ApiError(StatusCode::BAD_REQUEST, msg),
+        EdgeOwnerError::NotFound => ApiError(StatusCode::NOT_FOUND, "edge_not_found"),
+        EdgeOwnerError::Storage(_) => {
+            ApiError(StatusCode::INTERNAL_SERVER_ERROR, "ownership_storage_error")
+        }
+    }
+}
+
+/// `GET /api/v1/billing/edges` — every edge ownership record (viewer+).
+async fn get_edges(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Viewer)?;
+    Ok(Json(json!({"edges": state.ownership.list()})))
+}
+
+/// `GET /api/v1/billing/edges/{edge_id}` — current agreement + history.
+async fn get_edge(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(edge_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Viewer)?;
+    let edge = state
+        .ownership
+        .get(&edge_id)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "edge_not_found"))?;
+    let history = state.ownership.history(&edge_id);
+    Ok(Json(json!({"edge": edge, "history": history})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindOwnerRequest {
+    owner_id: String,
+    agreement_version: String,
+}
+
+/// `POST /api/v1/billing/edges/{edge_id}/owner` — bind/change an edge owner
+/// with a versioned owner-consent agreement (operator+). Audited with the
+/// actor principal and acceptance timestamp.
+async fn post_edge_owner(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(edge_id): Path<String>,
+    Json(body): Json<BindOwnerRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Operator)?;
+    let ts_ms = now_ms();
+    match state.ownership.bind(
+        &edge_id,
+        &body.owner_id,
+        &body.agreement_version,
+        &actor.id,
+        ts_ms,
+    ) {
+        Ok(view) => {
+            audit(
+                &state,
+                &actor.id,
+                "billing.edge.owner.bind",
+                &edge_id,
+                "ok",
+                Some(json!({
+                    "owner_id": view.owner_id,
+                    "agreement_version": view.agreement_version,
+                    "accepted_ts_ms": view.accepted_ts_ms,
+                    "active": view.active,
+                })),
+            );
+            Ok(Json(json!({"edge": view})))
+        }
+        Err(err) => {
+            let api_err = ownership_error(&err);
+            audit(
+                &state,
+                &actor.id,
+                "billing.edge.owner.bind",
+                &edge_id,
+                api_err.1,
+                Some(json!({
+                    "owner_id": body.owner_id,
+                    "agreement_version": body.agreement_version,
+                })),
+            );
+            Err(api_err)
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeOwnerRequest {
+    reason: String,
+}
+
+/// `POST /api/v1/billing/edges/{edge_id}/revoke` — revoke the active owner
+/// agreement (admin only). Idempotent for an already revoked edge.
+async fn post_edge_revoke(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(edge_id): Path<String>,
+    Json(body): Json<RevokeOwnerRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Admin)?;
+    let ts_ms = now_ms();
+    match state
+        .ownership
+        .revoke(&edge_id, &actor.id, &body.reason, ts_ms)
+    {
+        Ok(view) => {
+            audit(
+                &state,
+                &actor.id,
+                "billing.edge.owner.revoke",
+                &edge_id,
+                "ok",
+                Some(json!({
+                    "owner_id": view.owner_id,
+                    "revoked_ts_ms": view.revoked_ts_ms,
+                    "reason": body.reason,
+                    "active": view.active,
+                })),
+            );
+            Ok(Json(json!({"edge": view})))
+        }
+        Err(err) => {
+            let api_err = ownership_error(&err);
+            audit(
+                &state,
+                &actor.id,
+                "billing.edge.owner.revoke",
+                &edge_id,
+                api_err.1,
+                Some(json!({"reason": body.reason})),
+            );
+            Err(api_err)
+        }
+    }
+}
+
 /// Build the billing router. Mount with `Router::merge` on the control plane;
 /// the Bearer middleware only wraps billing routes.
 pub fn billing_router(state: BillingApiState) -> Router {
@@ -475,6 +691,16 @@ pub fn billing_router(state: BillingApiState) -> Router {
         .route(
             "/api/v1/billing/metrics/prometheus",
             get(get_prometheus_metrics),
+        )
+        .route("/api/v1/billing/edges", get(get_edges))
+        .route("/api/v1/billing/edges/{edge_id}", get(get_edge))
+        .route(
+            "/api/v1/billing/edges/{edge_id}/owner",
+            post(post_edge_owner),
+        )
+        .route(
+            "/api/v1/billing/edges/{edge_id}/revoke",
+            post(post_edge_revoke),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -504,6 +730,7 @@ pub trait BillingIngestAuth: Send + Sync {
 pub struct BillingIngestState {
     pub ledger: Arc<Ledger>,
     pub auth: Arc<dyn BillingIngestAuth>,
+    pub ownership: Arc<dyn BillingEdgeOwnership>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -620,6 +847,14 @@ async fn post_ingest_release(
     Ok(Json(json!({"released": released})))
 }
 
+/// `GET /api/v1/billing/ingest/edges/authorized` — the dispatchable edge
+/// set for remote gateways (P2-2). Gateways poll this with the ingest token
+/// and exclude any other edge from pool selection; revocation is visible on
+/// the next poll.
+async fn get_ingest_authorized_edges(State(state): State<BillingIngestState>) -> Json<Value> {
+    Json(json!({"edges": state.ownership.authorized()}))
+}
+
 /// Build the gateway ingest router. Not mounted by [`billing_router`]; the
 /// controller merges it only when `billing.ingest_token` is configured.
 pub fn billing_ingest_router(state: BillingIngestState) -> Router {
@@ -630,6 +865,10 @@ pub fn billing_ingest_router(state: BillingIngestState) -> Router {
             post(post_ingest_finalize),
         )
         .route("/api/v1/billing/ingest/release", post(post_ingest_release))
+        .route(
+            "/api/v1/billing/ingest/edges/authorized",
+            get(get_ingest_authorized_edges),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             ingest_auth_middleware,

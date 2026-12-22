@@ -1,0 +1,154 @@
+//! P2-2 remote gateway acceptance: the remote billing worker polls the
+//! controller's authorized-edge feed and installs it as the process-wide
+//! pool authorization set; revocation takes effect on the next poll.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use meow_billing::api::{
+    billing_ingest_router, BillingEdgeOwnership, BillingIngestAuth, BillingIngestState,
+    EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView,
+};
+use meow_billing::{Ledger, MemoryLedger};
+use meow_iroh::remote_billing::{RemoteBillingConfig, RemoteBillingSink};
+use meow_iroh::{enforcement_enabled, is_edge_authorized, set_authorized_edges};
+
+const EDGE: &str = "abababababababababababababababababababababababababababababababab";
+const OTHER: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+const INGEST_TOKEN: &str = "ingest-secret";
+
+struct TestIngestAuth;
+
+impl BillingIngestAuth for TestIngestAuth {
+    fn authenticate(&self, token: &str) -> bool {
+        token == INGEST_TOKEN
+    }
+}
+
+#[derive(Default)]
+struct MutableOwnership(Mutex<Vec<EdgeOwnershipView>>);
+
+impl MutableOwnership {
+    fn set_active(&self, ids: &[&str]) {
+        let views = ids
+            .iter()
+            .map(|edge_id| EdgeOwnershipView {
+                edge_id: (*edge_id).to_owned(),
+                owner_id: "owner-a".into(),
+                agreement_version: "residential-edge-v1".into(),
+                accepted_ts_ms: 1,
+                accepted_by: "test".into(),
+                active: true,
+                revoked_ts_ms: None,
+                revoked_by: None,
+                revoke_reason: None,
+            })
+            .collect();
+        *self.0.lock().unwrap() = views;
+    }
+}
+
+impl BillingEdgeOwnership for MutableOwnership {
+    fn bind(
+        &self,
+        _edge_id: &str,
+        _owner_id: &str,
+        _agreement_version: &str,
+        _actor: &str,
+        _ts_ms: u64,
+    ) -> Result<EdgeOwnershipView, EdgeOwnerError> {
+        Err(EdgeOwnerError::Invalid("unused in test"))
+    }
+
+    fn revoke(
+        &self,
+        _edge_id: &str,
+        _actor: &str,
+        _reason: &str,
+        _ts_ms: u64,
+    ) -> Result<EdgeOwnershipView, EdgeOwnerError> {
+        Err(EdgeOwnerError::NotFound)
+    }
+
+    fn get(&self, edge_id: &str) -> Option<EdgeOwnershipView> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.edge_id == edge_id)
+            .cloned()
+    }
+
+    fn list(&self) -> Vec<EdgeOwnershipView> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn history(&self, _edge_id: &str) -> Vec<EdgeOwnershipChange> {
+        Vec::new()
+    }
+
+    fn authorized(&self) -> Vec<EdgeOwnershipView> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+async fn start_server(ownership: Arc<MutableOwnership>) -> SocketAddr {
+    let ledger = Arc::new(Ledger::with_store(Box::new(MemoryLedger::default())).unwrap());
+    let router: Router = billing_ingest_router(BillingIngestState {
+        ledger,
+        auth: Arc::new(TestIngestAuth),
+        ownership,
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    addr
+}
+
+async fn wait_until<F: Fn() -> bool>(pred: F) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !pred() {
+        assert!(
+            Instant::now() < deadline,
+            "condition not met before timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_sink_polls_authorized_edges_and_drops_revoked_ones() {
+    set_authorized_edges(None);
+    let ownership = Arc::new(MutableOwnership::default());
+    ownership.set_active(&[EDGE]);
+    let addr = start_server(Arc::clone(&ownership)).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = RemoteBillingConfig::new(
+        format!("http://{addr}"),
+        INGEST_TOKEN,
+        dir.path().join("spool.json"),
+    );
+    cfg.timeout = Duration::from_millis(1_000);
+    cfg.retry_interval = Duration::from_millis(50);
+    let sink = RemoteBillingSink::spawn(cfg).unwrap();
+
+    wait_until(|| enforcement_enabled() && is_edge_authorized(EDGE)).await;
+    assert!(
+        !is_edge_authorized(OTHER),
+        "an edge without an active agreement must not be dispatchable"
+    );
+
+    // Revoking EDGE and authorizing OTHER becomes visible on a later poll.
+    ownership.set_active(&[OTHER]);
+    wait_until(|| is_edge_authorized(OTHER) && !is_edge_authorized(EDGE)).await;
+
+    // Empty active set: nothing is dispatchable while enforcement is on.
+    ownership.set_active(&[]);
+    wait_until(|| enforcement_enabled() && !is_edge_authorized(OTHER)).await;
+
+    drop(sink);
+    set_authorized_edges(None);
+}

@@ -217,6 +217,12 @@ pub struct BillingRuntimeConfig {
     /// this token only (never an RBAC token). Must be a `SecretRef`.
     #[serde(default)]
     pub ingest_token: Option<SecretRef>,
+    /// P2-2 durable edge ownership / owner-agreement history. Defaults to
+    /// `ownership.json` next to `ledger.wal` (0700 dir, 0600 file).
+    #[serde(default)]
+    pub ownership_file: Option<PathBuf>,
+    /// Legacy static bootstrap owners. Seeded into the registry only when an
+    /// edge has no persisted ownership record; runtime bind/revoke wins.
     #[serde(default)]
     pub edge_owners: Vec<EdgeOwnerConfig>,
     #[serde(default)]
@@ -229,6 +235,15 @@ impl BillingRuntimeConfig {
             .clone()
             .unwrap_or_else(|| PathBuf::from("billing"))
             .join("ledger.wal")
+    }
+
+    pub fn ownership_path(&self) -> PathBuf {
+        self.ownership_file.clone().unwrap_or_else(|| {
+            self.wal_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("billing"))
+                .join("ownership.json")
+        })
     }
 
     pub fn queue(&self) -> usize {
@@ -257,9 +272,10 @@ impl BillingRuntimeConfig {
             }
         }
         for owner in &self.edge_owners {
-            if owner.edge_id.trim().is_empty() || owner.owner_id.trim().is_empty() {
-                return Err("billing.edge_owners entries need edge_id and owner_id".into());
-            }
+            meow_control_plane::ownership::validate_edge_id(&owner.edge_id)
+                .map_err(|e| format!("billing.edge_owners.edge_id: {e}"))?;
+            meow_control_plane::ownership::validate_owner_id(&owner.owner_id)
+                .map_err(|e| format!("billing.edge_owners.owner_id: {e}"))?;
         }
         for grant in &self.grants {
             if grant.account_id.trim().is_empty() || grant.amount == 0 {

@@ -8,8 +8,9 @@ use axum::http::{header, Request, StatusCode};
 use http_body_util::BodyExt;
 use meow_billing::api::{
     billing_ingest_router, billing_router, AuditSnapshot, AuditSource, BillingApiState,
-    BillingAudit, BillingAuditRecord, BillingAuth, BillingIngestAuth, BillingIngestState,
-    BillingPrincipal, BillingRole, BillingRuntimeMetrics, StaticAuditSource,
+    BillingAudit, BillingAuditRecord, BillingAuth, BillingEdgeOwnership, BillingIngestAuth,
+    BillingIngestState, BillingPrincipal, BillingRole, BillingRuntimeMetrics, EdgeOwnerError,
+    EdgeOwnershipChange, EdgeOwnershipView, StaticAuditSource,
 };
 use meow_billing::{consumer_account, AccountStatus, Ledger, MemoryLedger, MIB};
 use serde_json::{json, Value};
@@ -42,6 +43,160 @@ struct TestAudit(Mutex<Vec<BillingAuditRecord>>);
 impl BillingAudit for TestAudit {
     fn append(&self, record: BillingAuditRecord) {
         self.0.lock().unwrap().push(record);
+    }
+}
+
+#[derive(Default)]
+struct TestOwnership {
+    edges: Mutex<Vec<EdgeOwnershipView>>,
+    history: Mutex<Vec<EdgeOwnershipChange>>,
+}
+
+impl TestOwnership {
+    fn bind_internal(
+        &self,
+        edge_id: &str,
+        owner_id: &str,
+        agreement_version: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<EdgeOwnershipView, EdgeOwnerError> {
+        if edge_id.len() != 64 || !edge_id.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(EdgeOwnerError::Invalid(
+                "edge_id must be 64 lowercase hex characters",
+            ));
+        }
+        if owner_id.is_empty() || owner_id.chars().any(char::is_whitespace) {
+            return Err(EdgeOwnerError::Invalid(
+                "owner_id must be 1..=128 characters without whitespace",
+            ));
+        }
+        if agreement_version != "residential-edge-v1" {
+            return Err(EdgeOwnerError::Invalid("unsupported agreement_version"));
+        }
+        let mut edges = self.edges.lock().unwrap();
+        if let Some(existing) = edges.iter().find(|e| e.edge_id == edge_id) {
+            if existing.active
+                && existing.owner_id == owner_id
+                && existing.agreement_version == agreement_version
+            {
+                return Ok(existing.clone());
+            }
+        }
+        let view = EdgeOwnershipView {
+            edge_id: edge_id.into(),
+            owner_id: owner_id.into(),
+            agreement_version: agreement_version.into(),
+            accepted_ts_ms: ts_ms,
+            accepted_by: actor.into(),
+            active: true,
+            revoked_ts_ms: None,
+            revoked_by: None,
+            revoke_reason: None,
+        };
+        edges.retain(|e| e.edge_id != edge_id);
+        edges.push(view.clone());
+        let mut history = self.history.lock().unwrap();
+        let seq = history.len() as u64;
+        history.push(EdgeOwnershipChange {
+            seq,
+            ts_ms,
+            actor: actor.into(),
+            edge_id: edge_id.into(),
+            action: "bind".into(),
+            owner_id: owner_id.into(),
+            previous_owner_id: None,
+            agreement_version: Some(agreement_version.into()),
+            reason: None,
+        });
+        Ok(view)
+    }
+}
+
+impl BillingEdgeOwnership for TestOwnership {
+    fn bind(
+        &self,
+        edge_id: &str,
+        owner_id: &str,
+        agreement_version: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<EdgeOwnershipView, EdgeOwnerError> {
+        self.bind_internal(edge_id, owner_id, agreement_version, actor, ts_ms)
+    }
+
+    fn revoke(
+        &self,
+        edge_id: &str,
+        actor: &str,
+        reason: &str,
+        ts_ms: u64,
+    ) -> Result<EdgeOwnershipView, EdgeOwnerError> {
+        if reason.trim().is_empty() {
+            return Err(EdgeOwnerError::Invalid(
+                "reason must be 1..=512 printable characters",
+            ));
+        }
+        let mut edges = self.edges.lock().unwrap();
+        let Some(idx) = edges.iter().position(|e| e.edge_id == edge_id) else {
+            return Err(EdgeOwnerError::NotFound);
+        };
+        if !edges[idx].active {
+            return Ok(edges[idx].clone());
+        }
+        edges[idx].active = false;
+        edges[idx].revoked_ts_ms = Some(ts_ms);
+        edges[idx].revoked_by = Some(actor.into());
+        edges[idx].revoke_reason = Some(reason.into());
+        let view = edges[idx].clone();
+        drop(edges);
+        let mut history = self.history.lock().unwrap();
+        let seq = history.len() as u64;
+        history.push(EdgeOwnershipChange {
+            seq,
+            ts_ms,
+            actor: actor.into(),
+            edge_id: edge_id.into(),
+            action: "revoke".into(),
+            owner_id: view.owner_id.clone(),
+            previous_owner_id: None,
+            agreement_version: Some(view.agreement_version.clone()),
+            reason: Some(reason.into()),
+        });
+        Ok(view)
+    }
+
+    fn get(&self, edge_id: &str) -> Option<EdgeOwnershipView> {
+        self.edges
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.edge_id == edge_id)
+            .cloned()
+    }
+
+    fn list(&self) -> Vec<EdgeOwnershipView> {
+        self.edges.lock().unwrap().clone()
+    }
+
+    fn history(&self, edge_id: &str) -> Vec<EdgeOwnershipChange> {
+        self.history
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|h| h.edge_id == edge_id)
+            .cloned()
+            .collect()
+    }
+
+    fn authorized(&self) -> Vec<EdgeOwnershipView> {
+        self.edges
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.active)
+            .cloned()
+            .collect()
     }
 }
 
@@ -86,6 +241,7 @@ fn fixture(source: Arc<dyn AuditSource>) -> Fixture {
         auth: Arc::new(TestAuth),
         audit: Arc::clone(&audit) as Arc<dyn BillingAudit>,
         audit_source: source,
+        ownership: Arc::new(TestOwnership::default()),
     };
     Fixture {
         router: billing_router(state),
@@ -420,6 +576,7 @@ async fn ingest_requires_dedicated_token_and_is_idempotent() {
     let router = billing_ingest_router(BillingIngestState {
         ledger: Arc::clone(&ledger),
         auth: Arc::new(TestIngestAuth),
+        ownership: Arc::new(TestOwnership::default()),
     });
 
     // RBAC tokens and missing tokens are rejected: ingest has its own credential.
@@ -569,4 +726,188 @@ async fn ingest_requires_dedicated_token_and_is_idempotent() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "account_suspended");
+}
+
+#[tokio::test]
+async fn edge_ownership_api_enforces_roles_audits_and_records_history() {
+    let fixture = fixture(Arc::new(StaticAuditSource::default()));
+
+    // Viewer can list and inspect, but cannot bind.
+    let (status, body, _) = call(
+        &fixture.router,
+        "GET",
+        "/api/v1/billing/edges",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["edges"].as_array().unwrap().len(), 0);
+    let (status, _, _) = call(
+        &fixture.router,
+        "POST",
+        &format!("/api/v1/billing/edges/{EDGE}/owner"),
+        Some("viewer-token"),
+        Some(json!({"owner_id": "owner-a", "agreement_version": "residential-edge-v1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Operator binds a versioned agreement; audit carries the actor.
+    let (status, body, _) = call(
+        &fixture.router,
+        "POST",
+        &format!("/api/v1/billing/edges/{EDGE}/owner"),
+        Some("operator-token"),
+        Some(json!({"owner_id": "owner-a", "agreement_version": "residential-edge-v1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["edge"]["owner_id"], "owner-a");
+    assert_eq!(body["edge"]["agreement_version"], "residential-edge-v1");
+    assert_eq!(body["edge"]["accepted_by"], "operator-1");
+    assert_eq!(body["edge"]["active"], true);
+    {
+        let audit = fixture.audit.0.lock().unwrap();
+        let bind_record = audit
+            .iter()
+            .find(|r| r.action == "billing.edge.owner.bind")
+            .expect("bind audit record");
+        assert_eq!(bind_record.actor, "operator-1");
+        assert_eq!(bind_record.result, "ok");
+        assert_eq!(bind_record.diff.as_ref().unwrap()["owner_id"], "owner-a");
+    }
+
+    // Unsupported agreement version is rejected and audited as an error.
+    let (status, body, _) = call(
+        &fixture.router,
+        "POST",
+        &format!("/api/v1/billing/edges/{EDGE}/owner"),
+        Some("operator-token"),
+        Some(json!({"owner_id": "owner-b", "agreement_version": "v0"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "unsupported agreement_version");
+
+    // Operator cannot revoke; admin can, with actor/reason persisted.
+    let (status, _, _) = call(
+        &fixture.router,
+        "POST",
+        &format!("/api/v1/billing/edges/{EDGE}/revoke"),
+        Some("operator-token"),
+        Some(json!({"reason": "owner request"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body, _) = call(
+        &fixture.router,
+        "POST",
+        &format!("/api/v1/billing/edges/{EDGE}/revoke"),
+        Some("admin-token"),
+        Some(json!({"reason": "owner request"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["edge"]["active"], false);
+    assert_eq!(body["edge"]["revoked_by"], "admin-1");
+    assert_eq!(body["edge"]["revoke_reason"], "owner request");
+
+    let (status, body, _) = call(
+        &fixture.router,
+        "GET",
+        &format!("/api/v1/billing/edges/{EDGE}"),
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let history = body["history"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["action"], "bind");
+    assert_eq!(history[0]["actor"], "operator-1");
+    assert_eq!(history[1]["action"], "revoke");
+    assert_eq!(history[1]["actor"], "admin-1");
+    assert_eq!(history[1]["reason"], "owner request");
+
+    // Unknown edge and empty revocation reason fail with stable codes.
+    let (status, body, _) = call(
+        &fixture.router,
+        "GET",
+        &format!("/api/v1/billing/edges/{}", "cd".repeat(32)),
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "edge_not_found");
+    let (status, _, _) = call(
+        &fixture.router,
+        "POST",
+        &format!("/api/v1/billing/edges/{EDGE}/revoke"),
+        Some("admin-token"),
+        Some(json!({"reason": " "})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Revocation is audited too.
+    let audit = fixture.audit.0.lock().unwrap();
+    assert!(audit.iter().any(|r| r.action == "billing.edge.owner.bind"
+        && r.result == "ok"
+        && r.actor == "operator-1"));
+    assert!(audit
+        .iter()
+        .any(|r| r.action == "billing.edge.owner.revoke" && r.result == "ok"));
+    assert!(audit
+        .iter()
+        .any(|r| r.action == "billing.edge.owner.bind"
+            && r.result == "unsupported agreement_version"));
+}
+
+#[tokio::test]
+async fn ingest_authorized_edges_returns_only_active_agreements() {
+    let ownership = Arc::new(TestOwnership::default());
+    ownership
+        .bind_internal(EDGE, "owner-a", "residential-edge-v1", "op-1", 10)
+        .unwrap();
+    let revoked_edge = "cd".repeat(32);
+    ownership
+        .bind_internal(&revoked_edge, "owner-b", "residential-edge-v1", "op-1", 10)
+        .unwrap();
+    ownership
+        .revoke(&revoked_edge, "op-2", "owner request", 20)
+        .unwrap();
+
+    let ledger = Arc::new(Ledger::with_store(Box::new(MemoryLedger::default())).unwrap());
+    let router = billing_ingest_router(BillingIngestState {
+        ledger,
+        auth: Arc::new(TestIngestAuth),
+        ownership,
+    });
+
+    for token in [None, Some("viewer-token"), Some("wrong")] {
+        let (status, _, _) = call(
+            &router,
+            "GET",
+            "/api/v1/billing/ingest/edges/authorized",
+            token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, body, _) = call(
+        &router,
+        "GET",
+        "/api/v1/billing/ingest/edges/authorized",
+        Some("ingest-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let edges = body["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0]["edge_id"], EDGE);
+    assert_eq!(edges[0]["owner_id"], "owner-a");
 }

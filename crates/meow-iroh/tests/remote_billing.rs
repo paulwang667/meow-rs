@@ -13,7 +13,10 @@ use axum::extract::State;
 use axum::http::{Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use meow_billing::api::{billing_ingest_router, BillingIngestAuth, BillingIngestState};
+use meow_billing::api::{
+    billing_ingest_router, BillingEdgeOwnership, BillingIngestAuth, BillingIngestState,
+    EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView,
+};
 use meow_billing::{consumer_account, provider_account, AccountStatus, Ledger, MemoryLedger, MIB};
 use meow_common::{BillingError, BillingEvent, BillingSink};
 use meow_iroh::observability::{self, AlertKind};
@@ -26,6 +29,47 @@ const CRED: &str = "cred_12345678";
 const EDGE: &str = "abababababababababababababababababababababababababababababababab";
 const OWNER: &str = "owner-a";
 const INGEST_TOKEN: &str = "ingest-secret";
+
+struct NoOwnership;
+
+impl BillingEdgeOwnership for NoOwnership {
+    fn bind(
+        &self,
+        _edge_id: &str,
+        _owner_id: &str,
+        _agreement_version: &str,
+        _actor: &str,
+        _ts_ms: u64,
+    ) -> Result<EdgeOwnershipView, EdgeOwnerError> {
+        Err(EdgeOwnerError::NotFound)
+    }
+
+    fn revoke(
+        &self,
+        _edge_id: &str,
+        _actor: &str,
+        _reason: &str,
+        _ts_ms: u64,
+    ) -> Result<EdgeOwnershipView, EdgeOwnerError> {
+        Err(EdgeOwnerError::NotFound)
+    }
+
+    fn get(&self, _edge_id: &str) -> Option<EdgeOwnershipView> {
+        None
+    }
+
+    fn list(&self) -> Vec<EdgeOwnershipView> {
+        Vec::new()
+    }
+
+    fn history(&self, _edge_id: &str) -> Vec<EdgeOwnershipChange> {
+        Vec::new()
+    }
+
+    fn authorized(&self) -> Vec<EdgeOwnershipView> {
+        Vec::new()
+    }
+}
 
 struct TestIngestAuth;
 
@@ -55,6 +99,7 @@ impl IngestServer {
         let state = BillingIngestState {
             ledger,
             auth: Arc::new(TestIngestAuth),
+            ownership: Arc::new(NoOwnership),
         };
         let router = billing_ingest_router(state)
             .layer(middleware::from_fn_with_state(Arc::clone(&up), gate));
