@@ -25,6 +25,26 @@ pub struct LedgerEntry {
     pub rate_id: String,
     pub billable_bytes: u64,
     pub reason: Option<String>,
+    /// P2-3: provider credits earned by untrusted/new accounts or edges stay
+    /// `pending` until `mature_ts_ms`, then become spendable. Legacy WAL
+    /// entries omit these fields and replay as mature (backward compatible).
+    #[serde(default)]
+    pub state: EntryState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mature_ts_ms: Option<u64>,
+    /// For [`EntryKind::Mature`]: the pending credit entry being released.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_seq: Option<u64>,
+}
+
+/// Trust state of a credit entry (P2-3). Defaults to `Mature` so entries
+/// written before the freeze existed replay unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryState {
+    #[default]
+    Mature,
+    Pending,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +62,9 @@ pub enum EntryKind {
     PlatformFee,
     /// Manual admin adjustment; requires `reason`.
     Reversal,
+    /// Release a pending provider credit into the spendable balance once its
+    /// trust freeze expires (P2-3). Does not change the account balance.
+    Mature,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,8 +95,13 @@ pub struct Account {
 /// Derived account state after replaying all entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountSnapshot {
+    /// Total owned points including pending credits.
     pub balance: i64,
+    /// Points frozen by open pre-dial reservations.
     pub hold: i64,
+    /// Immature provider credits included in `balance` but not spendable.
+    pub pending: i64,
+    /// Spendable points: `balance - hold - pending`.
     pub available: i64,
 }
 

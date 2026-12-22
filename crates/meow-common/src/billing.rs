@@ -55,6 +55,8 @@ pub enum BillingError {
     Backpressure,
     #[error("billing sink unavailable")]
     Unavailable,
+    #[error("risk control rejected: {0}")]
+    RiskRejected(String),
 }
 
 /// Sink injected into the gateway data plane for pre-dial authorization and

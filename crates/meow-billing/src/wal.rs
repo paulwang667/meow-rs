@@ -187,6 +187,9 @@ mod tests {
             rate_id: "p1-flat".into(),
             billable_bytes: 0,
             reason: Some("grant".into()),
+            state: crate::model::EntryState::Mature,
+            mature_ts_ms: None,
+            source_seq: None,
         }
     }
 

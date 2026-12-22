@@ -4,18 +4,20 @@
 //! balances from entries. Every operation is serialized under one mutex so a
 //! settlement batch is written as a single atomic WAL frame.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 
 use crate::model::{
-    Account, AccountSnapshot, AccountStatus, BillingError, BillingEvent, EntryKind, LedgerEntry,
-    OwnerType, ReconcileDiff, Reservation, Settlement,
+    Account, AccountSnapshot, AccountStatus, BillingError, BillingEvent, EntryKind, EntryState,
+    LedgerEntry, OwnerType, ReconcileDiff, Reservation, Settlement,
 };
 use crate::pricing::{
     default_reserve_points, is_billable, settlement_amounts, RATE_ID, RESERVATION_TTL_MS,
 };
+use crate::risk::{utc_day, IdentityGraph, RiskPolicy};
 use crate::wal::{LedgerStore, WalLedger};
 
 pub const PLATFORM_ACCOUNT: &str = "platform";
@@ -37,6 +39,8 @@ pub struct LedgerCounters {
     pub total_debits: i64,
     pub total_credits: i64,
     pub total_fees: i64,
+    /// Risk-rejected reserve/settlement attempts (P2-3).
+    pub risk_rejected: u64,
 }
 
 /// One half-open ownership span `[from_ts_ms, until_ts_ms)` for an edge.
@@ -47,6 +51,24 @@ pub struct EdgeOwnerSpan {
     pub owner_id: String,
     pub from_ts_ms: u64,
     pub until_ts_ms: Option<u64>,
+}
+
+/// Outcome of a maturity sweep (`pending -> mature`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MatureReport {
+    pub lots: usize,
+    pub points: i64,
+}
+
+#[derive(Debug, Clone)]
+struct PendingLot {
+    account_id: String,
+    event_id: String,
+    credential_hash: String,
+    edge_id: String,
+    billable_bytes: u64,
+    amount: i64,
+    mature_ts_ms: u64,
 }
 
 struct State {
@@ -62,22 +84,53 @@ struct State {
     /// attribution). In-memory only: the controller replays the authoritative
     /// registry history into the ledger on startup.
     edge_history: HashMap<String, Vec<EdgeOwnerSpan>>,
+    /// Immature provider credits keyed by their credit entry `seq` (P2-3).
+    pending_lots: BTreeMap<u64, PendingLot>,
+    /// `(utc_day, edge_id) -> provider points credited`.
+    daily_edge_credit: HashMap<(u64, String), i64>,
+    /// `(utc_day, consumer_account) -> cumulative reservation holds`.
+    daily_account_reserve: HashMap<(u64, String), i64>,
+    /// `(consumer_entity, provider_entity) -> settlement timestamps` for
+    /// high-frequency and circular-flow detection.
+    settled_flows: HashMap<(String, String), Vec<u64>>,
+    risk_rejected: u64,
+    policy: RiskPolicy,
+    graph: Arc<IdentityGraph>,
     counters: LedgerCounters,
 }
 
-/// Thread-safe P1 ledger. Construct with [`Ledger::open`] for durable WAL
-/// storage or [`Ledger::with_store`] for an injected store.
+/// Thread-safe in-platform points ledger. Construct with [`Ledger::open`] for
+/// durable WAL storage or [`Ledger::with_store`] for an injected store.
 pub struct Ledger {
     state: Mutex<State>,
 }
 
 impl Ledger {
     pub fn open(path: &Path) -> Result<Self, BillingError> {
-        let store = WalLedger::open(path)?;
-        Self::with_store(Box::new(store))
+        Self::open_with_risk(path, RiskPolicy::default(), Arc::new(IdentityGraph::new()))
     }
 
-    pub fn with_store(mut store: Box<dyn LedgerStore>) -> Result<Self, BillingError> {
+    /// Open a WAL ledger with an explicit risk policy and identity graph
+    /// (P2-3 controller wiring).
+    pub fn open_with_risk(
+        path: &Path,
+        policy: RiskPolicy,
+        graph: Arc<IdentityGraph>,
+    ) -> Result<Self, BillingError> {
+        let store = WalLedger::open(path)?;
+        Self::with_store_and_risk(Box::new(store), policy, graph)
+    }
+
+    pub fn with_store(store: Box<dyn LedgerStore>) -> Result<Self, BillingError> {
+        Self::with_store_and_risk(store, RiskPolicy::default(), Arc::new(IdentityGraph::new()))
+    }
+
+    pub fn with_store_and_risk(
+        mut store: Box<dyn LedgerStore>,
+        policy: RiskPolicy,
+        graph: Arc<IdentityGraph>,
+    ) -> Result<Self, BillingError> {
+        policy.validate().map_err(BillingError::Invariant)?;
         let entries = store.replay()?;
         let mut state = State {
             seq: 0,
@@ -88,6 +141,13 @@ impl Ledger {
             settled: HashMap::new(),
             reservations: HashMap::new(),
             edge_history: HashMap::new(),
+            pending_lots: BTreeMap::new(),
+            daily_edge_credit: HashMap::new(),
+            daily_account_reserve: HashMap::new(),
+            settled_flows: HashMap::new(),
+            risk_rejected: 0,
+            policy,
+            graph,
             counters: LedgerCounters::default(),
         };
         for entry in &entries {
@@ -98,10 +158,19 @@ impl Ledger {
         state.counters.entries = entries.len() as u64;
         state.counters.open_reservations = state.reservations.len() as u64;
         state.counters.settled_events = state.settled.len() as u64;
+        state.counters.risk_rejected = state.risk_rejected;
         ensure_account(&mut state, PLATFORM_ACCOUNT, OwnerType::Platform, 0);
         Ok(Self {
             state: Mutex::new(state),
         })
+    }
+
+    pub fn risk_policy(&self) -> RiskPolicy {
+        self.state.lock().policy.clone()
+    }
+
+    pub fn identity_graph(&self) -> Arc<IdentityGraph> {
+        Arc::clone(&self.state.lock().graph)
     }
 
     /// Bind an edge EndpointId to an owner id as a legacy static mapping
@@ -173,7 +242,8 @@ impl Ledger {
     }
 
     /// Freeze points before a dial (I6). Idempotent for the same `event_id`
-    /// and `hold_amount`; conflicting reuse is rejected.
+    /// and `hold_amount`; conflicting reuse is rejected. P2-3 enforces the
+    /// daily reserve cap and concurrent-tunnel limit before writing.
     pub fn reserve(
         &self,
         event_id: &str,
@@ -199,6 +269,38 @@ impl Ledger {
         ensure_account(&mut state, &account_id, OwnerType::Consumer, ts_ms);
         if state.accounts[&account_id].status == AccountStatus::Suspended {
             return Err(BillingError::Suspended(account_id));
+        }
+        let day = utc_day(ts_ms);
+        let reserved = state
+            .daily_account_reserve
+            .get(&(day, account_id.clone()))
+            .copied()
+            .unwrap_or(0);
+        if reserved.saturating_add(hold_amount) > state.policy.per_account_daily_reserve_cap {
+            state.risk_rejected = state.risk_rejected.saturating_add(1);
+            tracing::warn!(
+                credential_hash,
+                reserved,
+                hold_amount,
+                limit = state.policy.per_account_daily_reserve_cap,
+                "billing risk: daily reserve cap rejected reservation"
+            );
+            return Err(BillingError::RiskRejected("daily_reserve_cap".into()));
+        }
+        let active = state
+            .reservations
+            .values()
+            .filter(|r| !r.captured && r.consumer_account == account_id)
+            .count();
+        if active >= state.policy.max_concurrent_tunnels {
+            state.risk_rejected = state.risk_rejected.saturating_add(1);
+            tracing::warn!(
+                credential_hash,
+                active,
+                limit = state.policy.max_concurrent_tunnels,
+                "billing risk: concurrent tunnel limit rejected reservation"
+            );
+            return Err(BillingError::RiskRejected("max_concurrent_tunnels".into()));
         }
         let snap = state.snapshots[&account_id];
         if snap.available < hold_amount {
@@ -232,7 +334,8 @@ impl Ledger {
     }
 
     /// Atomically settle one tunnel into a debit, provider credit and platform
-    /// spread. Returns `Ok(None)` for a duplicate event (I2).
+    /// spread. Returns `Ok(None)` for a duplicate event (I2) or when a risk
+    /// guard releases the hold without settlement (P2-3).
     pub fn finalize(&self, event: &BillingEvent) -> Result<Option<Settlement>, BillingError> {
         let mut state = self.state.lock();
         let actual_bytes = event.bytes_out.saturating_add(event.bytes_in);
@@ -262,30 +365,56 @@ impl Ledger {
         // therefore never re-attributes an in-flight or already settled event.
         let owner = owner_at(&state, &event.edge_id, event.start_ts_ms);
         let provider = owner.as_deref().map(provider_account);
-        // P1/P2-2 guard: unattributed, unauthorized (no span at start),
-        // self-trade (same owner id as the credential hash), or non-billable
-        // outcome releases the hold without minting points.
-        let eligible =
-            is_billable(event) && owner.is_some_and(|owner_id| owner_id != event.credential_hash);
+        // P1/P2-3 guard: unattributed, unauthorized (no span at start),
+        // same-subject (identity graph or `credential == owner`), or
+        // non-billable outcome releases the hold without minting points.
+        let same_subject = owner.as_deref().is_some_and(|owner_id| {
+            state
+                .graph
+                .same_subject(&event.credential_hash, owner_id, &event.edge_id)
+        });
+        let eligible = is_billable(event) && owner.is_some() && !same_subject;
         if !eligible {
-            let release = make_entry(
+            let reason = if owner.is_some() && is_billable(event) && same_subject {
+                Some("risk:same_subject".to_owned())
+            } else {
+                None
+            };
+            return self.release_for_risk(
                 &mut state,
-                &event.trace_id,
+                event,
                 &reservation.consumer_account,
-                EntryKind::Release,
                 reservation.hold_amount,
-                event.end_ts_ms,
-                &event.credential_hash,
-                &event.edge_id,
-                0,
-                None,
+                reason,
             );
-            state.store.append(std::slice::from_ref(&release))?;
-            apply_entry(&mut state, &release);
-            return Ok(None);
         }
+        let owner = owner.expect("eligible implies a bound provider");
         let provider = provider.expect("eligible implies a bound provider");
-        let (debit, credit, fee) = settlement_amounts(event.billable_bytes);
+        if let Some(reason) = risk_release_reason(&state, event, &owner) {
+            return self.release_for_risk(
+                &mut state,
+                event,
+                &reservation.consumer_account,
+                reservation.hold_amount,
+                Some(reason.to_owned()),
+            );
+        }
+        let (debit, raw_credit, _raw_fee) = settlement_amounts(event.billable_bytes);
+        // P2-3 per-edge daily credit cap: excess goes to the platform fee so
+        // `debit = credit + fee` and no extra spendable provider points exist.
+        let day = utc_day(event.end_ts_ms);
+        let used = state
+            .daily_edge_credit
+            .get(&(day, event.edge_id.clone()))
+            .copied()
+            .unwrap_or(0);
+        let remaining = state
+            .policy
+            .per_edge_daily_credit_cap
+            .saturating_sub(used)
+            .max(0);
+        let credit = raw_credit.min(remaining);
+        let fee = debit.saturating_sub(credit);
         let hold = reservation.hold_amount;
         let top_up = debit.saturating_sub(hold).max(0);
         if top_up > 0 {
@@ -293,7 +422,23 @@ impl Ledger {
             if snap.available < top_up {
                 return Err(BillingError::InsufficientPoints);
             }
+            let reserved = state
+                .daily_account_reserve
+                .get(&(day, reservation.consumer_account.clone()))
+                .copied()
+                .unwrap_or(0);
+            if reserved.saturating_add(top_up) > state.policy.per_account_daily_reserve_cap {
+                return self.release_for_risk(
+                    &mut state,
+                    event,
+                    &reservation.consumer_account,
+                    hold,
+                    Some("risk:daily_reserve_cap".to_owned()),
+                );
+            }
         }
+        let pending_credit =
+            provider_credit_pending(&state, &provider, &event.edge_id, event.end_ts_ms);
         let start_seq = state.seq;
         let mut batch = Vec::with_capacity(5);
         let mut entries = Vec::with_capacity(5);
@@ -344,7 +489,7 @@ impl Ledger {
             batch.push(release.clone());
             entries.push(release);
         }
-        let provider_credit = make_entry(
+        let mut provider_credit = make_entry(
             &mut state,
             &event.trace_id,
             &provider,
@@ -356,6 +501,11 @@ impl Ledger {
             event.billable_bytes,
             None,
         );
+        if pending_credit {
+            provider_credit.state = EntryState::Pending;
+            provider_credit.mature_ts_ms =
+                Some(event.end_ts_ms.saturating_add(state.policy.trust_freeze_ms));
+        }
         let platform_fee = make_entry(
             &mut state,
             &event.trace_id,
@@ -394,6 +544,40 @@ impl Ledger {
             provider_account: provider,
             billable_bytes: event.billable_bytes,
         }))
+    }
+
+    fn release_for_risk(
+        &self,
+        state: &mut State,
+        event: &BillingEvent,
+        consumer_account: &str,
+        hold_amount: i64,
+        reason: Option<String>,
+    ) -> Result<Option<Settlement>, BillingError> {
+        if let Some(code) = reason.as_deref() {
+            if code.starts_with("risk:") {
+                tracing::warn!(
+                    trace_id = %event.trace_id,
+                    reason = code,
+                    "billing risk: settlement released without points"
+                );
+            }
+        }
+        let release = make_entry(
+            state,
+            &event.trace_id,
+            consumer_account,
+            EntryKind::Release,
+            hold_amount,
+            event.end_ts_ms,
+            &event.credential_hash,
+            &event.edge_id,
+            0,
+            reason,
+        );
+        state.store.append(std::slice::from_ref(&release))?;
+        apply_entry(state, &release);
+        Ok(None)
     }
 
     /// Release an open reservation; returns `false` if none or already settled.
@@ -442,8 +626,62 @@ impl Ledger {
         Ok(released)
     }
 
+    /// Move due pending provider credits into the spendable balance (P2-3).
+    /// Appends one immutable `Mature` entry per credit lot.
+    pub fn mature_pending(&self, now_ms: u64) -> Result<MatureReport, BillingError> {
+        let mut state = self.state.lock();
+        let due: Vec<u64> = state
+            .pending_lots
+            .iter()
+            .filter(|(_, lot)| lot.mature_ts_ms <= now_ms)
+            .map(|(seq, _)| *seq)
+            .collect();
+        if due.is_empty() {
+            return Ok(MatureReport::default());
+        }
+        let start_seq = state.seq;
+        let mut batch = Vec::with_capacity(due.len());
+        let mut report = MatureReport::default();
+        for source_seq in due {
+            let Some(lot) = state.pending_lots.get(&source_seq).cloned() else {
+                continue;
+            };
+            let mut entry = make_entry(
+                &mut state,
+                &lot.event_id,
+                &lot.account_id,
+                EntryKind::Mature,
+                lot.amount,
+                now_ms,
+                &lot.credential_hash,
+                &lot.edge_id,
+                lot.billable_bytes,
+                Some("trust_freeze_matured".into()),
+            );
+            entry.source_seq = Some(source_seq);
+            report.lots += 1;
+            report.points = report.points.saturating_add(lot.amount);
+            batch.push(entry);
+        }
+        if batch.is_empty() {
+            state.seq = start_seq;
+            return Ok(report);
+        }
+        if let Err(e) = state.store.append(&batch) {
+            state.seq = start_seq;
+            return Err(e);
+        }
+        state.seq = start_seq + batch.len() as u64;
+        state.counters.seq = state.seq;
+        for entry in &batch {
+            apply_entry(&mut state, entry);
+        }
+        Ok(report)
+    }
+
     /// Admin grant or manual reversal. Requires a reason and never lets the
-    /// resulting balance go negative.
+    /// spendable balance go negative. A negative adjustment may claw back
+    /// immature (pending) provider credits (P2-3).
     pub fn adjust(
         &self,
         account_id: &str,
@@ -459,7 +697,8 @@ impl Ledger {
         let mut state = self.state.lock();
         ensure_account(&mut state, account_id, owner_type_of(account_id), ts_ms);
         let snap = state.snapshots[account_id];
-        if snap.balance.saturating_add(amount) < 0 {
+        let floor = snap.hold.max(0);
+        if amount < 0 && snap.balance.saturating_add(amount) < floor {
             return Err(BillingError::InsufficientPoints);
         }
         let event_id = format!("rev:{}", state.seq);
@@ -522,6 +761,19 @@ impl Ledger {
         self.state.lock().reservations.get(event_id).cloned()
     }
 
+    pub fn pending_lots(&self) -> usize {
+        self.state.lock().pending_lots.len()
+    }
+
+    pub fn total_pending_points(&self) -> i64 {
+        self.state
+            .lock()
+            .snapshots
+            .values()
+            .map(|s| s.pending)
+            .sum()
+    }
+
     pub fn counters(&self) -> LedgerCounters {
         let state = self.state.lock();
         let mut counters = state.counters;
@@ -529,6 +781,7 @@ impl Ledger {
         counters.entries = state.entries.len() as u64;
         counters.settled_events = state.settled.len() as u64;
         counters.open_reservations = state.reservations.len() as u64;
+        counters.risk_rejected = state.risk_rejected;
         counters
     }
 
@@ -575,6 +828,73 @@ fn owner_at(state: &State, edge_id: &str, ts_ms: u64) -> Option<String> {
         })
 }
 
+/// Risk rules evaluated after the provider is attributed and the outcome is
+/// billable. Returns the release reason code when the event must not settle.
+fn risk_release_reason(
+    state: &State,
+    event: &BillingEvent,
+    owner_id: &str,
+) -> Option<&'static str> {
+    if event.billable_bytes > state.policy.max_tunnel_billable_bytes {
+        return Some("risk:max_tunnel_bytes");
+    }
+    if event.billable_bytes >= state.policy.burst_bytes_threshold {
+        return Some("risk:burst");
+    }
+    let consumer = state.graph.consumer_entity(&event.credential_hash);
+    let provider = state.graph.provider_entity(owner_id);
+    let key = (consumer.clone(), provider.clone());
+    let cutoff = event
+        .end_ts_ms
+        .saturating_sub(state.policy.velocity_window_ms);
+    let recent = state
+        .settled_flows
+        .get(&key)
+        .map_or(0, |ts| ts.iter().filter(|&&t| t >= cutoff).count());
+    if recent >= state.policy.max_settlements_per_window {
+        return Some("risk:high_frequency");
+    }
+    let reverse = (provider, consumer);
+    if reverse != key {
+        let cutoff = event
+            .end_ts_ms
+            .saturating_sub(state.policy.circular_window_ms);
+        if state
+            .settled_flows
+            .get(&reverse)
+            .is_some_and(|ts| ts.iter().any(|&t| t >= cutoff))
+        {
+            return Some("risk:circular_flow");
+        }
+    }
+    None
+}
+
+/// Whether the provider credit for this event must enter the trust freeze.
+fn provider_credit_pending(
+    state: &State,
+    provider_account: &str,
+    edge_id: &str,
+    ts_ms: u64,
+) -> bool {
+    let freeze = state.policy.trust_freeze_ms;
+    if freeze == 0 {
+        return false;
+    }
+    let account_new = match state.accounts.get(provider_account) {
+        Some(account) => ts_ms.saturating_sub(account.created_ts_ms) < freeze,
+        None => true,
+    };
+    let edge_first_seen = state
+        .edge_history
+        .get(edge_id)
+        .and_then(|spans| spans.first())
+        .map(|span| span.from_ts_ms)
+        .unwrap_or(ts_ms);
+    let edge_new = ts_ms.saturating_sub(edge_first_seen) < freeze;
+    account_new || edge_new
+}
+
 fn owner_type_of(account_id: &str) -> OwnerType {
     if account_id == PLATFORM_ACCOUNT {
         OwnerType::Platform
@@ -601,6 +921,7 @@ fn ensure_account(state: &mut State, account_id: &str, owner_type: OwnerType, ts
             AccountSnapshot {
                 balance: 0,
                 hold: 0,
+                pending: 0,
                 available: 0,
             },
         );
@@ -635,6 +956,9 @@ fn make_entry(
         rate_id: RATE_ID.to_owned(),
         billable_bytes,
         reason,
+        state: EntryState::Mature,
+        mature_ts_ms: None,
+        source_seq: None,
     }
 }
 
@@ -657,6 +981,13 @@ fn apply_entry(state: &mut State, entry: &LedgerEntry) {
     match entry.kind {
         EntryKind::Reservation => {
             snap.hold = snap.hold.saturating_add(entry.amount.unsigned_abs() as i64);
+            let account = entry.account_id.clone();
+            let day = utc_day(entry.ts_ms);
+            let reserve = state
+                .daily_account_reserve
+                .entry((day, account))
+                .or_default();
+            *reserve = reserve.saturating_add(entry.amount.unsigned_abs() as i64);
             state.reservations.insert(
                 entry.event_id.clone(),
                 Reservation {
@@ -682,18 +1013,106 @@ fn apply_entry(state: &mut State, entry: &LedgerEntry) {
         EntryKind::Release => {
             snap.hold = snap.hold.saturating_sub(entry.amount.max(0));
             state.reservations.remove(&entry.event_id);
+            if entry
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("risk:"))
+            {
+                state.risk_rejected = state.risk_rejected.saturating_add(1);
+            }
         }
-        EntryKind::Credit | EntryKind::PlatformFee | EntryKind::Reversal => {
+        EntryKind::Credit => {
             snap.balance = snap.balance.saturating_add(entry.amount);
-            if entry.kind == EntryKind::Credit {
-                state.counters.total_credits =
-                    state.counters.total_credits.saturating_add(entry.amount);
-            } else if entry.kind == EntryKind::PlatformFee {
-                state.counters.total_fees = state.counters.total_fees.saturating_add(entry.amount);
+            state.counters.total_credits =
+                state.counters.total_credits.saturating_add(entry.amount);
+            if entry.state == EntryState::Pending && entry.amount > 0 {
+                snap.pending = snap.pending.saturating_add(entry.amount);
+                state.pending_lots.insert(
+                    entry.seq,
+                    PendingLot {
+                        account_id: entry.account_id.clone(),
+                        event_id: entry.event_id.clone(),
+                        credential_hash: entry.credential_hash.clone(),
+                        edge_id: entry.edge_id.clone(),
+                        billable_bytes: entry.billable_bytes,
+                        amount: entry.amount,
+                        mature_ts_ms: entry.mature_ts_ms.unwrap_or(0),
+                    },
+                );
+            }
+            let day = utc_day(entry.ts_ms);
+            let credit = state
+                .daily_edge_credit
+                .entry((day, entry.edge_id.clone()))
+                .or_default();
+            *credit = credit.saturating_add(entry.amount);
+            if let Some(owner) = entry.account_id.strip_prefix("provider:") {
+                let consumer = state.graph.consumer_entity(&entry.credential_hash);
+                let provider = state.graph.provider_entity(owner);
+                state
+                    .settled_flows
+                    .entry((consumer, provider))
+                    .or_default()
+                    .push(entry.ts_ms);
+            }
+        }
+        EntryKind::PlatformFee => {
+            snap.balance = snap.balance.saturating_add(entry.amount);
+            state.counters.total_fees = state.counters.total_fees.saturating_add(entry.amount);
+        }
+        EntryKind::Reversal => {
+            if entry.amount < 0 {
+                let debit = entry.amount.unsigned_abs() as i64;
+                let available_before = snap.balance - snap.hold - snap.pending;
+                let shortfall = debit
+                    .saturating_sub(available_before)
+                    .max(0)
+                    .min(snap.pending);
+                if shortfall > 0 {
+                    let mut remaining = shortfall;
+                    let keys: Vec<u64> = state
+                        .pending_lots
+                        .iter()
+                        .filter(|(_, lot)| lot.account_id == entry.account_id)
+                        .map(|(seq, _)| *seq)
+                        .collect();
+                    for key in keys {
+                        if remaining == 0 {
+                            break;
+                        }
+                        let take = {
+                            let Some(lot) = state.pending_lots.get_mut(&key) else {
+                                continue;
+                            };
+                            let take = remaining.min(lot.amount);
+                            lot.amount -= take;
+                            take
+                        };
+                        remaining -= take;
+                        if state
+                            .pending_lots
+                            .get(&key)
+                            .is_some_and(|lot| lot.amount == 0)
+                        {
+                            state.pending_lots.remove(&key);
+                        }
+                    }
+                    snap.pending = snap.pending.saturating_sub(shortfall);
+                }
+            }
+            snap.balance = snap.balance.saturating_add(entry.amount);
+        }
+        EntryKind::Mature => {
+            if let Some(source) = entry.source_seq {
+                if let Some(lot) = state.pending_lots.remove(&source) {
+                    snap.pending = snap
+                        .pending
+                        .saturating_sub(lot.amount.min(entry.amount.max(0)));
+                }
             }
         }
     }
-    snap.available = snap.balance - snap.hold;
+    snap.available = snap.balance - snap.hold - snap.pending;
     state.entries.push(entry.clone());
     if entry.kind == EntryKind::Capture {
         state.counters.total_debits = state

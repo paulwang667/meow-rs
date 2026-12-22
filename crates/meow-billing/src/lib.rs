@@ -8,19 +8,25 @@ pub mod api;
 pub mod ledger;
 pub mod model;
 pub mod pricing;
+pub mod risk;
 pub mod sink;
 pub mod wal;
 
 pub use ledger::{
-    consumer_account, provider_account, EdgeOwnerSpan, Ledger, LedgerCounters, PLATFORM_ACCOUNT,
+    consumer_account, provider_account, EdgeOwnerSpan, Ledger, LedgerCounters, MatureReport,
+    PLATFORM_ACCOUNT,
 };
 pub use model::{
-    Account, AccountSnapshot, AccountStatus, BillingError, BillingEvent, EntryKind, LedgerEntry,
-    OwnerType, ReconcileDiff, Reservation, Settlement,
+    Account, AccountSnapshot, AccountStatus, BillingError, BillingEvent, EntryKind, EntryState,
+    LedgerEntry, OwnerType, ReconcileDiff, Reservation, Settlement,
 };
 pub use pricing::{
     default_reserve_points, is_billable, points, settlement_amounts, BILLABLE_OUTCOME,
     DEFAULT_RESERVE_MIB, MIB, MIN_BILLABLE_BYTES, POINTS_PER_MIB, RATE_ID, RESERVATION_TTL_MS,
     R_CONSUMER, R_PROVIDER,
+};
+pub use risk::{
+    utc_day, IdentityError, IdentityGraph, IdentityLink, IdentitySnapshot, RiskPolicy,
+    IDENTITY_KINDS, IDENTITY_SNAPSHOT_VERSION,
 };
 pub use wal::{LedgerStore, MemoryLedger, WalLedger};
