@@ -1,5 +1,7 @@
-//! P1 fixed integer pricing (spec §5). No floating point, no region or
-//! quality modifiers; those arrive in P2.
+//! P1 fixed integer pricing (spec §5). No floating point. P2-4 adds versioned
+//! rate cards, region/time/quality modifiers and consumer tiers in
+//! [`crate::rates`]; `settlement_amounts` below remains the P1-compatible
+//! flat calculation used by tests and legacy tooling.
 
 use crate::model::BillingEvent;
 

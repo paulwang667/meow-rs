@@ -8,6 +8,7 @@ pub mod api;
 pub mod ledger;
 pub mod model;
 pub mod pricing;
+pub mod rates;
 pub mod risk;
 pub mod sink;
 pub mod wal;
@@ -24,6 +25,11 @@ pub use pricing::{
     default_reserve_points, is_billable, points, settlement_amounts, BILLABLE_OUTCOME,
     DEFAULT_RESERVE_MIB, MIB, MIN_BILLABLE_BYTES, POINTS_PER_MIB, RATE_ID, RESERVATION_TTL_MS,
     R_CONSUMER, R_PROVIDER,
+};
+pub use rates::{
+    apply_bps, combine_coeffs, Amounts, BillableBasis, NewRateCard, PriceQuote, PricingError,
+    PricingSnapshot, ProviderQuality, QualityModifiers, RateCard, RateTable, TimeWindow, BPS_SCALE,
+    MAX_COEFF_BPS, MIN_COEFF_BPS, PRICING_SNAPSHOT_VERSION,
 };
 pub use risk::{
     utc_day, IdentityError, IdentityGraph, IdentityLink, IdentitySnapshot, RiskPolicy,

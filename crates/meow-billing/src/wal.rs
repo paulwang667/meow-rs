@@ -190,6 +190,10 @@ mod tests {
             state: crate::model::EntryState::Mature,
             mature_ts_ms: None,
             source_seq: None,
+            rate_version: 1,
+            consumer_coeff_bps: crate::rates::BPS_SCALE,
+            provider_coeff_bps: crate::rates::BPS_SCALE,
+            rated_bytes: None,
         }
     }
 

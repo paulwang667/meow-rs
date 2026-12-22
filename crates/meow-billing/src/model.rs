@@ -35,6 +35,25 @@ pub struct LedgerEntry {
     /// For [`EntryKind::Mature`]: the pending credit entry being released.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_seq: Option<u64>,
+    /// P2-4: rate-card version applied when this entry was produced. Legacy
+    /// P1 entries omit these fields and replay as the `p1-flat` card at 1.0x.
+    #[serde(default = "default_rate_version")]
+    pub rate_version: u32,
+    #[serde(default = "default_coeff_bps")]
+    pub consumer_coeff_bps: u32,
+    #[serde(default = "default_coeff_bps")]
+    pub provider_coeff_bps: u32,
+    /// Bytes actually priced by the rate card (total or downlink).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rated_bytes: Option<u64>,
+}
+
+pub(crate) fn default_rate_version() -> u32 {
+    1
+}
+
+pub(crate) fn default_coeff_bps() -> u32 {
+    crate::rates::BPS_SCALE
 }
 
 /// Trust state of a credit entry (P2-3). Defaults to `Mature` so entries
@@ -126,6 +145,12 @@ pub struct Settlement {
     pub consumer_account: String,
     pub provider_account: String,
     pub billable_bytes: u64,
+    /// P2-4 pricing decision recorded on the settlement entries.
+    pub rate_id: String,
+    pub rate_version: u32,
+    pub rated_bytes: u64,
+    pub consumer_coeff_bps: u32,
+    pub provider_coeff_bps: u32,
 }
 
 /// Audit-vs-ledger reconciliation report (report-only in P1).

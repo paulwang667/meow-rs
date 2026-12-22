@@ -14,9 +14,8 @@ use crate::model::{
     Account, AccountSnapshot, AccountStatus, BillingError, BillingEvent, EntryKind, EntryState,
     LedgerEntry, OwnerType, ReconcileDiff, Reservation, Settlement,
 };
-use crate::pricing::{
-    default_reserve_points, is_billable, settlement_amounts, RATE_ID, RESERVATION_TTL_MS,
-};
+use crate::pricing::{default_reserve_points, is_billable, RATE_ID, RESERVATION_TTL_MS};
+use crate::rates::{PriceQuote, RateTable, BPS_SCALE};
 use crate::risk::{utc_day, IdentityGraph, RiskPolicy};
 use crate::wal::{LedgerStore, WalLedger};
 
@@ -69,6 +68,11 @@ struct PendingLot {
     billable_bytes: u64,
     amount: i64,
     mature_ts_ms: u64,
+    rate_id: String,
+    rate_version: u32,
+    rated_bytes: Option<u64>,
+    consumer_coeff_bps: u32,
+    provider_coeff_bps: u32,
 }
 
 struct State {
@@ -96,6 +100,7 @@ struct State {
     risk_rejected: u64,
     policy: RiskPolicy,
     graph: Arc<IdentityGraph>,
+    rates: Arc<RateTable>,
     counters: LedgerCounters,
 }
 
@@ -117,18 +122,43 @@ impl Ledger {
         policy: RiskPolicy,
         graph: Arc<IdentityGraph>,
     ) -> Result<Self, BillingError> {
+        Self::open_with_risk_and_rates(path, policy, graph, Arc::new(RateTable::new()))
+    }
+
+    /// Open a WAL ledger with an explicit risk policy, identity graph and
+    /// versioned rate table (P2-4 controller wiring).
+    pub fn open_with_risk_and_rates(
+        path: &Path,
+        policy: RiskPolicy,
+        graph: Arc<IdentityGraph>,
+        rates: Arc<RateTable>,
+    ) -> Result<Self, BillingError> {
         let store = WalLedger::open(path)?;
-        Self::with_store_and_risk(Box::new(store), policy, graph)
+        Self::with_store_and_risk_and_rates(Box::new(store), policy, graph, rates)
     }
 
     pub fn with_store(store: Box<dyn LedgerStore>) -> Result<Self, BillingError> {
-        Self::with_store_and_risk(store, RiskPolicy::default(), Arc::new(IdentityGraph::new()))
+        Self::with_store_and_risk_and_rates(
+            store,
+            RiskPolicy::default(),
+            Arc::new(IdentityGraph::new()),
+            Arc::new(RateTable::new()),
+        )
     }
 
     pub fn with_store_and_risk(
+        store: Box<dyn LedgerStore>,
+        policy: RiskPolicy,
+        graph: Arc<IdentityGraph>,
+    ) -> Result<Self, BillingError> {
+        Self::with_store_and_risk_and_rates(store, policy, graph, Arc::new(RateTable::new()))
+    }
+
+    pub fn with_store_and_risk_and_rates(
         mut store: Box<dyn LedgerStore>,
         policy: RiskPolicy,
         graph: Arc<IdentityGraph>,
+        rates: Arc<RateTable>,
     ) -> Result<Self, BillingError> {
         policy.validate().map_err(BillingError::Invariant)?;
         let entries = store.replay()?;
@@ -148,6 +178,7 @@ impl Ledger {
             risk_rejected: 0,
             policy,
             graph,
+            rates,
             counters: LedgerCounters::default(),
         };
         for entry in &entries {
@@ -171,6 +202,10 @@ impl Ledger {
 
     pub fn identity_graph(&self) -> Arc<IdentityGraph> {
         Arc::clone(&self.state.lock().graph)
+    }
+
+    pub fn rate_table(&self) -> Arc<RateTable> {
+        Arc::clone(&self.state.lock().rates)
     }
 
     /// Bind an edge EndpointId to an owner id as a legacy static mapping
@@ -399,7 +434,9 @@ impl Ledger {
                 Some(reason.to_owned()),
             );
         }
-        let (debit, raw_credit, _raw_fee) = settlement_amounts(event.billable_bytes);
+        let quote = state.rates.quote(event);
+        let debit = quote.debit;
+        let raw_credit = quote.credit;
         // P2-3 per-edge daily credit cap: excess goes to the platform fee so
         // `debit = credit + fee` and no extra spendable provider points exist.
         let day = utc_day(event.end_ts_ms);
@@ -443,7 +480,7 @@ impl Ledger {
         let mut batch = Vec::with_capacity(5);
         let mut entries = Vec::with_capacity(5);
         if top_up > 0 {
-            let entry = make_entry(
+            let mut entry = make_entry(
                 &mut state,
                 &event.trace_id,
                 &reservation.consumer_account,
@@ -455,10 +492,11 @@ impl Ledger {
                 event.billable_bytes,
                 None,
             );
+            stamp_rate(&mut entry, &quote);
             batch.push(entry.clone());
             entries.push(entry);
         }
-        let capture = make_entry(
+        let mut capture = make_entry(
             &mut state,
             &event.trace_id,
             &reservation.consumer_account,
@@ -470,11 +508,12 @@ impl Ledger {
             event.billable_bytes,
             None,
         );
+        stamp_rate(&mut capture, &quote);
         let unused = hold.saturating_add(top_up).saturating_sub(debit);
         batch.push(capture.clone());
         entries.push(capture);
         if unused > 0 {
-            let release = make_entry(
+            let mut release = make_entry(
                 &mut state,
                 &event.trace_id,
                 &reservation.consumer_account,
@@ -486,6 +525,7 @@ impl Ledger {
                 event.billable_bytes,
                 None,
             );
+            stamp_rate(&mut release, &quote);
             batch.push(release.clone());
             entries.push(release);
         }
@@ -501,12 +541,13 @@ impl Ledger {
             event.billable_bytes,
             None,
         );
+        stamp_rate(&mut provider_credit, &quote);
         if pending_credit {
             provider_credit.state = EntryState::Pending;
             provider_credit.mature_ts_ms =
                 Some(event.end_ts_ms.saturating_add(state.policy.trust_freeze_ms));
         }
-        let platform_fee = make_entry(
+        let mut platform_fee = make_entry(
             &mut state,
             &event.trace_id,
             PLATFORM_ACCOUNT,
@@ -518,6 +559,7 @@ impl Ledger {
             event.billable_bytes,
             None,
         );
+        stamp_rate(&mut platform_fee, &quote);
         batch.push(provider_credit.clone());
         batch.push(platform_fee.clone());
         entries.push(provider_credit);
@@ -543,6 +585,11 @@ impl Ledger {
             consumer_account: reservation.consumer_account,
             provider_account: provider,
             billable_bytes: event.billable_bytes,
+            rate_id: quote.rate_id.clone(),
+            rate_version: quote.rate_version,
+            rated_bytes: quote.rated_bytes,
+            consumer_coeff_bps: quote.consumer_coeff_bps,
+            provider_coeff_bps: quote.provider_coeff_bps,
         }))
     }
 
@@ -659,6 +706,11 @@ impl Ledger {
                 Some("trust_freeze_matured".into()),
             );
             entry.source_seq = Some(source_seq);
+            entry.rate_id.clone_from(&lot.rate_id);
+            entry.rate_version = lot.rate_version;
+            entry.rated_bytes = lot.rated_bytes;
+            entry.consumer_coeff_bps = lot.consumer_coeff_bps;
+            entry.provider_coeff_bps = lot.provider_coeff_bps;
             report.lots += 1;
             report.points = report.points.saturating_add(lot.amount);
             batch.push(entry);
@@ -958,7 +1010,21 @@ fn make_entry(
         state: EntryState::Mature,
         mature_ts_ms: None,
         source_seq: None,
+        rate_version: 1,
+        consumer_coeff_bps: BPS_SCALE,
+        provider_coeff_bps: BPS_SCALE,
+        rated_bytes: None,
     }
+}
+
+/// Record the pricing decision on a newly created settlement entry so the
+/// event can be audited or recomputed with the same rate version later.
+fn stamp_rate(entry: &mut LedgerEntry, quote: &PriceQuote) {
+    entry.rate_id.clone_from(&quote.rate_id);
+    entry.rate_version = quote.rate_version;
+    entry.rated_bytes = Some(quote.rated_bytes);
+    entry.consumer_coeff_bps = quote.consumer_coeff_bps;
+    entry.provider_coeff_bps = quote.provider_coeff_bps;
 }
 
 fn apply_entry(state: &mut State, entry: &LedgerEntry) {
@@ -1036,6 +1102,11 @@ fn apply_entry(state: &mut State, entry: &LedgerEntry) {
                         billable_bytes: entry.billable_bytes,
                         amount: entry.amount,
                         mature_ts_ms: entry.mature_ts_ms.unwrap_or(0),
+                        rate_id: entry.rate_id.clone(),
+                        rate_version: entry.rate_version,
+                        rated_bytes: entry.rated_bytes,
+                        consumer_coeff_bps: entry.consumer_coeff_bps,
+                        provider_coeff_bps: entry.provider_coeff_bps,
                     },
                 );
             }

@@ -560,4 +560,9 @@ fn legacy_wal_entries_without_state_replay_as_mature() {
         .unwrap();
     assert_eq!(credit.state, EntryState::Mature);
     assert_eq!(credit.mature_ts_ms, None);
+    // P2-4 fields default to the p1-flat rate at 1.0x on legacy entries.
+    assert_eq!(credit.rate_version, 1);
+    assert_eq!(credit.consumer_coeff_bps, meow_billing::BPS_SCALE);
+    assert_eq!(credit.provider_coeff_bps, meow_billing::BPS_SCALE);
+    assert_eq!(credit.rated_bytes, None);
 }
