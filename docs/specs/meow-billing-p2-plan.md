@@ -1,0 +1,105 @@
+# Spec: meow-billing P2 风控、定价与跨进程记账
+
+Status: Active (2026-12-22)
+Scope: 在 P1 站内积分闭环（`meow-billing-p1.md`）之上补齐多 gateway 记账、权威归属与授权、反作弊与质量定价。
+非目标：P3 现金结算 / 提现 / 积分交易（需法务、税务、支付合规评估）；物理环境部署执行项仍在 `launch-readiness-checklist.md` 单独跟踪。积分始终仅站内闭环。
+
+## 1. 目标与约束
+
+P1 已交付：单进程 WAL 双分录账本、`BillingSink` 注入、`trace_id` 幂等、拨号前预扣、对账与 RBAC/Prometheus。
+P2 要解决的是「把单机可信账本升级为可多实例运营的站内积分体系」，全程保持 P1 不变量 I1–I7：
+
+- I1 gateway 侧 `TrafficFlow` 仍是唯一计费事实源；edge 自报永不发分。
+- I2 `trace_id` 幂等；跨进程投递只允许 at-least-once，由账本去重。
+- I3 整数积分守恒；I4 append-only；I5 低于阈值不计费；I6 先预扣后放行；I7 最小化与闭环。
+
+## 2. 默认口径（先行决策）
+
+| 决策 | 默认 | 可配置 | 理由 |
+|---|---|---|---|
+| 远程预扣失败（controller 不可达/超时） | **告警放行**（P1 §7 降级，不阻塞转发） | `fail_closed=true` 时拒绝拨号 | 可用性优先；确需强授权时逐实例启用 fail-closed |
+| 供给方未授权 / 授权已撤销 / 住宅 IP 不合规 | **不进入可选池（不派单）** | 不合规时供给侧不计分 | 避免平台无偿使用未授权带宽，配合 OBS-06 合规收口 |
+| 同主体交易 | **不结算、只释放预扣** | 无 | 反作弊底线，P1 已有 `consumer == provider` 雏形 |
+
+## 3. 批次与顺序
+
+按依赖排序，每批可独立提交；上批的产出是下批的事实来源。
+
+### P2-1 跨进程计费 ingest（多 gateway 记账）— 进行中
+
+- 问题：`set_billing_sink` 是进程级注入，只作用于链接 `meow-iroh` 的进程；分离部署的多个 gateway 无法共用 controller 的 WAL 账本。
+- 方案：
+  - `meow-billing::api` 新增独立 ingest 路由：`POST /api/v1/billing/ingest/{reserve,finalize,release}`，用独立 `BillingIngestAuth`（专用 Bearer token，与 SEC-03 RBAC 分开；未配置 token 不挂载，fail-closed）。
+  - controller `billing.ingest_token`（`SecretRef` env/file）启用 ingest，并在 `BillingRuntime` 合并路由。
+  - `meow-iroh` 新增 `RemoteBillingSink`：独立 OS 线程持有 `reqwest::blocking` 客户端（避开 tokio 上下文限制），同步 `reserve` 返回授权结果；`finalize`/`release` 在 2xx 或幂等重复时直接成功，网络/5xx 时持久化到本地 spool 文件（0600，原子重写 + fsync）后成功返回，后台按间隔重放，直到 controller 恢复；spool 上限溢出返回 `Unavailable` 触发告警与降级。
+  - `BillingSink` 增加默认 `fail_closed() -> bool`；`pool.rs` 在预扣返回非拒绝类错误且 `fail_closed` 时拒绝拨号，否则保持 P1 降级。
+  - gateway 进程（`meow` 内核）启动时按 `MEOW_BILLING_*` 环境变量自动装配 `ChannelBillingSink(RemoteBillingSink)`。
+- 验收：
+  - 两个 gateway 对同一 `trace_id` 重复上报只结算一次；reserve/finalize/release 经 HTTP 往返后账本余额与直连账本一致。
+  - controller 停机时 finalize/release 进入 spool，恢复后自动补投，重建账本余额一致；重复投递幂等。
+  - 预扣余额不足/Suspended 返回 409 并拒绝拨号；网络失败默认降级放行并告警，`fail_closed` 时拒绝。
+  - 无/错 ingest token 返回 401；未配置 `ingest_token` 时路由不存在。
+
+### P2-2 权威 owner 归属与授权协议
+
+- 依赖：CP-01 registry、P2-1。
+- 内容：`edge_owners` 从静态配置迁到 `InstanceRegistry`，支持 owner 变更留史并按事件发生时归属结算；OBS-06 owner consent 升级为版本化协议（`agreement_version`、接受时间、撤销、操作者审计）；未授权/撤销 edge 按 §2 默认口径不派单；owner 绑定/撤销提供 operator/admin API，全量脱敏审计。
+- 验收：未授权 edge 不可被选中；授权撤销后立即可见并停止派单；历史已结算事件不受归属变更影响；变更可追溯到 actor 与时间。
+
+### P2-3 反作弊与风控护栏
+
+- 依赖：P2-2 归属事实、OBS-03/04。
+- 内容：同主体拦截从 `consumer == provider` 扩到身份图谱（账户/设备/凭证组/同出口 IP）；`per-edge` 日积分上限、`per-account` 日预扣上限、单隧道最大计费字节、并发隧道上限；对偶循环流量/高频自买自卖/突发大流量检测；新账户与 edge 积分信任冻结期（pending → mature，T+1 可消费），账本扩展分录状态并保持 WAL 向后兼容，冲正可从冻结余额扣回。
+- 验收：构造同主体、循环、超限场景均不产生可消费积分；冻结/解冻与冲正后守恒不变；旧 WAL 可重放升级。
+
+### P2-4 质量与地区差异化定价
+
+- 依赖：P2-2 地区归属、CP-01 与 OBS 质量指标。
+- 内容：费率表版本化，`rate_version` 与整数基点系数写入事件/分录，历史事件可按旧费率重算；provider 侧按地区稀缺度、时段与质量（成功率、延迟、relay ratio、掉线率）调系数；consumer 侧按等级/套餐；`billable_bytes` 可选只算下行；admin 费率 CRUD + 生效时间 + 审计。
+- 验收：同一事件用旧费率重放结果一致；切换费率只影响生效后的新事件；全部计算保持整数与 `debit = credit + fee`。
+
+### P2-5 住宅 IP 真实性校验与合规收口
+
+- 依赖：P2-2、OBS-03/06。
+- 内容：edge 注册/心跳上报出口 IP 的 ASN 与类型（可插拔查询 trait，不在转发路径做外部实时查询），拒绝机房 ASN、代理/VPN 与一 IP 多 edge 重复出口；不合规标记 `ineligible` 不派单/不计供给分，提供人工复核；补齐用途条款、目标域名黑名单与可撤销授权。
+- 验收：数据中心 IP 与重复出口被拒；误判可人工恢复；判定与恢复过程有脱敏审计。
+
+### P2-6 运营化：定时对账、报表与可观测
+
+- 依赖：P2-1–P2-5。
+- 内容：定时 `reconcile` 将 audit 与 ledger 差异转告警；Prometheus 增加 pending/mature、风控拒绝数、ingest 失败/积压；日结报表（总分叉、平台费、top provider/consumer）；冻结/解冻周期任务；同步配置样例、runbook 与上线清单。
+- 验收：差异在周期任务内可见告警；报表可由账本重算复现；指标可被抓取。
+
+## 4. P2-1 技术落点
+
+### 4.1 账本侧 ingest（`crates/meow-billing/src/api.rs`）
+
+- 独立 trait `BillingIngestAuth::authenticate(token) -> bool`；`BillingIngestState { ledger, auth }`；`billing_ingest_router(state)`。
+- `POST /api/v1/billing/ingest/reserve`：`{trace_id, credential_hash, hold}` → `200 {"reserved": true}`；`credential_hash` 必须为 `cred_` 前缀的不可逆哈希（拒绝明文凭证）；余额不足返回 `409 {"error":"insufficient_points"}`，Suspended 返回 `409 {"error":"account_suspended"}`。
+- `POST /api/v1/billing/ingest/finalize`：`BillingEvent` JSON（`deny_unknown_fields`）→ `200 {"accepted": true, "settled": bool}`；重复 `trace_id` 返回 200（幂等，`settled:false`）。
+- `POST /api/v1/billing/ingest/release`：`{trace_id}` → `200 {"released": bool}`；幂等。
+- 错误统一机器可读 code，便于 gateway 映射为 `BillingError`。
+
+### 4.2 gateway 侧远程 sink（`crates/meow-iroh/src/remote_billing.rs`）
+
+- `RemoteBillingConfig { endpoint, token, ca_cert_pem, timeout, spool_path, retry_interval, max_spool, fail_closed }`，`Debug` 脱敏 token；`from_env()` 读取：
+  - `MEOW_BILLING_ENDPOINT`（设置即启用）、`MEOW_BILLING_TOKEN` 或 `MEOW_BILLING_TOKEN_FILE`、`MEOW_BILLING_CA_CERT`、`MEOW_BILLING_SPOOL`（默认 `billing-spool.json`）、`MEOW_BILLING_TIMEOUT_MS`（默认 2000）、`MEOW_BILLING_RETRY_INTERVAL_SECS`（默认 5）、`MEOW_BILLING_MAX_SPOOL`（默认 20000）、`MEOW_BILLING_FAIL_CLOSED`。
+- 独立 OS 线程持有 `reqwest::blocking::Client` 与 spool；trait 方法通过 `std::sync::mpsc` 请求/回执同步返回。
+- `finalize`/`release` 传输失败或 5xx 时写入 spool（原子重写 + fsync，目录 0700、文件 0600）后返回 `Ok`（至少一次）；进入离线时发一次 `BillingUnavailable` 告警；spool 满或写盘失败返回 `Unavailable`。4xx 除 408/429 外视为永久错误，不重放，记日志丢弃。
+- 周期重放 spool，成功即从文件移除；重复投递依赖账本 `trace_id` 幂等。
+- `meow-app` 在 `iroh` feature 下调用 `meow_iroh::install_remote_billing_from_env()`，用 `ChannelBillingSink` 包裹后再 `set_billing_sink`；未设置 `MEOW_BILLING_ENDPOINT` 时不改变现有行为。
+
+### 4.3 controller 装配（`crates/meow-controller`）
+
+- `billing.ingest_token: Option<SecretRef>`；启用时解析为非空 token，构造独立 `AuthStore`（常量时间校验）与 `ControllerBillingIngestAuth`，挂载 ingest 路由；`BillingRuntime` 暴露 `ingest_router: Option<Router>` 与主路由合并。
+- 示例配置与 `issue-material.sh` 增加默认关闭的 ingest token 文件引用；文档注明 ingest 仅暴露在 HTTPS 管理面。
+
+## 5. 实施提交顺序
+
+1. `docs(billing): add P2 roadmap and implementation order` — 本文件。
+2. `feat(billing): add ingest API for remote gateway accounting` — ingest 路由、鉴权 trait 与单测。
+3. `feat(iroh): add remote billing sink with durable spool` — 远程 sink、fail-closed、内核环境变量装配与测试。
+4. `feat(controller): mount billing ingest with dedicated token` — 配置、路由合并与 e2e。
+5. `docs(billing): document P2-1 remote ingest deployment` — 示例配置、清单与 P2 进度勾选。
+
+后续 P2-2~P2-6 在各自启动时补对应设计章节并更新本表进度。
