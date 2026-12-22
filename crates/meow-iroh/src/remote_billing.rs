@@ -21,7 +21,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -261,6 +261,16 @@ impl Counters {
             spool_errors: self.spool_errors.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Process-global counters for the sink installed by [`install_from_env`].
+static GLOBAL_STATS: OnceLock<Arc<Counters>> = OnceLock::new();
+
+/// Point-in-time ingest failure/backlog counters for the process-wide remote
+/// billing sink (P2-6), surfaced on the data-plane Prometheus endpoint.
+/// Returns `None` when remote billing is not installed in this process.
+pub fn global_stats() -> Option<RemoteBillingStats> {
+    GLOBAL_STATS.get().map(|c| c.snapshot())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -879,6 +889,7 @@ pub fn install_from_env() -> Result<bool, String> {
     let endpoint = config.endpoint.clone();
     let spool_path = config.spool_path.clone();
     let remote = RemoteBillingSink::spawn(config)?;
+    let _ = GLOBAL_STATS.set(Arc::clone(&remote.counters));
     let inner: Arc<dyn BillingSink> = remote;
     let (sink, _worker) =
         crate::billing::ChannelBillingSink::spawn(inner, crate::billing::BILLING_CHANNEL_CAPACITY);

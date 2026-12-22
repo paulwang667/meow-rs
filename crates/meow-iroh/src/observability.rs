@@ -811,6 +811,56 @@ impl Observability {
                 edge.fmt_short()
             );
         }
+
+        // P2-6: remote ingest backlog and failure counters from the gateway's
+        // spooling sink (all zeros when remote billing is not installed).
+        let ingest = crate::remote_billing::global_stats().unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "# HELP meow_billing_ingest_pending Spooled gateway settlements awaiting delivery (ingest backlog)."
+        );
+        let _ = writeln!(out, "# TYPE meow_billing_ingest_pending gauge");
+        let _ = writeln!(out, "meow_billing_ingest_pending {}", ingest.pending);
+        let _ = writeln!(
+            out,
+            "# HELP meow_billing_ingest_spooled_total Settlements spooled after a transient ingest failure."
+        );
+        let _ = writeln!(out, "# TYPE meow_billing_ingest_spooled_total counter");
+        let _ = writeln!(
+            out,
+            "meow_billing_ingest_spooled_total {}",
+            ingest.spooled_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP meow_billing_ingest_delivered_total Successful ingest deliveries (direct and replayed)."
+        );
+        let _ = writeln!(out, "# TYPE meow_billing_ingest_delivered_total counter");
+        let _ = writeln!(
+            out,
+            "meow_billing_ingest_delivered_total {}",
+            ingest.delivered_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP meow_billing_ingest_dropped_total Permanently rejected ingest operations dropped without replay."
+        );
+        let _ = writeln!(out, "# TYPE meow_billing_ingest_dropped_total counter");
+        let _ = writeln!(
+            out,
+            "meow_billing_ingest_dropped_total {}",
+            ingest.dropped_permanent
+        );
+        let _ = writeln!(
+            out,
+            "# HELP meow_billing_ingest_errors_total Spool write failures and overflow rejections."
+        );
+        let _ = writeln!(out, "# TYPE meow_billing_ingest_errors_total counter");
+        let _ = writeln!(
+            out,
+            "meow_billing_ingest_errors_total {}",
+            ingest.spool_errors
+        );
         out
     }
 }
@@ -1108,6 +1158,9 @@ mod tests {
         assert!(text.contains("meow_credential_bytes_out{credential=\"cred_"));
         assert!(text.contains("# TYPE meow_alert_total counter"));
         assert!(text.contains("meow_alert_total{kind=\"quota_exceeded\"} 1"));
+        assert!(text.contains("# TYPE meow_billing_ingest_pending gauge"));
+        assert!(text.contains("meow_billing_ingest_pending "));
+        assert!(text.contains("meow_billing_ingest_errors_total "));
         // No raw credential or secret material may appear in the exposition.
         assert!(!text.contains("tenant-secret-user"));
         assert!(!text.contains("secret"));
