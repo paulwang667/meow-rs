@@ -28,7 +28,8 @@ use crate::ledger::Ledger;
 use crate::model::{BillingError, BillingEvent};
 use crate::pricing::{BILLABLE_OUTCOME, MIN_BILLABLE_BYTES};
 use crate::rates::{NewRateCard, PricingError, PricingSnapshot, ProviderQuality, RateCard};
-use crate::risk::{IdentityError, IdentityLink};
+use crate::report::{parse_utc_date, DailyReport};
+use crate::risk::{utc_day, IdentityError, IdentityLink};
 
 /// Minimum role for a billing endpoint, ordered least → most privileged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -663,6 +664,31 @@ async fn get_reconcile(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct DailyReportQuery {
+    /// `YYYY-MM-DD` UTC date. Defaults to the last completed UTC day.
+    day: Option<String>,
+}
+
+/// `GET /api/v1/billing/reports/daily` — deterministic UTC daily close report
+/// (total split, platform fee, top providers/consumers). Recomputed from the
+/// immutable ledger entries, so the same day always reproduces the same JSON.
+async fn get_daily_report(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Query(q): Query<DailyReportQuery>,
+) -> Result<Json<DailyReport>, ApiError> {
+    require(&actor, BillingRole::Viewer)?;
+    let day = match q.day.as_deref() {
+        Some(raw) => {
+            parse_utc_date(raw).ok_or(ApiError(StatusCode::BAD_REQUEST, "invalid_report_date"))?
+        }
+        None => utc_day(now_ms()).saturating_sub(1),
+    };
+    Ok(Json(state.ledger.daily_report(day)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AdjustRequest {
     amount: i64,
     reason: String,
@@ -798,6 +824,37 @@ async fn get_prometheus_metrics(
         "meow_billing_compliance_rejections",
         "Settlements released without points because the edge was ineligible.",
         counters.compliance_rejected,
+    );
+    gauge(
+        "meow_billing_pending_lots",
+        "Pending provider credit lots awaiting the trust-freeze maturity.",
+        state.ledger.pending_lots() as u64,
+    );
+    gauge(
+        "meow_billing_matured_points",
+        "Provider points released from the trust freeze by maturity sweeps.",
+        counters.matured_points.unsigned_abs(),
+    );
+    gauge(
+        "meow_billing_matured_lots",
+        "Pending provider credit lots released by maturity sweeps.",
+        counters.matured_lots,
+    );
+    let ingest = state.ledger.ingest_metrics();
+    gauge(
+        "meow_billing_ingest_requests",
+        "Gateway ingest HTTP requests received.",
+        ingest.requests,
+    );
+    gauge(
+        "meow_billing_ingest_failures",
+        "Gateway ingest HTTP requests answered with an error.",
+        ingest.failures,
+    );
+    gauge(
+        "meow_billing_ingest_auth_failures",
+        "Gateway ingest HTTP requests rejected as unauthorized.",
+        ingest.auth_failures,
     );
     let rate_card = state.ledger.rate_table().current(now_ms());
     let _ = write!(
@@ -1799,6 +1856,7 @@ pub fn billing_router(state: BillingApiState) -> Router {
         .route("/api/v1/billing/accounts/{id}/adjust", post(post_adjust))
         .route("/api/v1/billing/events/{trace_id}", get(get_event))
         .route("/api/v1/billing/reconcile", get(get_reconcile))
+        .route("/api/v1/billing/reports/daily", get(get_daily_report))
         .route(
             "/api/v1/billing/metrics/prometheus",
             get(get_prometheus_metrics),
@@ -1970,6 +2028,21 @@ async fn ingest_auth_middleware(
     }
 }
 
+/// Outer ingest metrics layer (P2-6): records the final HTTP status after
+/// authentication, so unauthorized attempts and validation/ledger failures
+/// both feed `meow_billing_ingest_*` without touching handler signatures.
+async fn ingest_metrics_middleware(
+    State(state): State<BillingIngestState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let response = next.run(req).await;
+    state
+        .ledger
+        .record_ingest_status(response.status().as_u16());
+    response
+}
+
 /// `POST /api/v1/billing/ingest/reserve` — pre-dial point authorization.
 async fn post_ingest_reserve(
     State(state): State<BillingIngestState>,
@@ -2104,6 +2177,10 @@ pub fn billing_ingest_router(state: BillingIngestState) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             ingest_auth_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            ingest_metrics_middleware,
         ))
         .with_state(state)
 }

@@ -163,3 +163,10 @@ pub struct ReconcileDiff {
     /// Events whose settled byte count differs from the audit record.
     pub bytes_mismatch: Vec<(String, u64, u64)>,
 }
+
+impl ReconcileDiff {
+    /// `true` when audit and ledger agree on every trace and byte total.
+    pub fn is_clean(&self) -> bool {
+        self.missing.is_empty() && self.extra.is_empty() && self.bytes_mismatch.is_empty()
+    }
+}

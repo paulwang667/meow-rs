@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -16,6 +17,7 @@ use crate::model::{
 };
 use crate::pricing::{default_reserve_points, is_billable, RATE_ID, RESERVATION_TTL_MS};
 use crate::rates::{PriceQuote, RateTable, BPS_SCALE};
+use crate::report::{build_daily_report, DailyReport};
 use crate::risk::{utc_day, IdentityGraph, RiskPolicy};
 use crate::wal::{LedgerStore, WalLedger};
 
@@ -43,6 +45,18 @@ pub struct LedgerCounters {
     /// Settlements released without points because the edge was ineligible
     /// under the authenticity/compliance policy (P2-5).
     pub compliance_rejected: u64,
+    /// Pending provider credit lots released by `mature_pending` (P2-6).
+    pub matured_lots: u64,
+    /// Provider points released from the trust freeze into spendable balance.
+    pub matured_points: i64,
+}
+
+/// Point-in-time counters for the gateway ingest HTTP surface (P2-6).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct IngestMetrics {
+    pub requests: u64,
+    pub failures: u64,
+    pub auth_failures: u64,
 }
 
 /// One half-open ownership span `[from_ts_ms, until_ts_ms)` for an edge.
@@ -113,6 +127,8 @@ struct State {
     settled_flows: HashMap<(String, String), Vec<u64>>,
     risk_rejected: u64,
     compliance_rejected: u64,
+    matured_lots: u64,
+    matured_points: i64,
     policy: RiskPolicy,
     graph: Arc<IdentityGraph>,
     rates: Arc<RateTable>,
@@ -123,6 +139,9 @@ struct State {
 /// durable WAL storage or [`Ledger::with_store`] for an injected store.
 pub struct Ledger {
     state: Mutex<State>,
+    ingest_requests: AtomicU64,
+    ingest_failures: AtomicU64,
+    ingest_auth_failures: AtomicU64,
 }
 
 impl Ledger {
@@ -193,6 +212,8 @@ impl Ledger {
             settled_flows: HashMap::new(),
             risk_rejected: 0,
             compliance_rejected: 0,
+            matured_lots: 0,
+            matured_points: 0,
             policy,
             graph,
             rates,
@@ -208,9 +229,14 @@ impl Ledger {
         state.counters.settled_events = state.settled.len() as u64;
         state.counters.risk_rejected = state.risk_rejected;
         state.counters.compliance_rejected = state.compliance_rejected;
+        state.counters.matured_lots = state.matured_lots;
+        state.counters.matured_points = state.matured_points;
         ensure_account(&mut state, PLATFORM_ACCOUNT, OwnerType::Platform, 0);
         Ok(Self {
             state: Mutex::new(state),
+            ingest_requests: AtomicU64::new(0),
+            ingest_failures: AtomicU64::new(0),
+            ingest_auth_failures: AtomicU64::new(0),
         })
     }
 
@@ -893,7 +919,42 @@ impl Ledger {
         counters.open_reservations = state.reservations.len() as u64;
         counters.risk_rejected = state.risk_rejected;
         counters.compliance_rejected = state.compliance_rejected;
+        counters.matured_lots = state.matured_lots;
+        counters.matured_points = state.matured_points;
         counters
+    }
+
+    /// Record the HTTP outcome of one gateway ingest request (P2-6). Counts
+    /// every request, every non-2xx/3xx outcome and unauthorized attempts.
+    pub fn record_ingest_status(&self, status: u16) {
+        self.ingest_requests.fetch_add(1, Ordering::Relaxed);
+        if status >= 400 {
+            self.ingest_failures.fetch_add(1, Ordering::Relaxed);
+            if status == 401 {
+                self.ingest_auth_failures.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Snapshot of ingest HTTP counters for Prometheus/diagnostics.
+    pub fn ingest_metrics(&self) -> IngestMetrics {
+        IngestMetrics {
+            requests: self.ingest_requests.load(Ordering::Relaxed),
+            failures: self.ingest_failures.load(Ordering::Relaxed),
+            auth_failures: self.ingest_auth_failures.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Deterministic UTC daily report computed from immutable ledger entries
+    /// (P2-6). Recomputing after WAL replay yields an identical report.
+    pub fn daily_report(&self, day: u64) -> DailyReport {
+        let state = self.state.lock();
+        build_daily_report(day, &state.entries)
+    }
+
+    /// Daily report for the UTC day containing `ts_ms`.
+    pub fn daily_report_at(&self, ts_ms: u64) -> DailyReport {
+        self.daily_report(utc_day(ts_ms))
     }
 
     /// Report-only comparison against expected billable audit traces and their
@@ -1247,6 +1308,8 @@ fn apply_entry(state: &mut State, entry: &LedgerEntry) {
                         .saturating_sub(lot.amount.min(entry.amount.max(0)));
                 }
             }
+            state.matured_lots = state.matured_lots.saturating_add(1);
+            state.matured_points = state.matured_points.saturating_add(entry.amount.max(0));
         }
     }
     snap.available = snap.balance - snap.hold - snap.pending;

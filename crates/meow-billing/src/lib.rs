@@ -10,6 +10,7 @@ pub mod ledger;
 pub mod model;
 pub mod pricing;
 pub mod rates;
+pub mod report;
 pub mod risk;
 pub mod sink;
 pub mod wal;
@@ -23,8 +24,8 @@ pub use authenticity::{
     NETWORK_TABLE_VERSION,
 };
 pub use ledger::{
-    consumer_account, provider_account, EdgeOwnerSpan, Ledger, LedgerCounters, MatureReport,
-    PLATFORM_ACCOUNT,
+    consumer_account, provider_account, EdgeOwnerSpan, IngestMetrics, Ledger, LedgerCounters,
+    MatureReport, PLATFORM_ACCOUNT,
 };
 pub use model::{
     Account, AccountSnapshot, AccountStatus, BillingError, BillingEvent, EntryKind, EntryState,
@@ -40,6 +41,7 @@ pub use rates::{
     PricingSnapshot, ProviderQuality, QualityModifiers, RateCard, RateTable, TimeWindow, BPS_SCALE,
     MAX_COEFF_BPS, MIN_COEFF_BPS, PRICING_SNAPSHOT_VERSION,
 };
+pub use report::{parse_utc_date, utc_date, utc_day_bounds, DailyReport, ReportRank, REPORT_TOP_N};
 pub use risk::{
     utc_day, IdentityError, IdentityGraph, IdentityLink, IdentitySnapshot, RiskPolicy,
     IDENTITY_KINDS, IDENTITY_SNAPSHOT_VERSION,

@@ -2147,3 +2147,181 @@ async fn compliance_controls_report_review_terms_and_audit() {
     .await;
     assert!(text.contains("meow_billing_compliance_rejections 0"));
 }
+
+#[tokio::test]
+async fn daily_report_endpoint_reproduces_ledger_totals_and_rejects_bad_dates() {
+    let f = fixture(Arc::new(StaticAuditSource::default()));
+
+    let (status, body, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/reports/daily?day=1970-01-01",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["day"], 0);
+    assert_eq!(body["date"], "1970-01-01");
+    assert_eq!(body["settled_events"], 1);
+    assert_eq!(body["total_debits"], 100);
+    assert_eq!(body["total_credits"], 70);
+    assert_eq!(body["platform_fees"], 30);
+    assert_eq!(body["balanced"], true);
+    assert_eq!(body["matured_lots"], 0);
+    assert_eq!(body["matured_points"], 0);
+    assert_eq!(
+        body["top_providers"][0]["account_id"],
+        provider_account(OWNER)
+    );
+    assert_eq!(body["top_providers"][0]["points"], 70);
+    assert_eq!(body["top_providers"][0]["events"], 1);
+    assert_eq!(
+        body["top_consumers"][0]["account_id"],
+        consumer_account(CRED)
+    );
+    assert_eq!(body["top_consumers"][0]["points"], 100);
+    assert_eq!(body["top_consumers"][0]["events"], 1);
+
+    // The same day always recomputes to the exact same report.
+    let (_, again, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/reports/daily?day=1970-01-01",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(body, again);
+
+    // An empty day is still a valid, balanced report.
+    let (status, empty, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/reports/daily?day=1970-01-02",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(empty["settled_events"], 0);
+    assert_eq!(empty["balanced"], true);
+    assert!(empty["top_providers"].as_array().unwrap().is_empty());
+
+    let (status, body, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/reports/daily?day=1970-02-30",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_report_date");
+    let (status, _, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/reports/daily?day=1970-01-01",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn prometheus_exposes_maturity_and_ingest_failure_metrics() {
+    let ledger = Arc::new(Ledger::with_store(Box::new(MemoryLedger::default())).unwrap());
+    ledger.link_edge(EDGE, OWNER);
+    ledger
+        .adjust(&consumer_account(CRED), 1000, "initial grant", 1)
+        .unwrap();
+    ledger.reserve_default("trace-settled", CRED, 10).unwrap();
+    ledger
+        .finalize(&meow_billing::BillingEvent {
+            trace_id: "trace-settled".into(),
+            start_ts_ms: 100,
+            end_ts_ms: 200,
+            credential_hash: CRED.into(),
+            edge_id: EDGE.into(),
+            outcome: "established".into(),
+            bytes_out: 5 * MIB as u64,
+            bytes_in: 5 * MIB as u64,
+            billable_bytes: 10 * MIB as u64,
+        })
+        .unwrap()
+        .expect("billable settlement");
+    let matured = ledger.mature_pending(86_400_200).unwrap();
+    assert_eq!((matured.lots, matured.points), (1, 70));
+
+    let ingest = billing_ingest_router(BillingIngestState {
+        ledger: Arc::clone(&ledger),
+        auth: Arc::new(TestIngestAuth),
+        ownership: Arc::new(TestOwnership::default()),
+        authenticity: Arc::new(EdgeAuthenticityStore::permissive(Arc::new(
+            NetworkDirectory::default(),
+        ))),
+        audit: Arc::new(TestAudit::default()),
+    });
+    for token in [None, Some("wrong-token")] {
+        let (status, _, _) = call(
+            &ingest,
+            "POST",
+            "/api/v1/billing/ingest/reserve",
+            token,
+            Some(json!({"trace_id": "t-ingest", "credential_hash": CRED, "hold": 160})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, _, _) = call(
+        &ingest,
+        "POST",
+        "/api/v1/billing/ingest/reserve",
+        Some("ingest-token"),
+        Some(json!({"trace_id": "t-ingest", "credential_hash": CRED, "hold": 160})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let rates = Arc::new(RateTable::new());
+    let state = BillingApiState {
+        ledger: Arc::clone(&ledger),
+        auth: Arc::new(TestAuth),
+        audit: Arc::new(TestAudit::default()) as Arc<dyn BillingAudit>,
+        audit_source: Arc::new(StaticAuditSource::default()),
+        ownership: Arc::new(TestOwnership::default()) as Arc<dyn BillingEdgeOwnership>,
+        risk: Arc::new(TestRiskControl::default()) as Arc<dyn BillingRiskControl>,
+        pricing: Arc::new(TestPricingControl::new(rates)) as Arc<dyn BillingPricingControl>,
+        authenticity: Arc::new(EdgeAuthenticityStore::permissive(Arc::new(
+            NetworkDirectory::default(),
+        ))) as Arc<dyn BillingEdgeAuthenticity>,
+    };
+    let api = billing_router(state);
+    let (status, _, text) = call(
+        &api,
+        "GET",
+        "/api/v1/billing/metrics/prometheus",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(text.contains("meow_billing_pending_points 0"));
+    assert!(text.contains("meow_billing_pending_lots 0"));
+    assert!(text.contains("meow_billing_matured_points 70"));
+    assert!(text.contains("meow_billing_matured_lots 1"));
+    assert!(text.contains("meow_billing_risk_rejections 0"));
+    assert!(text.contains("meow_billing_ingest_requests 3"));
+    assert!(text.contains("meow_billing_ingest_failures 2"));
+    assert!(text.contains("meow_billing_ingest_auth_failures 2"));
+    let (_, _, report_text) = call(
+        &api,
+        "GET",
+        "/api/v1/billing/accounts/not-a-report",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert!(!report_text.contains("meow_billing_ingest_requests"));
+}
