@@ -12,7 +12,8 @@
 //!   heartbeat/command/metrics channels, edge-held secrets (`agent`).
 //! - **SEC-03**: RBAC and append-only audit (`rbac`, `audit`).
 //! - **SEC-04**: transport-encryption configuration layer (`tls`) — HTTPS
-//!   and agent mTLS config with fail-closed validation; real sockets deferred.
+//!   and agent mTLS config with fail-closed validation; the real BoringSSL
+//!   listeners and mTLS connector live in `meow-controller`.
 //! - **OBS-05**: control-plane alerting, config-drift detection and fleet
 //!   aggregation (`observability`), with real config read-back via
 //!   `GET /configs/hash` (`actuator::HttpConfigFetcher`) and real agent metrics

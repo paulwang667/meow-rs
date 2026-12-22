@@ -8,10 +8,10 @@
 //! This module owns the *configuration* of both: validation is fail-closed
 //! (an enabled transport without complete material is rejected), the public
 //! status view never exposes key material or key paths, and the store keeps a
-//! version/changelog so a change is auditable. Establishing real TLS sockets
-//! is intentionally deferred — that is a transport concern and belongs to
-//! real-node validation. [`AgentMtlsConfig::to_tls_config`] is the seam where
-//! a real transport picks up the CA and identity.
+//! version/changelog so a change is auditable. [`AgentMtlsConfig::to_tls_config`]
+//! is the seam where the production transport picks up the CA and identity;
+//! the real BoringSSL HTTPS/mTLS listeners and connector are implemented in
+//! `meow-controller` (`tls_runtime`).
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};

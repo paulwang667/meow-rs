@@ -1,0 +1,19 @@
+{
+  "instance_id": "edge-1",
+  "name": "Home PC 1",
+  "server": "cp.example.com:9092",
+  "tls": {
+    "ca_cert": "/etc/meow-cp-agent/tls/ca.pem",
+    "cert": "/etc/meow-cp-agent/tls/agent.pem",
+    "key": "/etc/meow-cp-agent/tls/agent.key",
+    "server_name": "cp.example.com"
+  },
+  "controller": {
+    "base_url": "http://127.0.0.1:9090",
+    "secret": { "file": "/etc/meow-cp-agent/secrets/controller.token" }
+  },
+  "tags": { "region": "ap-east", "role": "edge" },
+  "heartbeat_interval_secs": 10,
+  "metrics_interval_secs": 15,
+  "reconnect_backoff_ms": 1000
+}

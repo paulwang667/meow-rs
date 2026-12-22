@@ -1,0 +1,43 @@
+{
+  "listen": "127.0.0.1:9091",
+  "https": {
+    "enabled": true,
+    "cert": "/etc/meow-controller/tls/server.pem",
+    "key": "/etc/meow-controller/tls/server.key",
+    "min_tls_version": "tls13"
+  },
+  "agent_mtls": {
+    "enabled": true,
+    "listen": "0.0.0.0:9092",
+    "ca_cert": "/etc/meow-controller/tls/ca.pem",
+    "cert": "/etc/meow-controller/tls/server.pem",
+    "key": "/etc/meow-controller/tls/server.key",
+    "server_name": "cp.example.com"
+  },
+  "tokens": [
+    {
+      "id": "admin-1",
+      "name": "Ops admin",
+      "role": "admin",
+      "token": { "env": "MEOW_CP_ADMIN_TOKEN" }
+    },
+    {
+      "id": "viewer-1",
+      "name": "Read-only dashboard",
+      "role": "viewer",
+      "token": { "file": "/etc/meow-controller/secrets/viewer.token" }
+    }
+  ],
+  "kernel_endpoints": [
+    {
+      "instance_id": "edge-1",
+      "base_url": "http://127.0.0.1:9090",
+      "secret": { "file": "/etc/meow-controller/secrets/edge-1.token" },
+      "timeout_ms": 10000
+    }
+  ],
+  "heartbeat_ttl_ms": 30000,
+  "drift_interval_secs": 60,
+  "health_sweep_interval_secs": 15,
+  "maintenance_window": { "start_hour": 0, "end_hour": 24 }
+}
