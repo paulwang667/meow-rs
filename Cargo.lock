@@ -3364,6 +3364,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "meow-controller"
+version = "0.30.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "boring",
+ "clap",
+ "http-body-util",
+ "meow-control-plane",
+ "rcgen 0.13.2",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-boring",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "meow-dns"
 version = "0.30.0"
 dependencies = [

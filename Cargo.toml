@@ -20,6 +20,7 @@ members = [
     "crates/meow-bench",
     "crates/meow-cli",
     "crates/meow-control-plane",
+    "crates/meow-controller",
 ]
 
 [profile.release]

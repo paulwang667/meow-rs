@@ -1,0 +1,34 @@
+[package]
+name = "meow-controller"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Production runtime for the meow cluster control plane and agent daemon (BoringSSL HTTPS/mTLS)."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+meow-control-plane = { path = "../meow-control-plane" }
+tokio = { workspace = true }
+axum = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+# BoringSSL is the single production crypto library in meow-rs (ADR-0001);
+# rustls is never linked into this runtime.
+boring = { workspace = true }
+tokio-boring = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = { workspace = true }
+rcgen = "0.13"
+http-body-util = "0.1"
+tower = { workspace = true }
+
+[lints]
+workspace = true

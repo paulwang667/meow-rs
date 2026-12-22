@@ -1,0 +1,379 @@
+//! Production runtime configuration for the controller and agent daemons.
+//!
+//! Config files are JSON with `deny_unknown_fields` so a typo fails closed.
+//! Secrets are NEVER accepted inline: every credential is a [`SecretRef`]
+//! pointing to an environment variable or a 0600 secret file. This keeps
+//! tokens out of config backups, process argv and audit logs.
+
+use std::path::{Path, PathBuf};
+
+use meow_control_plane::registry::InstanceTags;
+use meow_control_plane::tls::{TlsVersion, TransportSecurityConfig};
+use serde::Deserialize;
+
+use crate::tls_runtime::{load_pem, MinTls};
+
+/// A reference to a secret held outside the config file. Exactly one of
+/// `env` / `file` must be set.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretRef {
+    pub env: Option<String>,
+    pub file: Option<PathBuf>,
+}
+
+impl SecretRef {
+    /// Resolve the secret value. Trailing newline from a secret file is
+    /// trimmed; any other failure is an error (fail-closed).
+    pub fn resolve(&self) -> Result<String, String> {
+        match (&self.env, &self.file) {
+            (Some(env), None) => std::env::var(env)
+                .map_err(|_| format!("secret environment variable {env} is not set")),
+            (None, Some(path)) => {
+                let value = std::fs::read_to_string(path)
+                    .map_err(|_| format!("cannot read secret file {}", path.display()))?;
+                Ok(value.trim_end_matches(['\n', '\r']).to_owned())
+            }
+            _ => Err("secret reference must set exactly one of env or file".into()),
+        }
+    }
+}
+
+/// HTTPS listener settings for the management API.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpsRuntimeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    #[serde(default)]
+    pub min_tls_version: TlsVersion,
+}
+
+impl HttpsRuntimeConfig {
+    pub fn min_tls(&self) -> MinTls {
+        match self.min_tls_version {
+            TlsVersion::Tls12 => MinTls::Tls12,
+            TlsVersion::Tls13 => MinTls::Tls13,
+        }
+    }
+
+    /// Load PEM material and build a BoringSSL acceptor (fail-closed).
+    pub fn acceptor(&self) -> Result<boring::ssl::SslAcceptor, String> {
+        if !self.enabled {
+            return Err("HTTPS listener is disabled".into());
+        }
+        let cert = self
+            .cert
+            .as_ref()
+            .ok_or("https.cert is required when HTTPS is enabled")?;
+        let key = self
+            .key
+            .as_ref()
+            .ok_or("https.key is required when HTTPS is enabled")?;
+        crate::tls_runtime::build_server_acceptor(
+            &load_pem(cert)?,
+            &load_pem(key)?,
+            self.min_tls(),
+            None,
+        )
+    }
+
+    /// Mirror this listener into SEC-04's versioned `SecurityStore`.
+    pub fn to_security_https(&self) -> meow_control_plane::tls::HttpsConfig {
+        meow_control_plane::tls::HttpsConfig {
+            enabled: self.enabled,
+            cert: self.cert.clone(),
+            key: self.key.clone(),
+            min_tls_version: self.min_tls_version,
+        }
+    }
+}
+
+/// Agent mTLS listener settings (controller side).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentMtlsRuntimeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Bind address for the agent tunnel, e.g. `0.0.0.0:9092`.
+    pub listen: Option<String>,
+    pub ca_cert: Option<PathBuf>,
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+    pub server_name: Option<String>,
+}
+
+impl AgentMtlsRuntimeConfig {
+    pub fn acceptor(&self) -> Result<boring::ssl::SslAcceptor, String> {
+        if !self.enabled {
+            return Err("agent mTLS listener is disabled".into());
+        }
+        let ca = self
+            .ca_cert
+            .as_ref()
+            .ok_or("agent_mtls.ca_cert is required when mTLS is enabled")?;
+        let cert = self
+            .cert
+            .as_ref()
+            .ok_or("agent_mtls.cert is required when mTLS is enabled")?;
+        let key = self
+            .key
+            .as_ref()
+            .ok_or("agent_mtls.key is required when mTLS is enabled")?;
+        crate::tls_runtime::build_server_acceptor(
+            &load_pem(cert)?,
+            &load_pem(key)?,
+            MinTls::Tls12,
+            Some(&load_pem(ca)?),
+        )
+    }
+
+    pub fn to_security_mtls(&self) -> meow_control_plane::tls::AgentMtlsConfig {
+        meow_control_plane::tls::AgentMtlsConfig {
+            enabled: self.enabled,
+            ca_cert: self.ca_cert.clone(),
+            cert: self.cert.clone(),
+            key: self.key.clone(),
+            server_name: self.server_name.clone(),
+        }
+    }
+}
+
+/// One RBAC principal with an out-of-band token.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenConfig {
+    pub id: String,
+    pub name: String,
+    /// `viewer` | `operator` | `admin`.
+    pub role: String,
+    pub token: SecretRef,
+}
+
+/// One kernel `external-controller` endpoint with an out-of-band secret.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KernelEndpointConfig {
+    pub instance_id: String,
+    pub base_url: String,
+    pub secret: Option<SecretRef>,
+    pub timeout_ms: Option<u64>,
+}
+
+/// UTC maintenance window for config rollouts (hours 0..=24).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceWindowConfig {
+    pub start_hour: u8,
+    pub end_hour: u8,
+}
+
+impl MaintenanceWindowConfig {
+    pub fn window(self) -> meow_control_plane::rollout::MaintenanceWindow {
+        meow_control_plane::rollout::MaintenanceWindow::new(self.start_hour, self.end_hour)
+    }
+}
+
+/// Controller daemon configuration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerConfig {
+    /// HTTP bind address, used when HTTPS is disabled (e.g. `127.0.0.1:9091`).
+    pub listen: String,
+    #[serde(default)]
+    pub https: HttpsRuntimeConfig,
+    #[serde(default)]
+    pub agent_mtls: AgentMtlsRuntimeConfig,
+    #[serde(default)]
+    pub tokens: Vec<TokenConfig>,
+    #[serde(default)]
+    pub kernel_endpoints: Vec<KernelEndpointConfig>,
+    #[serde(default)]
+    pub heartbeat_ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub drift_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub health_sweep_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub maintenance_window: Option<MaintenanceWindowConfig>,
+}
+
+impl ControllerConfig {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read_to_string(path)
+            .map_err(|_| format!("cannot read controller config {}", path.display()))?;
+        let cfg: Self = serde_json::from_str(&bytes)
+            .map_err(|e| format!("invalid controller config {}: {e}", path.display()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Fail-closed startup checks. The SEC-04 `validate` gate is reused so
+    /// both the config store and the runtime agree on required material.
+    pub fn validate(&self) -> Result<(), String> {
+        let sec = TransportSecurityConfig {
+            https: self.https.to_security_https(),
+            agent_mtls: self.https_enabled_compatible_mtls(),
+        };
+        let issues = meow_control_plane::validate(&sec);
+        if !issues.is_empty() {
+            return Err(format!(
+                "transport security configuration invalid: {}",
+                issues.join("; ")
+            ));
+        }
+        if self.agent_mtls.enabled && self.agent_mtls.listen.is_none() {
+            return Err("agent_mtls.listen is required when agent mTLS is enabled".into());
+        }
+        if self.tokens.is_empty() {
+            return Err("at least one RBAC token is required (fail-closed)".into());
+        }
+        let mut ids = std::collections::HashSet::new();
+        for token in &self.tokens {
+            if token.id.trim().is_empty() || token.name.trim().is_empty() {
+                return Err("token id and name must be non-empty".into());
+            }
+            if !ids.insert(token.id.clone()) {
+                return Err(format!("duplicate token id: {}", token.id));
+            }
+            parse_role(&token.role)?;
+            token.token.resolve()?;
+        }
+        let mut endpoints = std::collections::HashSet::new();
+        for ep in &self.kernel_endpoints {
+            if ep.instance_id.trim().is_empty() || ep.base_url.trim().is_empty() {
+                return Err("kernel endpoint instance_id and base_url must be non-empty".into());
+            }
+            if !endpoints.insert(ep.instance_id.clone()) {
+                return Err(format!("duplicate kernel endpoint: {}", ep.instance_id));
+            }
+            if let Some(secret) = &ep.secret {
+                secret.resolve()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn https_enabled_compatible_mtls(&self) -> meow_control_plane::tls::AgentMtlsConfig {
+        // SEC-04's validate() requires server_name for an enabled mTLS
+        // transport; on the controller side the SNI is only used by outbound
+        // dials, so a listener without an explicit server_name still passes
+        // validation when a hostname is provided via the runtime config.
+        self.agent_mtls.to_security_mtls()
+    }
+}
+
+pub(crate) fn parse_role(role: &str) -> Result<meow_control_plane::rbac::Role, String> {
+    match role {
+        "viewer" => Ok(meow_control_plane::rbac::Role::Viewer),
+        "operator" => Ok(meow_control_plane::rbac::Role::Operator),
+        "admin" => Ok(meow_control_plane::rbac::Role::Admin),
+        other => Err(format!(
+            "unknown role {other:?}; expected viewer/operator/admin"
+        )),
+    }
+}
+
+/// mTLS client settings shared by the agent daemon.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentTlsConfig {
+    pub ca_cert: PathBuf,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    /// Server name used for SNI and certificate hostname verification.
+    pub server_name: String,
+}
+
+impl AgentTlsConfig {
+    pub fn connector(&self) -> Result<boring::ssl::SslConnector, String> {
+        crate::tls_runtime::build_client_connector(
+            &load_pem(&self.ca_cert)?,
+            &load_pem(&self.cert)?,
+            &load_pem(&self.key)?,
+        )
+    }
+}
+
+/// Agent daemon configuration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    pub instance_id: String,
+    pub name: String,
+    /// `host:port` of the controller's mTLS agent listener.
+    pub server: String,
+    pub tls: AgentTlsConfig,
+    pub controller: AgentControllerConfig,
+    #[serde(default)]
+    pub tags: Option<InstanceTags>,
+    #[serde(default = "default_heartbeat_secs")]
+    pub heartbeat_interval_secs: u64,
+    #[serde(default = "default_metrics_secs")]
+    pub metrics_interval_secs: u64,
+    #[serde(default = "default_backoff_ms")]
+    pub reconnect_backoff_ms: u64,
+}
+
+fn default_heartbeat_secs() -> u64 {
+    10
+}
+fn default_metrics_secs() -> u64 {
+    15
+}
+fn default_backoff_ms() -> u64 {
+    1000
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentControllerConfig {
+    /// Local kernel `external-controller` base URL.
+    pub base_url: String,
+    /// Local controller secret (only ever sent on loopback/host-local HTTP).
+    pub secret: Option<SecretRef>,
+    pub timeout_ms: Option<u64>,
+}
+
+impl AgentConfig {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read_to_string(path)
+            .map_err(|_| format!("cannot read agent config {}", path.display()))?;
+        let cfg: Self = serde_json::from_str(&bytes)
+            .map_err(|e| format!("invalid agent config {}: {e}", path.display()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.instance_id.trim().is_empty() || self.name.trim().is_empty() {
+            return Err("instance_id and name must be non-empty".into());
+        }
+        if self.server.trim().is_empty() || self.tls.server_name.trim().is_empty() {
+            return Err("server and tls.server_name must be non-empty".into());
+        }
+        if self.controller.base_url.trim().is_empty() {
+            return Err("controller.base_url must be non-empty".into());
+        }
+        if self.heartbeat_interval_secs == 0
+            || self.metrics_interval_secs == 0
+            || self.reconnect_backoff_ms == 0
+        {
+            return Err("intervals and backoff must be positive".into());
+        }
+        if let Some(secret) = &self.controller.secret {
+            secret.resolve()?;
+        }
+        Ok(())
+    }
+
+    pub fn secret(&self) -> Result<Option<String>, String> {
+        self.controller
+            .secret
+            .as_ref()
+            .map(SecretRef::resolve)
+            .transpose()
+    }
+}
