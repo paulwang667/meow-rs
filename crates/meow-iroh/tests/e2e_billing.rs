@@ -269,6 +269,22 @@ impl BillingSink for FailClosedSink {
     }
 }
 
+/// P2-3: risk control rejects the pre-dial authorization; the dial must be
+/// refused even without fail-closed (a rejection, not an outage).
+struct RiskRejectedSink;
+
+impl BillingSink for RiskRejectedSink {
+    fn reserve(&self, _: &str, _: &str, _: i64) -> Result<(), BillingError> {
+        Err(BillingError::RiskRejected("max_concurrent_tunnels".into()))
+    }
+    fn finalize(&self, _: BillingEvent) -> Result<(), BillingError> {
+        Ok(())
+    }
+    fn release(&self, _: &str) -> Result<(), BillingError> {
+        Ok(())
+    }
+}
+
 /// Blocks the first finalize call so a bounded queue can be filled to test
 /// backpressure deterministically.
 struct BlockingSink {
@@ -516,6 +532,24 @@ async fn billing_failure_and_backpressure_degrade_without_blocking_traffic() {
     };
     assert!(
         err.to_string().contains("fail-closed"),
+        "unexpected error: {err}"
+    );
+    let alerts = observability::observability().alert_snapshot();
+    assert!(alerts.len() > before_alerts);
+    assert!(alerts
+        .iter()
+        .skip(before_alerts)
+        .any(|a| matches!(a.kind, AlertKind::QuotaExceeded { .. })));
+    set_billing_sink(None);
+
+    // 1c) Risk guardrail rejection refuses the dial without fail-closed.
+    let before_alerts = observability::observability().alert_snapshot().len();
+    set_billing_sink(Some(Arc::new(RiskRejectedSink)));
+    let Err(err) = group.dial_tcp(&dial_metadata(cred, port)).await else {
+        panic!("risk rejection must refuse the dial");
+    };
+    assert!(
+        err.to_string().contains("billing authorization rejected"),
         "unexpected error: {err}"
     );
     let alerts = observability::observability().alert_snapshot();

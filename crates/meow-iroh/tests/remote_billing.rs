@@ -17,7 +17,9 @@ use meow_billing::api::{
     billing_ingest_router, BillingEdgeOwnership, BillingIngestAuth, BillingIngestState,
     EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView,
 };
-use meow_billing::{consumer_account, provider_account, AccountStatus, Ledger, MemoryLedger, MIB};
+use meow_billing::{
+    consumer_account, provider_account, AccountStatus, Ledger, MemoryLedger, RiskPolicy, MIB,
+};
 use meow_common::{BillingError, BillingEvent, BillingSink};
 use meow_iroh::observability::{self, AlertKind};
 use meow_iroh::remote_billing::{
@@ -292,6 +294,46 @@ async fn remote_sink_spools_across_outage_and_restart_then_replays() {
     assert!(remaining.is_empty(), "spool is compacted after replay");
 
     drop(restarted);
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_sink_maps_risk_rejections_to_risk_error() {
+    let ledger = Arc::new(
+        Ledger::with_store_and_risk(
+            Box::new(MemoryLedger::default()),
+            RiskPolicy {
+                trust_freeze_ms: 0,
+                max_concurrent_tunnels: 1,
+                ..RiskPolicy::default()
+            },
+            Arc::new(meow_billing::IdentityGraph::new()),
+        )
+        .unwrap(),
+    );
+    ledger.link_edge(EDGE, OWNER);
+    ledger
+        .adjust(&consumer_account(CRED), 1000, "initial grant", 1)
+        .unwrap();
+    let server = IngestServer::start(Arc::clone(&ledger)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let sink = RemoteBillingSink::spawn(remote_config(server.addr, dir.path().join("spool.json")))
+        .unwrap();
+
+    sink.reserve("t-risk-1", CRED, 160).unwrap();
+    assert!(matches!(
+        sink.reserve("t-risk-2", CRED, 160),
+        Err(BillingError::RiskRejected(_))
+    ));
+    sink.release("t-risk-1").unwrap();
+    wait_until(|| {
+        ledger
+            .account(&consumer_account(CRED))
+            .is_some_and(|(_, s)| s.hold == 0)
+    })
+    .await;
+    assert_eq!(sink.stats().spool_errors, 0);
+    drop(sink);
     server.stop();
 }
 

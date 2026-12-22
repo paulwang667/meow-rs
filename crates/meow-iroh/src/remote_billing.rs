@@ -602,6 +602,7 @@ impl RemoteWorker {
         match code.as_str() {
             "insufficient_points" => Err(BillingError::InsufficientPoints),
             "account_suspended" => Err(BillingError::Suspended("remote".into())),
+            "risk_rejected" => Err(BillingError::RiskRejected("remote".into())),
             "duplicate_billing_event" => Err(BillingError::Duplicate(trace_id.to_owned())),
             "reservation_conflict" => Err(BillingError::ReservationConflict(trace_id.to_owned())),
             "invalid_amount"

@@ -501,7 +501,11 @@ impl ProxyAdapter for ResidentialPoolGroup {
         let mut reservation = match &active_sink {
             Some(sink) => match sink.reserve(&trace_id, &credential_hash, DEFAULT_RESERVE_POINTS) {
                 Ok(()) => Some(ReservationGuard::new(trace_id.clone(), Arc::clone(sink))),
-                Err(BillingError::InsufficientPoints | BillingError::Suspended(_)) => {
+                Err(
+                    BillingError::InsufficientPoints
+                    | BillingError::Suspended(_)
+                    | BillingError::RiskRejected(_),
+                ) => {
                     let err = self.reject_billing(
                         &targeting,
                         metadata,
