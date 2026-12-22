@@ -16,11 +16,13 @@ use axum::Router;
 use meow_billing::api::{
     billing_ingest_router, billing_router, AuditSnapshot, AuditSource, BillingApiState,
     BillingAudit, BillingAuditRecord, BillingAuth, BillingEdgeOwnership, BillingIngestAuth,
-    BillingIngestState, BillingPrincipal, BillingRiskControl, BillingRole, BillingRuntimeMetrics,
-    EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView, RiskControlError,
+    BillingIngestState, BillingPricingControl, BillingPrincipal, BillingRiskControl, BillingRole,
+    BillingRuntimeMetrics, EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView,
+    PricingControlError, RiskControlError,
 };
 use meow_billing::{
-    IdentityGraph, IdentityLink, IdentitySnapshot, Ledger, BILLABLE_OUTCOME, MIN_BILLABLE_BYTES,
+    IdentityGraph, IdentityLink, IdentitySnapshot, Ledger, NewRateCard, PricingSnapshot,
+    ProviderQuality, RateCard, RateTable, BILLABLE_OUTCOME, MIN_BILLABLE_BYTES,
 };
 use meow_common::BillingSink;
 use meow_control_plane::actuator::{EndpointResolver, HttpAuditFetcher};
@@ -469,6 +471,171 @@ impl BillingRiskControl for ControllerRiskControl {
     }
 }
 
+/// P2-4 rate table bridge: persists every rate version and pricing input
+/// mutation, rolls memory back on a failed write and shares the same
+/// `RateTable` instance the ledger prices with.
+pub struct ControllerPricingControl {
+    rates: Arc<RateTable>,
+    path: PathBuf,
+    persist_lock: Mutex<()>,
+}
+
+impl ControllerPricingControl {
+    pub fn new(rates: Arc<RateTable>, path: PathBuf) -> Self {
+        Self {
+            rates,
+            path,
+            persist_lock: Mutex::new(()),
+        }
+    }
+
+    fn lock_persist(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.persist_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Load the pricing snapshot into the rate table. Missing file is a fresh
+    /// deployment (p1-flat baseline); corrupt/unsupported files fail closed.
+    pub fn load_from_disk(&self) -> Result<bool, String> {
+        let bytes = match fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(format!(
+                    "cannot read rates file {}: {e}",
+                    self.path.display()
+                ))
+            }
+        };
+        let snapshot: PricingSnapshot = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("invalid rates file {}: {e}", self.path.display()))?;
+        self.rates.restore(snapshot)?;
+        Ok(true)
+    }
+
+    /// Atomically rewrite the pricing snapshot (0700 dir, 0600 file, fsync).
+    pub fn persist(&self) -> Result<(), String> {
+        let snapshot = self.rates.snapshot();
+        let body = serde_json::to_vec_pretty(&snapshot)
+            .map_err(|e| format!("rate table serialization failed: {e}"))?;
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create rates directory: {e}"))?;
+                restrict_mode(parent, 0o700);
+            }
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        let mut options = OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
+            .map_err(|e| format!("rates file open failed: {e}"))?;
+        file.write_all(&body)
+            .map_err(|e| format!("rates write failed: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("rates fsync failed: {e}"))?;
+        drop(file);
+        fs::rename(&tmp, &self.path).map_err(|e| format!("rates rename failed: {e}"))?;
+        restrict_mode(&self.path, 0o600);
+        if let Some(dir) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(d) = fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    }
+
+    fn commit<T>(
+        &self,
+        before: PricingSnapshot,
+        result: Result<T, meow_billing::PricingError>,
+    ) -> Result<T, PricingControlError> {
+        let value = result.map_err(PricingControlError::from)?;
+        if let Err(e) = self.persist() {
+            let _ = self.rates.restore(before);
+            return Err(PricingControlError::Storage(e));
+        }
+        Ok(value)
+    }
+}
+
+impl BillingPricingControl for ControllerPricingControl {
+    fn snapshot(&self) -> PricingSnapshot {
+        self.rates.snapshot()
+    }
+
+    fn get(&self, version: u32) -> Option<RateCard> {
+        self.rates.card(version)
+    }
+
+    fn create(
+        &self,
+        request: &NewRateCard,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<RateCard, PricingControlError> {
+        let _guard = self.lock_persist();
+        let before = self.rates.snapshot();
+        let result = self.rates.create(request, actor, ts_ms);
+        self.commit(before, result)
+    }
+
+    fn update(
+        &self,
+        version: u32,
+        request: &NewRateCard,
+        ts_ms: u64,
+    ) -> Result<RateCard, PricingControlError> {
+        let _guard = self.lock_persist();
+        let before = self.rates.snapshot();
+        let result = self.rates.update(version, request, ts_ms);
+        self.commit(before, result)
+    }
+
+    fn delete(&self, version: u32, ts_ms: u64) -> Result<RateCard, PricingControlError> {
+        let _guard = self.lock_persist();
+        let before = self.rates.snapshot();
+        let result = self.rates.delete(version, ts_ms);
+        self.commit(before, result)
+    }
+
+    fn set_tier(
+        &self,
+        credential_hash: &str,
+        tier: Option<&str>,
+    ) -> Result<(), PricingControlError> {
+        let _guard = self.lock_persist();
+        let before = self.rates.snapshot();
+        let result = self.rates.set_tier(credential_hash, tier);
+        self.commit(before, result)
+    }
+
+    fn set_region(&self, edge_id: &str, region: Option<&str>) -> Result<(), PricingControlError> {
+        let _guard = self.lock_persist();
+        let before = self.rates.snapshot();
+        let result = self.rates.set_region(edge_id, region);
+        self.commit(before, result)
+    }
+
+    fn set_quality(
+        &self,
+        edge_id: &str,
+        quality: Option<ProviderQuality>,
+    ) -> Result<(), PricingControlError> {
+        let _guard = self.lock_persist();
+        let before = self.rates.snapshot();
+        let result = self.rates.set_quality(edge_id, quality);
+        self.commit(before, result)
+    }
+}
+
 fn restrict_mode(path: &Path, mode: u32) {
     #[cfg(unix)]
     {
@@ -513,9 +680,24 @@ pub fn build(
     risk_control
         .load_from_disk()
         .map_err(|e| format!("billing identity load failed: {e}"))?;
+    // P2-4: restore the durable rate table before opening the ledger so the
+    // controller, admin API and settlement pricing share one versioned table.
+    let rate_table = Arc::new(RateTable::new());
+    let pricing_control = Arc::new(ControllerPricingControl::new(
+        Arc::clone(&rate_table),
+        cfg.rates_path(),
+    ));
+    pricing_control
+        .load_from_disk()
+        .map_err(|e| format!("billing rate table load failed: {e}"))?;
     let ledger = Arc::new(
-        Ledger::open_with_risk(&wal, cfg.risk.clone(), Arc::clone(&identity_graph))
-            .map_err(|e| format!("billing WAL open failed: {e}"))?,
+        Ledger::open_with_risk_and_rates(
+            &wal,
+            cfg.risk.clone(),
+            Arc::clone(&identity_graph),
+            Arc::clone(&rate_table),
+        )
+        .map_err(|e| format!("billing WAL open failed: {e}"))?,
     );
     // P2-2: the registry is authoritative for edge ownership. Restore the
     // durable history first, then seed legacy static config only for edges
@@ -587,6 +769,7 @@ pub fn build(
     );
     let ownership_api: Arc<dyn BillingEdgeOwnership> = Arc::clone(&ownership) as _;
     let risk_api: Arc<dyn BillingRiskControl> = Arc::clone(&risk_control) as _;
+    let pricing_api: Arc<dyn BillingPricingControl> = Arc::clone(&pricing_control) as _;
     let api_state = BillingApiState {
         ledger: Arc::clone(&ledger),
         auth: Arc::new(ControllerBillingAuth(Arc::clone(&state.auth))),
@@ -594,6 +777,7 @@ pub fn build(
         audit_source: Arc::new(KernelAuditSource { fetcher }),
         ownership: Arc::clone(&ownership_api),
         risk: Arc::clone(&risk_api),
+        pricing: Arc::clone(&pricing_api),
     };
     // P2-1: gateway ingest is mounted only with a dedicated token. The token
     // lives in its own AuthStore so it is disjoint from RBAC principals.
@@ -624,7 +808,8 @@ pub fn build(
     tracing::info!(
         wal = %wal.display(),
         identities = %cfg.identities_path().display(),
-        "billing ledger and risk controls ready"
+        rates = %cfg.rates_path().display(),
+        "billing ledger, risk controls and rate table ready"
     );
     Ok(Some(BillingRuntime {
         ledger,

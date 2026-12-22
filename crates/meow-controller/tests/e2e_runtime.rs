@@ -598,6 +598,7 @@ async fn remote_billing_sink_settles_over_controller_https() {
         ownership_file: None,
         risk: RiskPolicy::default(),
         identities_file: None,
+        rates_file: None,
         edge_owners: vec![meow_controller::config::EdgeOwnerConfig {
             edge_id: EDGE.into(),
             owner_id: "owner-a".into(),

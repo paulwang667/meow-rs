@@ -230,6 +230,10 @@ pub struct BillingRuntimeConfig {
     /// `ledger.wal` (0700 dir, 0600 file).
     #[serde(default)]
     pub identities_file: Option<PathBuf>,
+    /// P2-4 durable versioned rate table plus tier/region/quality inputs.
+    /// Defaults to `rates.json` next to `ledger.wal` (0700 dir, 0600 file).
+    #[serde(default)]
+    pub rates_file: Option<PathBuf>,
     /// Legacy static bootstrap owners. Seeded into the registry only when an
     /// edge has no persisted ownership record; runtime bind/revoke wins.
     #[serde(default)]
@@ -261,6 +265,15 @@ impl BillingRuntimeConfig {
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("billing"))
                 .join("identities.json")
+        })
+    }
+
+    pub fn rates_path(&self) -> PathBuf {
+        self.rates_file.clone().unwrap_or_else(|| {
+            self.wal_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("billing"))
+                .join("rates.json")
         })
     }
 

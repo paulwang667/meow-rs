@@ -150,6 +150,7 @@ fn enabled_billing(dir: &Path) -> BillingRuntimeConfig {
         ownership_file: None,
         risk: RiskPolicy::default(),
         identities_file: None,
+        rates_file: None,
         edge_owners: vec![EdgeOwnerConfig {
             edge_id: EDGE.into(),
             owner_id: "owner-a".into(),
@@ -599,6 +600,7 @@ async fn ingest_route_requires_configured_token_and_rejects_empty_secret() {
         ownership_file: None,
         risk: RiskPolicy::default(),
         identities_file: None,
+        rates_file: None,
         edge_owners: Vec::new(),
         grants: Vec::new(),
     };

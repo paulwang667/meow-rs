@@ -78,6 +78,7 @@ fn config(
             ownership_file: None,
             risk: RiskPolicy::default(),
             identities_file: None,
+            rates_file: None,
             edge_owners,
             grants: vec![BillingGrantConfig {
                 account_id: consumer_account(CRED),
