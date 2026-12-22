@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use crate::ledger::Ledger;
 use crate::model::{BillingError, BillingEvent};
 use crate::pricing::{BILLABLE_OUTCOME, MIN_BILLABLE_BYTES, RATE_ID};
+use crate::risk::IdentityLink;
 
 /// Minimum role for a billing endpoint, ordered least → most privileged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -173,6 +174,38 @@ pub trait BillingEdgeOwnership: Send + Sync {
     fn authorized(&self) -> Vec<EdgeOwnershipView>;
 }
 
+/// Error returned by the injected identity-graph store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RiskControlError {
+    Invalid(&'static str),
+    Conflict,
+    NotFound,
+    Storage(String),
+}
+
+/// Hook for the authoritative identity graph (P2-3). Production wires the
+/// durable `IdentityGraph` shared with the ledger; implementations persist
+/// link/unlink before returning.
+pub trait BillingRiskControl: Send + Sync {
+    fn link(
+        &self,
+        subject_id: &str,
+        kind: &str,
+        value: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<IdentityLink, RiskControlError>;
+
+    fn unlink(
+        &self,
+        subject_id: &str,
+        kind: &str,
+        value: &str,
+    ) -> Result<IdentityLink, RiskControlError>;
+
+    fn list(&self) -> Vec<IdentityLink>;
+}
+
 /// Shared state behind every billing handler.
 #[derive(Clone)]
 pub struct BillingApiState {
@@ -181,6 +214,7 @@ pub struct BillingApiState {
     pub audit: Arc<dyn BillingAudit>,
     pub audit_source: Arc<dyn AuditSource>,
     pub ownership: Arc<dyn BillingEdgeOwnership>,
+    pub risk: Arc<dyn BillingRiskControl>,
 }
 
 #[derive(Debug)]
@@ -232,6 +266,7 @@ fn ledger_status(err: &BillingError) -> ApiError {
         BillingError::MissingReservation(_) | BillingError::ReservationConflict(_) => {
             ApiError(StatusCode::CONFLICT, "reservation conflict")
         }
+        BillingError::RiskRejected(_) => ApiError(StatusCode::TOO_MANY_REQUESTS, "risk_rejected"),
         _ => ApiError(StatusCode::INTERNAL_SERVER_ERROR, "ledger error"),
     }
 }
@@ -298,6 +333,7 @@ async fn get_account(
         "created_ts_ms": account.created_ts_ms,
         "balance": snap.balance,
         "hold": snap.hold,
+        "pending": snap.pending,
         "available": snap.available,
         "entry_count": entries.len(),
         "recent_entries": recent,
@@ -455,6 +491,7 @@ async fn post_adjust(
         "account_id": id,
         "balance": snap.balance,
         "hold": snap.hold,
+        "pending": snap.pending,
         "available": snap.available,
     })))
 }
@@ -519,6 +556,16 @@ async fn get_prometheus_metrics(
         "meow_billing_sink_errors",
         "Sink errors causing unmetered forwarding.",
         metrics.sink_errors,
+    );
+    gauge(
+        "meow_billing_pending_points",
+        "Provider points frozen by the new-account/edge trust window.",
+        state.ledger.total_pending_points().unsigned_abs(),
+    );
+    gauge(
+        "meow_billing_risk_rejections",
+        "Reserve/settlement attempts released or rejected by risk guardrails.",
+        counters.risk_rejected,
     );
     let _ = write!(
         out,
@@ -679,6 +726,153 @@ async fn post_edge_revoke(
     }
 }
 
+fn risk_error(err: &RiskControlError) -> ApiError {
+    match err {
+        RiskControlError::Invalid(msg) => ApiError(StatusCode::BAD_REQUEST, msg),
+        RiskControlError::Conflict => ApiError(StatusCode::CONFLICT, "identity_conflict"),
+        RiskControlError::NotFound => ApiError(StatusCode::NOT_FOUND, "identity_not_found"),
+        RiskControlError::Storage(_) => {
+            ApiError(StatusCode::INTERNAL_SERVER_ERROR, "risk_storage_error")
+        }
+    }
+}
+
+/// `GET /api/v1/billing/risk/identities` — identity graph links (viewer+).
+async fn get_risk_identities(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Viewer)?;
+    Ok(Json(json!({"links": state.risk.list()})))
+}
+
+/// `GET /api/v1/billing/risk/policy` — active risk guardrail limits.
+async fn get_risk_policy(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Viewer)?;
+    Ok(Json(json!({"policy": state.ledger.risk_policy()})))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityLinkRequest {
+    subject_id: String,
+    kind: String,
+    value: String,
+}
+
+/// `POST /api/v1/billing/risk/identities` — link an identifier to a subject
+/// (operator+). Audited with actor, identifier and resulting subject.
+async fn post_risk_identity(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Json(body): Json<IdentityLinkRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let ts_ms = now_ms();
+    let target = format!("{}:{}", body.kind, body.value);
+    match require(&actor, BillingRole::Operator) {
+        Ok(()) => {}
+        Err(e) => {
+            audit(
+                &state,
+                &actor.id,
+                "billing.risk.identity.link",
+                &target,
+                e.1,
+                None,
+            );
+            return Err(e);
+        }
+    }
+    match state
+        .risk
+        .link(&body.subject_id, &body.kind, &body.value, &actor.id, ts_ms)
+    {
+        Ok(link) => {
+            audit(
+                &state,
+                &actor.id,
+                "billing.risk.identity.link",
+                &target,
+                "ok",
+                Some(json!({
+                    "subject_id": link.subject_id,
+                    "kind": link.kind,
+                    "added_ts_ms": link.added_ts_ms,
+                })),
+            );
+            Ok(Json(json!({"link": link})))
+        }
+        Err(err) => {
+            let api_err = risk_error(&err);
+            audit(
+                &state,
+                &actor.id,
+                "billing.risk.identity.link",
+                &target,
+                api_err.1,
+                Some(json!({"subject_id": body.subject_id, "kind": body.kind})),
+            );
+            Err(api_err)
+        }
+    }
+}
+
+/// `POST /api/v1/billing/risk/identities/unlink` — remove an identifier from a
+/// subject (admin only). Idempotence is not assumed: a missing link is 404.
+async fn post_risk_identity_unlink(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Json(body): Json<IdentityLinkRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let target = format!("{}:{}", body.kind, body.value);
+    match require(&actor, BillingRole::Admin) {
+        Ok(()) => {}
+        Err(e) => {
+            audit(
+                &state,
+                &actor.id,
+                "billing.risk.identity.unlink",
+                &target,
+                e.1,
+                None,
+            );
+            return Err(e);
+        }
+    }
+    match state.risk.unlink(&body.subject_id, &body.kind, &body.value) {
+        Ok(link) => {
+            audit(
+                &state,
+                &actor.id,
+                "billing.risk.identity.unlink",
+                &target,
+                "ok",
+                Some(json!({
+                    "subject_id": link.subject_id,
+                    "kind": link.kind,
+                    "value": link.value,
+                })),
+            );
+            Ok(Json(json!({"link": link})))
+        }
+        Err(err) => {
+            let api_err = risk_error(&err);
+            audit(
+                &state,
+                &actor.id,
+                "billing.risk.identity.unlink",
+                &target,
+                api_err.1,
+                Some(json!({"subject_id": body.subject_id, "kind": body.kind})),
+            );
+            Err(api_err)
+        }
+    }
+}
+
 /// Build the billing router. Mount with `Router::merge` on the control plane;
 /// the Bearer middleware only wraps billing routes.
 pub fn billing_router(state: BillingApiState) -> Router {
@@ -702,6 +896,15 @@ pub fn billing_router(state: BillingApiState) -> Router {
             "/api/v1/billing/edges/{edge_id}/revoke",
             post(post_edge_revoke),
         )
+        .route(
+            "/api/v1/billing/risk/identities",
+            get(get_risk_identities).post(post_risk_identity),
+        )
+        .route(
+            "/api/v1/billing/risk/identities/unlink",
+            post(post_risk_identity_unlink),
+        )
+        .route("/api/v1/billing/risk/policy", get(get_risk_policy))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -782,6 +985,7 @@ fn ingest_error(err: &BillingError) -> ApiError {
             ApiError(StatusCode::CONFLICT, "reservation_conflict")
         }
         BillingError::Invariant(_) => ApiError(StatusCode::BAD_REQUEST, "invariant_violation"),
+        BillingError::RiskRejected(_) => ApiError(StatusCode::TOO_MANY_REQUESTS, "risk_rejected"),
         _ => ApiError(StatusCode::INTERNAL_SERVER_ERROR, "ledger_error"),
     }
 }

@@ -9,10 +9,13 @@ use http_body_util::BodyExt;
 use meow_billing::api::{
     billing_ingest_router, billing_router, AuditSnapshot, AuditSource, BillingApiState,
     BillingAudit, BillingAuditRecord, BillingAuth, BillingEdgeOwnership, BillingIngestAuth,
-    BillingIngestState, BillingPrincipal, BillingRole, BillingRuntimeMetrics, EdgeOwnerError,
-    EdgeOwnershipChange, EdgeOwnershipView, StaticAuditSource,
+    BillingIngestState, BillingPrincipal, BillingRiskControl, BillingRole, BillingRuntimeMetrics,
+    EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView, RiskControlError, StaticAuditSource,
 };
-use meow_billing::{consumer_account, AccountStatus, Ledger, MemoryLedger, MIB};
+use meow_billing::{
+    consumer_account, provider_account, AccountStatus, IdentityError, IdentityGraph, IdentityLink,
+    Ledger, MemoryLedger, RiskPolicy, MIB,
+};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -200,6 +203,49 @@ impl BillingEdgeOwnership for TestOwnership {
     }
 }
 
+#[derive(Default)]
+struct TestRiskControl {
+    graph: IdentityGraph,
+}
+
+fn risk_error(err: &IdentityError) -> RiskControlError {
+    match err {
+        IdentityError::Invalid(msg) => RiskControlError::Invalid(msg),
+        IdentityError::Conflict => RiskControlError::Conflict,
+        IdentityError::NotFound => RiskControlError::NotFound,
+    }
+}
+
+impl BillingRiskControl for TestRiskControl {
+    fn link(
+        &self,
+        subject_id: &str,
+        kind: &str,
+        value: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<IdentityLink, RiskControlError> {
+        self.graph
+            .link(subject_id, kind, value, actor, ts_ms)
+            .map_err(|e| risk_error(&e))
+    }
+
+    fn unlink(
+        &self,
+        subject_id: &str,
+        kind: &str,
+        value: &str,
+    ) -> Result<IdentityLink, RiskControlError> {
+        self.graph
+            .unlink(subject_id, kind, value)
+            .map_err(|e| risk_error(&e))
+    }
+
+    fn list(&self) -> Vec<IdentityLink> {
+        self.graph.list()
+    }
+}
+
 struct FailingAuditSource;
 
 impl AuditSource for FailingAuditSource {
@@ -212,6 +258,7 @@ struct Fixture {
     router: axum::Router,
     audit: Arc<TestAudit>,
     ledger: Arc<Ledger>,
+    risk: Arc<TestRiskControl>,
 }
 
 fn fixture(source: Arc<dyn AuditSource>) -> Fixture {
@@ -236,17 +283,20 @@ fn fixture(source: Arc<dyn AuditSource>) -> Fixture {
         .unwrap()
         .expect("billable settlement");
     let audit = Arc::new(TestAudit::default());
+    let risk = Arc::new(TestRiskControl::default());
     let state = BillingApiState {
         ledger: Arc::clone(&ledger),
         auth: Arc::new(TestAuth),
         audit: Arc::clone(&audit) as Arc<dyn BillingAudit>,
         audit_source: source,
         ownership: Arc::new(TestOwnership::default()),
+        risk: Arc::clone(&risk) as Arc<dyn BillingRiskControl>,
     };
     Fixture {
         router: billing_router(state),
         audit,
         ledger,
+        risk,
     }
 }
 
@@ -910,4 +960,277 @@ async fn ingest_authorized_edges_returns_only_active_agreements() {
     assert_eq!(edges.len(), 1);
     assert_eq!(edges[0]["edge_id"], EDGE);
     assert_eq!(edges[0]["owner_id"], "owner-a");
+}
+
+#[tokio::test]
+async fn risk_api_enforces_roles_audits_and_exposes_policy() {
+    let f = fixture(Arc::new(StaticAuditSource::default()));
+
+    // Viewer reads identities and policy, but cannot link.
+    let (status, body, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/risk/identities",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["links"].as_array().unwrap().len(), 0);
+    let (status, body, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/risk/policy",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["policy"]["trust_freeze_ms"], 86_400_000);
+    assert_eq!(body["policy"]["per_edge_daily_credit_cap"], 1_000_000);
+
+    let link = json!({
+        "subject_id": "subject-a",
+        "kind": "credential",
+        "value": CRED,
+    });
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/risk/identities",
+        Some("viewer-token"),
+        Some(link.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Operator links identifiers; conflicts and invalid kinds are stable codes.
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/risk/identities",
+        Some("operator-token"),
+        Some(link.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["link"]["subject_id"], "subject-a");
+    assert_eq!(body["link"]["added_by"], "operator-1");
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/risk/identities",
+        Some("operator-token"),
+        Some(json!({
+            "subject_id": "subject-b",
+            "kind": "credential",
+            "value": CRED,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "identity_conflict");
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/risk/identities",
+        Some("operator-token"),
+        Some(json!({
+            "subject_id": "subject-a",
+            "kind": "passport",
+            "value": "x",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "unsupported identity kind");
+
+    // Link another kind and confirm the graph sees the same subject.
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/risk/identities",
+        Some("operator-token"),
+        Some(json!({
+            "subject_id": "subject-a",
+            "kind": "egress_ip",
+            "value": "203.0.113.7",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Owner linked to the same subject completes the same-subject graph.
+    assert!(!f.risk.graph.same_subject(CRED, OWNER, EDGE));
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/risk/identities",
+        Some("operator-token"),
+        Some(json!({
+            "subject_id": "subject-a",
+            "kind": "owner",
+            "value": OWNER,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(f.risk.graph.same_subject(CRED, OWNER, EDGE));
+    assert!(!f.risk.graph.same_subject("cred_99999999", OWNER, EDGE));
+
+    // Unlink is admin-only; missing links are 404.
+    let unlink = json!({
+        "subject_id": "subject-a",
+        "kind": "egress_ip",
+        "value": "203.0.113.7",
+    });
+    assert_eq!(
+        call(
+            &f.router,
+            "POST",
+            "/api/v1/billing/risk/identities/unlink",
+            Some("operator-token"),
+            Some(unlink.clone()),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/risk/identities/unlink",
+        Some("admin-token"),
+        Some(unlink.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["link"]["value"], "203.0.113.7");
+    assert_eq!(
+        call(
+            &f.router,
+            "POST",
+            "/api/v1/billing/risk/identities/unlink",
+            Some("admin-token"),
+            Some(unlink),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    {
+        let log = f.audit.0.lock().unwrap();
+        assert!(log.iter().any(|r| r.action == "billing.risk.identity.link"
+            && r.result == "ok"
+            && r.actor == "operator-1"));
+        assert!(log
+            .iter()
+            .any(|r| r.action == "billing.risk.identity.link" && r.result == "forbidden"));
+        assert!(log
+            .iter()
+            .any(|r| r.action == "billing.risk.identity.link" && r.result == "identity_conflict"));
+        assert!(log
+            .iter()
+            .any(|r| r.action == "billing.risk.identity.unlink"
+                && r.result == "ok"
+                && r.actor == "admin-1"));
+        assert!(log.iter().any(
+            |r| r.action == "billing.risk.identity.unlink" && r.result == "identity_not_found"
+        ));
+    }
+}
+
+#[tokio::test]
+async fn ingest_risk_rejections_are_429_and_pending_credit_is_visible() {
+    let policy = RiskPolicy {
+        trust_freeze_ms: 1_000,
+        max_concurrent_tunnels: 1,
+        per_account_daily_reserve_cap: 1_000,
+        ..RiskPolicy::default()
+    };
+    let ledger = Arc::new(
+        Ledger::with_store_and_risk(
+            Box::new(MemoryLedger::default()),
+            policy,
+            Arc::new(IdentityGraph::new()),
+        )
+        .unwrap(),
+    );
+    ledger.link_edge(EDGE, OWNER);
+    ledger
+        .adjust(&consumer_account(CRED), 1000, "grant", 1)
+        .unwrap();
+    let risk = Arc::new(TestRiskControl::default());
+    let audit = Arc::new(TestAudit::default());
+    let api_state = BillingApiState {
+        ledger: Arc::clone(&ledger),
+        auth: Arc::new(TestAuth),
+        audit: Arc::clone(&audit) as Arc<dyn BillingAudit>,
+        audit_source: Arc::new(StaticAuditSource::default()),
+        ownership: Arc::new(TestOwnership::default()),
+        risk: Arc::clone(&risk) as Arc<dyn BillingRiskControl>,
+    };
+    let ingest = billing_ingest_router(BillingIngestState {
+        ledger: Arc::clone(&ledger),
+        auth: Arc::new(TestIngestAuth),
+        ownership: Arc::new(TestOwnership::default()),
+    });
+    let router = billing_router(api_state).merge(ingest);
+
+    let reserve_path = "/api/v1/billing/ingest/reserve";
+    let (status, _, _) = call(
+        &router,
+        "POST",
+        reserve_path,
+        Some("ingest-token"),
+        Some(json!({"trace_id": "t1", "credential_hash": CRED, "hold": 160})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        reserve_path,
+        Some("ingest-token"),
+        Some(json!({"trace_id": "t2", "credential_hash": CRED, "hold": 160})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"], "risk_rejected");
+
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        "/api/v1/billing/ingest/finalize",
+        Some("ingest-token"),
+        Some(json!({
+            "trace_id": "t1",
+            "start_ts_ms": 100,
+            "end_ts_ms": 200,
+            "credential_hash": CRED,
+            "edge_id": EDGE,
+            "outcome": "established",
+            "bytes_out": 5 * MIB as u64,
+            "bytes_in": 5 * MIB as u64,
+            "billable_bytes": 10 * MIB as u64,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["settled"], true);
+
+    // Provider credit is visible as pending and not yet spendable.
+    let provider_path = format!("/api/v1/billing/accounts/{}", provider_account(OWNER));
+    let (status, body, _) = call(&router, "GET", &provider_path, Some("viewer-token"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["balance"], 70);
+    assert_eq!(body["pending"], 70);
+    assert_eq!(body["available"], 0);
+    assert_eq!(body["recent_entries"][0]["state"], "pending");
+
+    ledger.mature_pending(1_200).unwrap();
+    let (_, body, _) = call(&router, "GET", &provider_path, Some("viewer-token"), None).await;
+    assert_eq!(body["pending"], 0);
+    assert_eq!(body["available"], 70);
+    assert_eq!(body["recent_entries"][0]["kind"], "mature");
 }

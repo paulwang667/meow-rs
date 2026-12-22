@@ -889,8 +889,7 @@ fn provider_credit_pending(
         .edge_history
         .get(edge_id)
         .and_then(|spans| spans.first())
-        .map(|span| span.from_ts_ms)
-        .unwrap_or(ts_ms);
+        .map_or(ts_ms, |span| span.from_ts_ms);
     let edge_new = ts_ms.saturating_sub(edge_first_seen) < freeze;
     account_new || edge_new
 }
