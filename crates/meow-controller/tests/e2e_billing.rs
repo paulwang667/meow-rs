@@ -13,6 +13,7 @@ use axum::http::{header, Request, StatusCode};
 use axum::routing::get;
 use axum::{Json, Router};
 use http_body_util::BodyExt;
+use meow_billing::RiskPolicy;
 use meow_control_plane::server::build_router;
 use meow_control_plane::tls::TlsVersion;
 use meow_controller::billing::{attach, BillingRuntime};
@@ -147,6 +148,8 @@ fn enabled_billing(dir: &Path) -> BillingRuntimeConfig {
         sweep_interval_secs: Some(1),
         ingest_token: None,
         ownership_file: None,
+        risk: RiskPolicy::default(),
+        identities_file: None,
         edge_owners: vec![EdgeOwnerConfig {
             edge_id: EDGE.into(),
             owner_id: "owner-a".into(),
@@ -594,6 +597,8 @@ async fn ingest_route_requires_configured_token_and_rejects_empty_secret() {
         sweep_interval_secs: Some(1),
         ingest_token: Some(file_secret(write_secret(dir2.path(), "empty.token", ""))),
         ownership_file: None,
+        risk: RiskPolicy::default(),
+        identities_file: None,
         edge_owners: Vec::new(),
         grants: Vec::new(),
     };

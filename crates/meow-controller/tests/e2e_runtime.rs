@@ -13,6 +13,7 @@ use axum::{Json, Router};
 use boring::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
 use boring::x509::store::X509StoreBuilder;
 use boring::x509::X509;
+use meow_billing::RiskPolicy;
 use meow_common::BillingSink;
 use meow_control_plane::tls::TlsVersion;
 use meow_controller::agent_daemon;
@@ -595,6 +596,8 @@ async fn remote_billing_sink_settles_over_controller_https() {
         sweep_interval_secs: Some(1),
         ingest_token: Some(file_secret(ingest_file)),
         ownership_file: None,
+        risk: RiskPolicy::default(),
+        identities_file: None,
         edge_owners: vec![meow_controller::config::EdgeOwnerConfig {
             edge_id: EDGE.into(),
             owner_id: "owner-a".into(),

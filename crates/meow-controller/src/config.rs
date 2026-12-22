@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use meow_billing::RiskPolicy;
 use meow_control_plane::registry::InstanceTags;
 use meow_control_plane::tls::{TlsVersion, TransportSecurityConfig};
 use serde::Deserialize;
@@ -221,6 +222,14 @@ pub struct BillingRuntimeConfig {
     /// `ownership.json` next to `ledger.wal` (0700 dir, 0600 file).
     #[serde(default)]
     pub ownership_file: Option<PathBuf>,
+    /// P2-3 anti-abuse guardrail limits (defaults are generous production
+    /// values; all limits integer and deterministic).
+    #[serde(default)]
+    pub risk: RiskPolicy,
+    /// P2-3 durable identity graph. Defaults to `identities.json` next to
+    /// `ledger.wal` (0700 dir, 0600 file).
+    #[serde(default)]
+    pub identities_file: Option<PathBuf>,
     /// Legacy static bootstrap owners. Seeded into the registry only when an
     /// edge has no persisted ownership record; runtime bind/revoke wins.
     #[serde(default)]
@@ -246,6 +255,15 @@ impl BillingRuntimeConfig {
         })
     }
 
+    pub fn identities_path(&self) -> PathBuf {
+        self.identities_file.clone().unwrap_or_else(|| {
+            self.wal_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("billing"))
+                .join("identities.json")
+        })
+    }
+
     pub fn queue(&self) -> usize {
         self.queue_capacity.unwrap_or(8192).max(1)
     }
@@ -258,6 +276,7 @@ impl BillingRuntimeConfig {
         if !self.enabled {
             return Ok(());
         }
+        self.risk.validate()?;
         if let Some(cap) = self.queue_capacity {
             if cap == 0 {
                 return Err("billing.queue_capacity must be positive".into());

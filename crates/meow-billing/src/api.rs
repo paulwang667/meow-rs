@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use crate::ledger::Ledger;
 use crate::model::{BillingError, BillingEvent};
 use crate::pricing::{BILLABLE_OUTCOME, MIN_BILLABLE_BYTES, RATE_ID};
-use crate::risk::IdentityLink;
+use crate::risk::{IdentityError, IdentityLink};
 
 /// Minimum role for a billing endpoint, ordered least → most privileged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -181,6 +181,16 @@ pub enum RiskControlError {
     Conflict,
     NotFound,
     Storage(String),
+}
+
+impl From<IdentityError> for RiskControlError {
+    fn from(err: IdentityError) -> Self {
+        match err {
+            IdentityError::Invalid(msg) => Self::Invalid(msg),
+            IdentityError::Conflict => Self::Conflict,
+            IdentityError::NotFound => Self::NotFound,
+        }
+    }
 }
 
 /// Hook for the authoritative identity graph (P2-3). Production wires the

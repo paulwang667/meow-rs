@@ -16,10 +16,12 @@ use axum::Router;
 use meow_billing::api::{
     billing_ingest_router, billing_router, AuditSnapshot, AuditSource, BillingApiState,
     BillingAudit, BillingAuditRecord, BillingAuth, BillingEdgeOwnership, BillingIngestAuth,
-    BillingIngestState, BillingPrincipal, BillingRole, BillingRuntimeMetrics, EdgeOwnerError,
-    EdgeOwnershipChange, EdgeOwnershipView,
+    BillingIngestState, BillingPrincipal, BillingRiskControl, BillingRole, BillingRuntimeMetrics,
+    EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView, RiskControlError,
 };
-use meow_billing::{Ledger, BILLABLE_OUTCOME, MIN_BILLABLE_BYTES};
+use meow_billing::{
+    IdentityGraph, IdentityLink, IdentitySnapshot, Ledger, BILLABLE_OUTCOME, MIN_BILLABLE_BYTES,
+};
 use meow_common::BillingSink;
 use meow_control_plane::actuator::{EndpointResolver, HttpAuditFetcher};
 use meow_control_plane::audit::{redact_json, AuditEntry, AuditLog};
@@ -339,6 +341,134 @@ impl BillingEdgeOwnership for ControllerEdgeOwnership {
     }
 }
 
+/// P2-3 identity graph bridge: links persisted identifiers to subjects,
+/// rolls back memory on a failed write and shares the same `IdentityGraph`
+/// instance the ledger consults during settlement.
+pub struct ControllerRiskControl {
+    graph: Arc<IdentityGraph>,
+    path: PathBuf,
+    persist_lock: Mutex<()>,
+}
+
+impl ControllerRiskControl {
+    pub fn new(graph: Arc<IdentityGraph>, path: PathBuf) -> Self {
+        Self {
+            graph,
+            path,
+            persist_lock: Mutex::new(()),
+        }
+    }
+
+    fn lock_persist(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.persist_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Load the identity snapshot into the graph. Missing file is a fresh
+    /// deployment; corrupt/unsupported files fail closed.
+    pub fn load_from_disk(&self) -> Result<bool, String> {
+        let bytes = match fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(format!(
+                    "cannot read identities file {}: {e}",
+                    self.path.display()
+                ))
+            }
+        };
+        let snapshot: IdentitySnapshot = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("invalid identities file {}: {e}", self.path.display()))?;
+        self.graph.restore(snapshot)?;
+        Ok(true)
+    }
+
+    /// Atomically rewrite the identity snapshot (0700 dir, 0600 file, fsync).
+    pub fn persist(&self) -> Result<(), String> {
+        let snapshot = self.graph.snapshot();
+        let body = serde_json::to_vec_pretty(&snapshot)
+            .map_err(|e| format!("identity serialization failed: {e}"))?;
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create identity directory: {e}"))?;
+                restrict_mode(parent, 0o700);
+            }
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        let mut options = OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
+            .map_err(|e| format!("identity file open failed: {e}"))?;
+        file.write_all(&body)
+            .map_err(|e| format!("identity write failed: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("identity fsync failed: {e}"))?;
+        drop(file);
+        fs::rename(&tmp, &self.path).map_err(|e| format!("identity rename failed: {e}"))?;
+        restrict_mode(&self.path, 0o600);
+        if let Some(dir) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(d) = fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl BillingRiskControl for ControllerRiskControl {
+    fn link(
+        &self,
+        subject_id: &str,
+        kind: &str,
+        value: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<IdentityLink, RiskControlError> {
+        let _guard = self.lock_persist();
+        let before = self.graph.snapshot();
+        let link = self
+            .graph
+            .link(subject_id, kind, value, actor, ts_ms)
+            .map_err(RiskControlError::from)?;
+        if let Err(e) = self.persist() {
+            let _ = self.graph.restore(before);
+            return Err(RiskControlError::Storage(e));
+        }
+        Ok(link)
+    }
+
+    fn unlink(
+        &self,
+        subject_id: &str,
+        kind: &str,
+        value: &str,
+    ) -> Result<IdentityLink, RiskControlError> {
+        let _guard = self.lock_persist();
+        let before = self.graph.snapshot();
+        let link = self
+            .graph
+            .unlink(subject_id, kind, value)
+            .map_err(RiskControlError::from)?;
+        if let Err(e) = self.persist() {
+            let _ = self.graph.restore(before);
+            return Err(RiskControlError::Storage(e));
+        }
+        Ok(link)
+    }
+
+    fn list(&self) -> Vec<IdentityLink> {
+        self.graph.list()
+    }
+}
+
 fn restrict_mode(path: &Path, mode: u32) {
     #[cfg(unix)]
     {
@@ -373,7 +503,20 @@ pub fn build(
         return Ok(None);
     }
     let wal = cfg.wal_path();
-    let ledger = Arc::new(Ledger::open(&wal).map_err(|e| format!("billing WAL open failed: {e}"))?);
+    // P2-3: restore the durable identity graph before opening the ledger so
+    // replay and live same-subject checks see the same graph.
+    let identity_graph = Arc::new(IdentityGraph::new());
+    let risk_control = Arc::new(ControllerRiskControl::new(
+        Arc::clone(&identity_graph),
+        cfg.identities_path(),
+    ));
+    risk_control
+        .load_from_disk()
+        .map_err(|e| format!("billing identity load failed: {e}"))?;
+    let ledger = Arc::new(
+        Ledger::open_with_risk(&wal, cfg.risk.clone(), Arc::clone(&identity_graph))
+            .map_err(|e| format!("billing WAL open failed: {e}"))?,
+    );
     // P2-2: the registry is authoritative for edge ownership. Restore the
     // durable history first, then seed legacy static config only for edges
     // that have no persisted record yet.
@@ -443,12 +586,14 @@ pub fn build(
             .collect(),
     );
     let ownership_api: Arc<dyn BillingEdgeOwnership> = Arc::clone(&ownership) as _;
+    let risk_api: Arc<dyn BillingRiskControl> = Arc::clone(&risk_control) as _;
     let api_state = BillingApiState {
         ledger: Arc::clone(&ledger),
         auth: Arc::new(ControllerBillingAuth(Arc::clone(&state.auth))),
         audit: Arc::new(ControllerBillingAudit(Arc::clone(&state.audit))),
         audit_source: Arc::new(KernelAuditSource { fetcher }),
         ownership: Arc::clone(&ownership_api),
+        risk: Arc::clone(&risk_api),
     };
     // P2-1: gateway ingest is mounted only with a dedicated token. The token
     // lives in its own AuthStore so it is disjoint from RBAC principals.
@@ -476,7 +621,11 @@ pub fn build(
         }
         None => None,
     };
-    tracing::info!(wal = %wal.display(), "P1 billing ledger ready");
+    tracing::info!(
+        wal = %wal.display(),
+        identities = %cfg.identities_path().display(),
+        "billing ledger and risk controls ready"
+    );
     Ok(Some(BillingRuntime {
         ledger,
         router: billing_router(api_state),
@@ -508,8 +657,31 @@ fn spawn_sweep(ledger: Arc<Ledger>, interval: Duration, stop: watch::Receiver<bo
                 _ = tick.tick() => {
                     let ledger = Arc::clone(&ledger);
                     let now = crate::now_ms();
-                    if let Err(e) = tokio::task::spawn_blocking(move || ledger.sweep_expired(now)).await {
-                        tracing::warn!(error = %e, "billing reservation sweep failed");
+                    let result = tokio::task::spawn_blocking(move || {
+                        let released = ledger.sweep_expired(now)?;
+                        let matured = ledger.mature_pending(now)?;
+                        Ok::<_, meow_billing::BillingError>((released, matured))
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok((released, matured))) => {
+                            if released > 0 {
+                                tracing::info!(released, "released expired billing reservations");
+                            }
+                            if matured.lots > 0 {
+                                tracing::info!(
+                                    lots = matured.lots,
+                                    points = matured.points,
+                                    "matured pending provider credits"
+                                );
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "billing sweep/maturity failed");
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "billing sweep/maturity task failed");
+                        }
                     }
                 }
             }

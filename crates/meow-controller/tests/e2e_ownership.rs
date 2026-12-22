@@ -8,7 +8,7 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt;
-use meow_billing::{consumer_account, provider_account, BillingEvent, MIB};
+use meow_billing::{consumer_account, provider_account, BillingEvent, RiskPolicy, MIB};
 use meow_control_plane::server::build_router;
 use meow_control_plane::tls::TlsVersion;
 use meow_controller::billing::BillingRuntime;
@@ -76,6 +76,8 @@ fn config(
             sweep_interval_secs: Some(1),
             ingest_token,
             ownership_file: None,
+            risk: RiskPolicy::default(),
+            identities_file: None,
             edge_owners,
             grants: vec![BillingGrantConfig {
                 account_id: consumer_account(CRED),
