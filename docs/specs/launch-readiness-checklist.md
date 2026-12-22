@@ -92,11 +92,21 @@ Status: 汇总清单，2026-12-22
 
 ---
 
-## 六、上线顺序建议
+## 六、站内积分账本（可选商业化功能，`meow-billing` P1）
+
+- [x] **BILL-01 双分录账本与控制面接线**
+  验收：gateway 侧 `TrafficFlow` 为唯一计费事实源；`trace_id` 幂等；整数积分守恒 `debit == credit + platform_fee`；拨号前预扣、隧道关闭按实结算；viewer 读 / operator 对账 / admin 冲正的 RBAC 与脱敏审计；Prometheus 指标；账本不可用时降级不阻塞转发（spec `meow-billing-p1.md`）。
+  实现：`crates/meow-billing`（`WalLedger` 长度+CRC32 帧、`fsync`、坏尾截断重放；`Ledger` 的 reserve/capture/release/TTL sweep/冲正/对账；`api` 提供 `/api/v1/billing/accounts/{id}`、`.../entries`、`/events/{trace_id}`、`/reconcile`、`.../adjust`、`/metrics/prometheus`）。`meow-common::BillingSink` 契约下沉使数据面不依赖账本；`meow-iroh` 在 `dial_tcp` 提前生成 `trace_id` 并串接 `check_quota → reserve → audit → BillingConn`，`ChannelBillingSink` 有界队列把 WAL fsync 移出转发路径，队列满/故障只发 `BillingBackpressure`/`BillingUnavailable` 告警并降级。`meow-control-plane::actuator::HttpAuditFetcher` 从内核 `/api/iroh/audit` + `/api/iroh/alerts` 取对账事实与降级计数；`meow-controller` 按 `controller.json` 的 `billing` 段（默认关闭）装配 WAL、注入 sink、挂载路由、周期释放过期预扣。示例见 `deploy/controller/controller.json.example`，`issue-material.sh` 生成的本地配置含默认关闭的同名段。
+  **剩余（P2 及物理环境）**：多 gateway 分布式账本与跨进程 sink 注入（当前 sink 注入作用于链接 `meow-iroh` 的进程，分离部署需在每个 gateway 进程复用同一账本或改 HTTP ingest）；edge owner 静态映射接入 CP-01 registry + 明确授权协议；反作弊图谱与质量/地区定价；生产主机启用 `billing.enabled` 并配置 `wal_dir`、`edge_owners`、`grants` 后抓取 `/api/v1/billing/metrics/prometheus` 到 Prometheus/VictoriaMetrics。积分仅站内闭环，不提现、不交易。
+
+---
+
+## 七、上线顺序建议
 
 0. **生产运行时装配**（已完成）：先运行 `deploy/controller/issue-material.sh --server-name <生产 FQDN> --out-dir /etc/meow-controller` 签发 CA/证书/secret 并生成填好路径的 `controller.json` / `agent.json`，再启动 `meow-controller --config .../controller.json` 与 `meow-cp-agent --config .../agent.json`；secret 仅走 env/file 引用，HTTPS/mTLS 由 BoringSSL 提供。
 1. **数据面可信**：SEC-01/02 → UP-01/02/03/04 → OBS-01/02/03/04 → ROUTE-01/02 → ROUTE-03
 2. **管控面补齐**：SEC-04 → CP-01 → CP-02 → CP-03 → CP-04 → SEC-03 → OBS-05
 3. **合规收口与可观测增强**：OBS-06 → OBS-07 → OBS-08 → 全量勾验
+4. **可选商业化**（不影响代理转发上线）：BILL-01 启用 `billing.enabled` 并配置 WAL/owner/grants → 站内侧灰度对账 → P2 风控与质量定价
 
 内部灰度可在第 1 步完成后启动；对外商业化需第 0、1、2 步全部完成（含 UP-01~04 物理真机执行与生产证书/secret 填写）；第 3 步是发布闸门。

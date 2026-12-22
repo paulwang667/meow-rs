@@ -222,9 +222,11 @@ e2e（`meow-controller` / `meow-iroh`）：
 
 - 现金结算 / 提现 / 积分交易 · 质量系数与地区动态定价 · 反作弊图谱与住宅 IP 真实性验证 · 多 gateway 分布式账本与全局幂等 · edge agent 自报指标发分 · 修改现有 `MeterCounters` 的诊断语义。
 
-## 12. 实施顺序（按 Conventional Commit 分笔）
+## 12. 实施顺序（按 Conventional Commit 分笔，均已完成）
 
-1. `feat(billing): add double-entry ledger and WAL storage` — `meow-billing` 骨架、模型、守恒与幂等单测。
-2. `feat(iroh): emit reliable billing events from gateway tunnels` — `BillingSink` 注入、`trace_id` 提前、连接关闭 emit、降级与 e2e。
-3. `feat(controller): mount billing API and reservation wiring` — 控制面装配、RBAC 路由、对账与 Prometheus 指标。
-4. `docs(specs): sync billing checklist and deployment config` — 配置样例与上线清单同步。
+1. [x] `feat(billing): add double-entry ledger and WAL storage` — `meow-billing` 骨架、模型、守恒与幂等单测。
+2. [x] `feat(iroh): emit reliable billing events from gateway tunnels` — `BillingSink` 注入、`trace_id` 提前、连接关闭 emit、降级与 e2e。
+3. [x] `feat(controller): mount billing API and reservation wiring` — 控制面装配、RBAC 路由、对账与 Prometheus 指标。
+4. [x] `docs(specs): sync billing checklist and deployment config` — 配置样例与上线清单同步。
+
+实际落点相对本文 §9 的两点细化：`meow-billing` 的 `api.rs` 用 `BillingAuth` / `BillingAudit` / `AuditSource` 三个 trait 复用控制面的 `AuthStore` / `AuditLog` 与内核审计视图，避免账本反向依赖 `meow-control-plane`；`meow-controller` 通过 `ChannelBillingSink` 注入链接进本进程的 `meow-iroh` 实例，分离部署的跨 gateway 记账属 P2 非目标。

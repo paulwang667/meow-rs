@@ -199,7 +199,15 @@ cat > "$CTRL_JSON" <<EOF
   "heartbeat_ttl_ms": 30000,
   "drift_interval_secs": 60,
   "health_sweep_interval_secs": 15,
-  "maintenance_window": { "start_hour": 0, "end_hour": 24 }
+  "maintenance_window": { "start_hour": 0, "end_hour": 24 },
+  "billing": {
+    "enabled": false,
+    "wal_dir": "${OUT_DIR}/billing",
+    "queue_capacity": 8192,
+    "sweep_interval_secs": 60,
+    "edge_owners": [],
+    "grants": []
+  }
 }
 EOF
 
