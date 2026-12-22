@@ -34,6 +34,11 @@
 #   MEOW_BILLING_CA_CERT=<out-dir>/tls/ca.pem
 #   MEOW_BILLING_SPOOL=/var/lib/meow/billing-spool.json
 #
+# Edge ownership & agreements (P2-2): ownership history is stored in
+# billing/ownership.json (0600, created on first bind/seed). Manage owners
+# through /api/v1/billing/edges with operator/admin tokens; revoked or
+# unbound edges are excluded from gateway dispatch.
+#
 # Requires: openssl (3.x), POSIX sh utilities.
 
 set -euo pipefail
@@ -62,7 +67,7 @@ while [[ $# -gt 0 ]]; do
     --force) FORCE=1; shift ;;
     --rotate-ca) ROTATE_CA=1; FORCE=1; shift ;;
     -h|--help)
-      sed -n '2,35p' "$0"
+      sed -n '2,42p' "$0"
       exit 0
       ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -214,6 +219,7 @@ cat > "$CTRL_JSON" <<EOF
     "queue_capacity": 8192,
     "sweep_interval_secs": 60,
     "ingest_token": { "file": "$OUT_DIR/secrets/ingest.token" },
+    "ownership_file": "$OUT_DIR/billing/ownership.json",
     "edge_owners": [],
     "grants": []
   }

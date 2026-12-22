@@ -46,6 +46,7 @@
     "queue_capacity": 8192,
     "sweep_interval_secs": 60,
     "ingest_token": { "env": "MEOW_CP_BILLING_INGEST_TOKEN" },
+    "ownership_file": "/var/lib/meow-controller/billing/ownership.json",
     "edge_owners": [],
     "grants": []
   }

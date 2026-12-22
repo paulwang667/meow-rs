@@ -45,11 +45,18 @@ P2 要解决的是「把单机可信账本升级为可多实例运营的站内�
   - 对账/告警：进入离线时发一次 `BillingUnavailable` 告警；重放成功记日志并压缩 spool 为 `[]`。
   - 测试：`meow-billing` ingest API 单测；`meow-iroh` 5 项配置/spool 单测 + 4 项真实 HTTP 集成测试（结算与错误码、断线 spool 与重启重放、永久错误/上限、fail_closed 透传）+ 真实 relay e2e fail-closed 拒绝；`meow-controller` e2e 验证专用 token、WAL 结算与真实 BoringSSL HTTPS + CA 校验下的远程 sink。
 
-### P2-2 权威 owner 归属与授权协议
+### P2-2 权威 owner 归属与授权协议 — 已完成（2026-12-22）
 
 - 依赖：CP-01 registry、P2-1。
 - 内容：`edge_owners` 从静态配置迁到 `InstanceRegistry`，支持 owner 变更留史并按事件发生时归属结算；OBS-06 owner consent 升级为版本化协议（`agreement_version`、接受时间、撤销、操作者审计）；未授权/撤销 edge 按 §2 默认口径不派单；owner 绑定/撤销提供 operator/admin API，全量脱敏审计。
 - 验收：未授权 edge 不可被选中；授权撤销后立即可见并停止派单；历史已结算事件不受归属变更影响；变更可追溯到 actor 与时间。
+- 落地记录：
+  - 归属事实源：`meow-control-plane::ownership::EdgeOwnershipStore` 挂在 `InstanceRegistry` 上；记录当前 owner、`agreement_version`（当前支持 `residential-edge-v1`）、接受时间/操作者、撤销时间/操作者/原因，以及 append-only `bind/change/revoke` 历史（含 `previous_owner_id`）。持久化为 `billing.wal_dir/ownership.json`（可用 `billing.ownership_file` 覆盖；目录 0700、文件 0600、原子重写 + fsync）；损坏或不支持的快照版本启动 fail-closed。
+  - 静态配置迁移：`billing.edge_owners` 仅作为一次性 bootstrap seed（actor `config:billing.edge_owners`）；持久化历史存在的 edge 不再被配置覆盖，撤销后的 edge 不会因旧配置重启复活。
+  - 事件时归属：`Ledger` 以生效区间 `[from_ts_ms, until_ts_ms)` 保存 owner 历史，`finalize` 以 `event.start_ts_ms` 解析 provider（同主体/自交易/未授权仍只释放预扣）；owner 变更或撤销不重写已结算分录，撤销后开始的存量/新事件供给侧不计分。启动时由 controller 将持久化历史重放进账本。
+  - API：`GET /api/v1/billing/edges`（viewer）、`GET /api/v1/billing/edges/{edge_id}`（viewer，含历史）、`POST /api/v1/billing/edges/{edge_id}/owner`（operator，绑定/变更，写版本化接受记录）、`POST /api/v1/billing/edges/{edge_id}/revoke`（admin，必填 reason）；全部经 RBAC 并写脱敏审计（`billing.edge.owner.bind/revoke`）。
+  - 派单闸门：`meow-billing` ingest 新增 `GET /api/v1/billing/ingest/edges/authorized`（专用 ingest token）；controller 进程内直接同步 `meow_iroh::set_authorized_edges`，独立 gateway 由 `RemoteBillingSink` 工作线程按重试间隔轮询同步。`ResidentialPoolGroup::candidates` 与 sticky 绑定路径只允许授权集合内的 edge（集合为空即不派单；首轮同步前的冷启动/旧部署保持不强制，首次同步后维持 last-known，避免故障时重新放行已撤销 edge）。
+  - 测试：`meow-billing` 账本事件时归属/撤销与 API RBAC+审计+ingest 授权列表；`meow-control-plane` 归属校验/历史/快照往返；`meow-iroh` pool 授权过滤单测与远程 sink 轮询撤销 e2e；`meow-controller` `e2e_ownership.rs` 覆盖静态 seed、绑定/撤销审计、事件时归属、重启后持久化与已撤销 edge 不再计分。
 
 ### P2-3 反作弊与风控护栏
 
@@ -99,7 +106,34 @@ P2 要解决的是「把单机可信账本升级为可多实例运营的站内�
 - `billing.ingest_token: Option<SecretRef>`；启用时解析为非空 token，构造独立 `AuthStore`（常量时间校验）与 `ControllerBillingIngestAuth`，挂载 ingest 路由；`BillingRuntime` 暴露 `ingest_router: Option<Router>` 与主路由合并。
 - 示例配置与 `issue-material.sh` 增加默认关闭的 ingest token 文件引用；文档注明 ingest 仅暴露在 HTTPS 管理面。
 
-## 5. 实施提交顺序
+## 5. P2-2 技术落点
+
+### 5.1 归属与协议模型（`crates/meow-control-plane/src/ownership.rs`）
+
+- `EdgeOwnership { edge_id, owner_id, agreement_version, accepted_ts_ms, accepted_by, revoked_ts_ms, revoked_by, revoke_reason }`；`is_active()` 定义可派单状态。
+- `OwnershipEvent { seq, ts_ms, actor, edge_id, action: bind|change|revoke, owner_id, previous_owner_id, agreement_version, reason }` 为 append-only 历史；`owner_at(edge_id, ts_ms)` 按事件时间重放绑定/撤销，供测试与对账。
+- 校验：`edge_id` 为 64 位小写 hex（EndpointId）；`owner_id` 1..=128 且不含空白/控制字符；`agreement_version` 必须在 `SUPPORTED_AGREEMENT_VERSIONS`（当前 `residential-edge-v1`）；`actor`/`reason` 必填且限制长度。相同 active 绑定幂等；owner 变化记 `change`；撤销幂等，未知 edge 返回 `NotFound`。
+- `OwnershipSnapshot { version, edges, history }` 为持久化格式；`restore` 校验版本与字段并按 `seq` 重排历史。
+
+### 5.2 账本事件时归属（`crates/meow-billing/src/ledger.rs`）
+
+- `edge_history: HashMap<edge_id, Vec<EdgeOwnerSpan>>`，span 为半开区间 `[from_ts_ms, until_ts_ms)`。
+- `bind_edge_at(edge, owner, ts)` 关闭当前 span 并开启新 span（同 owner 幂等，乱序时间收敛到前一段起点）；`revoke_edge_at(edge, ts)` 关闭当前 span；`link_edge` 保留为从 0 生效的旧静态兼容入口。
+- `finalize` 使用 `edge_owner_at(edge_id, event.start_ts_ms)`；`start_ts_ms` 时无有效归属、同主体或非计费结果均只追加 `Release` 不产生 provider `Credit`。
+
+### 5.3 API 与 ingest 授权列表（`crates/meow-billing/src/api.rs`）
+
+- `BillingEdgeOwnership` trait 注入 `BillingApiState` 与 `BillingIngestState`；错误映射 `Invalid → 400`、`NotFound → 404 edge_not_found`、`Storage → 500 ownership_storage_error`。
+- RBAC 路由：`GET /api/v1/billing/edges`、`GET /api/v1/billing/edges/{edge_id}`（viewer）；`POST .../owner`（operator）；`POST .../revoke`（admin）。每次成功/失败都写 `billing.edge.owner.bind|revoke` 脱敏审计，携带 actor、目标 edge、owner、版本/原因与时间。
+- ingest 路由：`GET /api/v1/billing/ingest/edges/authorized` 只返回 active 记录；复用专用 ingest token 中间件，未配置 token 不挂载。
+
+### 5.4 数据面派单闸门与 controller 装配
+
+- `meow-iroh::authorization`：进程级受控集合（`None` 未启用，`Some(set)` 仅集合内可派单）；`ResidentialPoolGroup::candidates` 与 sticky 绑定检查统一过滤；无候选时错误注明 authorization enforced。
+- `RemoteBillingSink` 工作线程启动时及每个重试周期末尾轮询授权列表，成功即替换集合；失败保留 last-known（首次同步前不强制）。
+- `meow-controller::billing`：`ControllerEdgeOwnership` 桥接 registry → 持久化 → 账本 span → `meow_iroh::set_authorized_edges`；持久化失败回滚内存快照并返回 `Storage`；`billing::build` 负责加载快照、seed 静态配置、重放账本历史与首次同步。
+
+## 6. 实施提交顺序
 
 1. [x] `docs(billing): add P2 roadmap and implementation order` — 本文件。
 2. [x] `feat(billing): add ingest API for remote gateway accounting` — ingest 路由、鉴权 trait 与单测。
@@ -107,4 +141,11 @@ P2 要解决的是「把单机可信账本升级为可多实例运营的站内�
 4. [x] `feat(controller): mount billing ingest with dedicated token` — 配置、路由合并与 e2e。
 5. [x] `docs(billing): document P2-1 remote ingest deployment` — 示例配置、清单与 P2 进度勾选。
 
-后续 P2-2~P2-6 在各自启动时补对应设计章节并更新本表进度。
+P2-2（2026-12-22）：
+
+6. [x] `feat(billing): attribute provider credit by event-time edge ownership` — 账本生效区间归属与撤销测试。
+7. [x] `feat(control-plane): add versioned edge ownership and agreement registry` — registry 归属/协议/历史/快照。
+8. [x] `feat(billing): enforce versioned edge ownership across ledger and gateway` — 归属 API、ingest 授权列表、pool 闸门、远程轮询与 controller 持久化装配。
+9. [x] `docs(billing): document P2-2 ownership and agreement deployment` — 示例配置、README、上线清单与进度勾选。
+
+后续 P2-3~P2-6 在各自启动时补对应设计章节并更新本表进度。

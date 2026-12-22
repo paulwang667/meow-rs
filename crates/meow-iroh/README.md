@@ -327,6 +327,16 @@ starting `meow` (with the `iroh` feature):
 defaults to the P1 fail-open degradation unless `MEOW_BILLING_FAIL_CLOSED`
 is set. Covered by `tests/remote_billing.rs`.
 
+**Edge authorization (P2-2).** At startup and every
+`MEOW_BILLING_RETRY_INTERVAL_SECS` tick the same worker polls
+`GET /api/v1/billing/ingest/edges/authorized` and installs the active
+owner-agreement edge set process-wide. `ResidentialPoolGroup` (and sticky
+bindings) only select edges in that set; a revocation is visible on the next
+poll and an empty set refuses all dials. Until the first successful poll
+enforcement is off (preserving legacy deployments); after that a failed poll
+keeps the last known set instead of re-admitting revoked edges. Covered by
+`tests/remote_authorization.rs`.
+
 ## Tests
 
 ```bash
