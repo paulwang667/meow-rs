@@ -112,11 +112,18 @@ pub struct SweepResult {
 #[derive(Debug, Default)]
 pub struct InstanceRegistry {
     instances: DashMap<String, Instance>,
+    /// P2-2 authoritative edge ownership + versioned owner agreements.
+    ownership: crate::ownership::EdgeOwnershipStore,
 }
 
 impl InstanceRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Edge ownership/agreement store hosted by the registry (P2-2).
+    pub fn ownership(&self) -> &crate::ownership::EdgeOwnershipStore {
+        &self.ownership
     }
 
     /// Register a new instance in `unknown` state. Re-registering an existing

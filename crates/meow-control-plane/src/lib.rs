@@ -29,6 +29,7 @@ pub mod audit;
 pub mod config;
 pub mod observability;
 pub mod operation;
+pub mod ownership;
 pub mod rbac;
 pub mod registry;
 pub mod rollout;
@@ -57,6 +58,11 @@ pub use observability::{
 pub use operation::{
     OpOutcome, Operation, OperationAction, OperationActuator, OperationEngine, OperationRequest,
     OperationResult, OperationStatus, RecordingOperationActuator, MAX_CONCURRENCY,
+};
+pub use ownership::{
+    EdgeOwnership, EdgeOwnershipStore, OwnershipAction, OwnershipError, OwnershipEvent,
+    OwnershipSnapshot, CURRENT_AGREEMENT_VERSION, OWNERSHIP_SNAPSHOT_VERSION,
+    SUPPORTED_AGREEMENT_VERSIONS,
 };
 pub use rbac::{hash_token, AuthError, AuthStore, Principal, Role, TokenHash};
 pub use registry::{
