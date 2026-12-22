@@ -1,0 +1,484 @@
+//! P1 billing HTTP surface (spec `docs/specs/meow-billing-p1.md` §8).
+//!
+//! This router is self-contained: RBAC and admin audit are injected through
+//! small traits so `meow-billing` never depends on `meow-control-plane`, while
+//! `meow-controller` can reuse its `AuthStore` / `AuditLog` directly. Every
+//! privileged handler enforces a minimum role and appends a redacted audit
+//! record. Responses never contain plaintext credentials, targets or tokens.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::ledger::Ledger;
+use crate::model::BillingError;
+use crate::pricing::{BILLABLE_OUTCOME, MIN_BILLABLE_BYTES, RATE_ID};
+
+/// Minimum role for a billing endpoint, ordered least → most privileged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BillingRole {
+    Viewer,
+    Operator,
+    Admin,
+}
+
+impl BillingRole {
+    fn satisfies(self, required: Self) -> bool {
+        self >= required
+    }
+}
+
+/// Authenticated caller resolved by the injected [`BillingAuth`] hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BillingPrincipal {
+    pub id: String,
+    pub role: BillingRole,
+}
+
+/// Hook for reusing the control plane's Bearer token store.
+pub trait BillingAuth: Send + Sync {
+    fn authenticate(&self, token: &str) -> Option<BillingPrincipal>;
+}
+
+/// One append-only admin audit record. `diff` is already redacted by the
+/// caller (the controller adapter applies `redact_json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BillingAuditRecord {
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    /// `ok` or a short error class, never a secret.
+    pub result: String,
+    pub diff: Option<Value>,
+}
+
+/// Hook for reusing the control plane's append-only audit log.
+pub trait BillingAudit: Send + Sync {
+    fn append(&self, record: BillingAuditRecord);
+}
+
+/// Data-plane degradation counters exposed on the Prometheus endpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BillingRuntimeMetrics {
+    /// Events dropped because the settlement queue was full.
+    pub dropped_events: u64,
+    /// Sink errors after which the gateway degraded to unmetered forwarding.
+    pub sink_errors: u64,
+}
+
+/// Report-only reconciliation input: expected billable audit traces plus
+/// data-plane degradation counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditSnapshot {
+    /// `(trace_id, billable_bytes)` for successful, above-threshold tunnels.
+    pub traces: Vec<(String, u64)>,
+    pub metrics: BillingRuntimeMetrics,
+}
+
+/// Supplies gateway-side `AuditView` data for reconciliation and metrics.
+/// Implementations are blocking (kernel HTTP) and are dispatched through
+/// `spawn_blocking`, never on a tokio reactor thread.
+pub trait AuditSource: Send + Sync {
+    fn snapshot(&self) -> Result<AuditSnapshot, String>;
+}
+
+/// A fixed [`AuditSource`] for tests and single-process deployments.
+#[derive(Debug, Clone, Default)]
+pub struct StaticAuditSource(pub AuditSnapshot);
+
+impl AuditSource for StaticAuditSource {
+    fn snapshot(&self) -> Result<AuditSnapshot, String> {
+        Ok(self.0.clone())
+    }
+}
+
+/// Shared state behind every billing handler.
+#[derive(Clone)]
+pub struct BillingApiState {
+    pub ledger: Arc<Ledger>,
+    pub auth: Arc<dyn BillingAuth>,
+    pub audit: Arc<dyn BillingAudit>,
+    pub audit_source: Arc<dyn AuditSource>,
+}
+
+#[derive(Debug)]
+struct ApiError(StatusCode, &'static str);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn require(actor: &BillingPrincipal, required: BillingRole) -> Result<(), ApiError> {
+    if actor.role.satisfies(required) {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::FORBIDDEN, "forbidden"))
+    }
+}
+
+fn audit(
+    state: &BillingApiState,
+    actor: &str,
+    action: &str,
+    target: &str,
+    result: &str,
+    diff: Option<Value>,
+) {
+    state.audit.append(BillingAuditRecord {
+        actor: actor.to_owned(),
+        action: action.to_owned(),
+        target: target.to_owned(),
+        result: result.to_owned(),
+        diff,
+    });
+}
+
+fn ledger_status(err: &BillingError) -> ApiError {
+    match err {
+        BillingError::InvalidAmount(_) => ApiError(StatusCode::BAD_REQUEST, "invalid amount"),
+        BillingError::InsufficientPoints => ApiError(StatusCode::CONFLICT, "insufficient points"),
+        BillingError::Duplicate(_) => ApiError(StatusCode::CONFLICT, "duplicate billing event"),
+        BillingError::MissingReservation(_) | BillingError::ReservationConflict(_) => {
+            ApiError(StatusCode::CONFLICT, "reservation conflict")
+        }
+        _ => ApiError(StatusCode::INTERNAL_SERVER_ERROR, "ledger error"),
+    }
+}
+
+async fn auth_middleware(
+    State(state): State<BillingApiState>,
+    mut req: Request<Body>,
+    next: Next,
+) -> Response {
+    let token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim);
+    match token.and_then(|t| state.auth.authenticate(t)) {
+        Some(principal) => {
+            req.extensions_mut().insert(principal);
+            next.run(req).await
+        }
+        None => ApiError(StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+    }
+}
+
+/// Extractor for the principal injected by [`auth_middleware`].
+struct CurrentPrincipal(BillingPrincipal);
+
+impl<S> axum::extract::FromRequestParts<S> for CurrentPrincipal
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<BillingPrincipal>()
+            .cloned()
+            .map(CurrentPrincipal)
+            .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))
+    }
+}
+
+/// `GET /api/v1/billing/accounts/{id}` — balance, hold, status, recent entries.
+async fn get_account(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Viewer)?;
+    let (account, snap) = state
+        .ledger
+        .account(&id)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "account not found"))?;
+    let entries = state.ledger.entries(&id, None, None);
+    let recent: Vec<_> = entries.iter().rev().take(20).cloned().collect();
+    Ok(Json(json!({
+        "id": account.id,
+        "owner_type": account.owner_type,
+        "status": account.status,
+        "created_ts_ms": account.created_ts_ms,
+        "balance": snap.balance,
+        "hold": snap.hold,
+        "available": snap.available,
+        "entry_count": entries.len(),
+        "recent_entries": recent,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EntriesQuery {
+    from: Option<u64>,
+    to: Option<u64>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+/// `GET /api/v1/billing/accounts/{id}/entries` — paged entry detail.
+async fn get_entries(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(id): Path<String>,
+    Query(q): Query<EntriesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Viewer)?;
+    if state.ledger.account(&id).is_none() {
+        return Err(ApiError(StatusCode::NOT_FOUND, "account not found"));
+    }
+    let all = state.ledger.entries(&id, q.from, q.to);
+    let offset = q.offset.unwrap_or(0).min(all.len());
+    let limit = q.limit.unwrap_or(1000).clamp(1, 5000);
+    let page: Vec<_> = all.iter().skip(offset).take(limit).cloned().collect();
+    Ok(Json(json!({
+        "account_id": id,
+        "total": all.len(),
+        "offset": offset,
+        "limit": limit,
+        "entries": page,
+    })))
+}
+
+/// `GET /api/v1/billing/events/{trace_id}` — one settlement and its entries.
+async fn get_event(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(trace_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Viewer)?;
+    let entries = state
+        .ledger
+        .event(&trace_id)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "billing event not found"))?;
+    Ok(Json(json!({"trace_id": trace_id, "entries": entries})))
+}
+
+/// `GET /api/v1/billing/reconcile` — report-only audit-vs-ledger diff.
+async fn get_reconcile(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<Value>, ApiError> {
+    if let Err(e) = require(&actor, BillingRole::Operator) {
+        audit(&state, &actor.id, "billing.reconcile", "", e.1, None);
+        return Err(e);
+    }
+    let source = Arc::clone(&state.audit_source);
+    let snapshot = tokio::task::spawn_blocking(move || source.snapshot())
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "audit source failed"))?
+        .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "audit source unavailable"))?;
+    let diff = state.ledger.reconcile(&snapshot.traces);
+    audit(
+        &state,
+        &actor.id,
+        "billing.reconcile",
+        "",
+        "ok",
+        Some(json!({
+            "expected": snapshot.traces.len(),
+            "missing": diff.missing.len(),
+            "extra": diff.extra.len(),
+            "bytes_mismatch": diff.bytes_mismatch.len(),
+        })),
+    );
+    let mismatch: Vec<Value> = diff
+        .bytes_mismatch
+        .iter()
+        .map(|(id, audit_bytes, ledger_bytes)| {
+            json!({
+                "trace_id": id,
+                "audit_bytes": audit_bytes,
+                "ledger_bytes": ledger_bytes,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "expected": snapshot.traces.len(),
+        "missing": diff.missing,
+        "extra": diff.extra,
+        "bytes_mismatch": mismatch,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdjustRequest {
+    amount: i64,
+    reason: String,
+}
+
+/// `POST /api/v1/billing/accounts/{id}/adjust` — admin manual reversal.
+async fn post_adjust(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(id): Path<String>,
+    Json(body): Json<AdjustRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if let Err(e) = require(&actor, BillingRole::Admin) {
+        audit(&state, &actor.id, "billing.adjust", &id, e.1, None);
+        return Err(e);
+    }
+    if body.amount == 0 || body.reason.trim().is_empty() {
+        audit(
+            &state,
+            &actor.id,
+            "billing.adjust",
+            &id,
+            "invalid_request",
+            None,
+        );
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "amount and reason required",
+        ));
+    }
+    if let Err(err) = state
+        .ledger
+        .adjust(&id, body.amount, &body.reason, now_ms())
+    {
+        let e = ledger_status(&err);
+        audit(&state, &actor.id, "billing.adjust", &id, e.1, None);
+        return Err(e);
+    }
+    // The diff is redacted by the controller's BillingAudit adapter.
+    audit(
+        &state,
+        &actor.id,
+        "billing.adjust",
+        &id,
+        "ok",
+        Some(json!({"amount": body.amount, "reason": body.reason})),
+    );
+    let (_, snap) = state
+        .ledger
+        .account(&id)
+        .ok_or(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "ledger error"))?;
+    Ok(Json(json!({
+        "account_id": id,
+        "balance": snap.balance,
+        "hold": snap.hold,
+        "available": snap.available,
+    })))
+}
+
+/// `GET /api/v1/billing/metrics/prometheus` — ledger + degradation gauges.
+async fn get_prometheus_metrics(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Response, ApiError> {
+    require(&actor, BillingRole::Viewer)?;
+    let counters = state.ledger.counters();
+    let source = Arc::clone(&state.audit_source);
+    let metrics = tokio::task::spawn_blocking(move || source.snapshot())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|s| s.metrics)
+        .unwrap_or_default();
+    let mut out = String::new();
+    let mut gauge = |name: &str, help: &str, value: u64| {
+        let _ = write!(
+            out,
+            "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
+        );
+    };
+    gauge(
+        "meow_billing_total_debits",
+        "Total consumer points debited for settled tunnels.",
+        counters.total_debits.unsigned_abs(),
+    );
+    gauge(
+        "meow_billing_total_credits",
+        "Total provider points credited for settled tunnels.",
+        counters.total_credits.unsigned_abs(),
+    );
+    gauge(
+        "meow_billing_platform_fees",
+        "Total platform spread and risk reserve points.",
+        counters.total_fees.unsigned_abs(),
+    );
+    gauge(
+        "meow_billing_entries",
+        "Immutable ledger entries appended.",
+        counters.entries,
+    );
+    gauge(
+        "meow_billing_settled_events",
+        "Settled billing events (idempotent by trace_id).",
+        counters.settled_events,
+    );
+    gauge(
+        "meow_billing_open_reservations",
+        "Pre-dial reservations awaiting settlement or TTL release.",
+        counters.open_reservations,
+    );
+    gauge(
+        "meow_billing_dropped_events",
+        "Settlement events dropped under backpressure.",
+        metrics.dropped_events,
+    );
+    gauge(
+        "meow_billing_sink_errors",
+        "Sink errors causing unmetered forwarding.",
+        metrics.sink_errors,
+    );
+    let _ = write!(
+        out,
+        "# HELP meow_billing_rate_info P1 fixed rate metadata.\n# TYPE meow_billing_rate_info gauge\nmeow_billing_rate_info{{rate_id=\"{RATE_ID}\",min_billable_bytes=\"{MIN_BILLABLE_BYTES}\",billable_outcome=\"{BILLABLE_OUTCOME}\"}} 1\n"
+    );
+    Ok((
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        out,
+    )
+        .into_response())
+}
+
+/// Build the billing router. Mount with `Router::merge` on the control plane;
+/// the Bearer middleware only wraps billing routes.
+pub fn billing_router(state: BillingApiState) -> Router {
+    Router::new()
+        .route("/api/v1/billing/accounts/{id}", get(get_account))
+        .route("/api/v1/billing/accounts/{id}/entries", get(get_entries))
+        .route("/api/v1/billing/accounts/{id}/adjust", post(post_adjust))
+        .route("/api/v1/billing/events/{trace_id}", get(get_event))
+        .route("/api/v1/billing/reconcile", get(get_reconcile))
+        .route(
+            "/api/v1/billing/metrics/prometheus",
+            get(get_prometheus_metrics),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        .with_state(state)
+}

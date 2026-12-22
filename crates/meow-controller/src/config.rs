@@ -6,6 +6,7 @@
 //! tokens out of config backups, process argv and audit logs.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use meow_control_plane::registry::InstanceTags;
 use meow_control_plane::tls::{TlsVersion, TransportSecurityConfig};
@@ -176,6 +177,88 @@ impl MaintenanceWindowConfig {
     }
 }
 
+/// Static P1 edge → owner attribution (`edge_id` in lowercase hex). P2 will
+/// source this from CP-01 registry + owner consent.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeOwnerConfig {
+    pub edge_id: String,
+    pub owner_id: String,
+}
+
+/// Initial point grant for one account (signed; negative is a clawback).
+/// Each grant is an immutable `Reversal` entry with a fixed reason, so WAL
+/// replay never double-grants on restart.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BillingGrantConfig {
+    pub account_id: String,
+    pub amount: i64,
+}
+
+/// Optional P1 points ledger (spec §9). Disabled by default: no WAL, no
+/// billing routes and no `BillingSink` injection unless explicitly enabled.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BillingRuntimeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Directory holding `ledger.wal` (0700 dir, 0600 file).
+    pub wal_dir: Option<PathBuf>,
+    /// Bounded settlement queue capacity (default 8192).
+    #[serde(default)]
+    pub queue_capacity: Option<usize>,
+    /// Interval for releasing expired reservations (default 60s).
+    #[serde(default)]
+    pub sweep_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub edge_owners: Vec<EdgeOwnerConfig>,
+    #[serde(default)]
+    pub grants: Vec<BillingGrantConfig>,
+}
+
+impl BillingRuntimeConfig {
+    pub fn wal_path(&self) -> PathBuf {
+        self.wal_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("billing"))
+            .join("ledger.wal")
+    }
+
+    pub fn queue(&self) -> usize {
+        self.queue_capacity.unwrap_or(8192).max(1)
+    }
+
+    pub fn sweep(&self) -> Duration {
+        Duration::from_secs(self.sweep_interval_secs.unwrap_or(60).max(1))
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if let Some(cap) = self.queue_capacity {
+            if cap == 0 {
+                return Err("billing.queue_capacity must be positive".into());
+            }
+        }
+        if self.sweep_interval_secs == Some(0) {
+            return Err("billing.sweep_interval_secs must be positive".into());
+        }
+        for owner in &self.edge_owners {
+            if owner.edge_id.trim().is_empty() || owner.owner_id.trim().is_empty() {
+                return Err("billing.edge_owners entries need edge_id and owner_id".into());
+            }
+        }
+        for grant in &self.grants {
+            if grant.account_id.trim().is_empty() || grant.amount == 0 {
+                return Err("billing.grants entries need account_id and non-zero amount".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Controller daemon configuration.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -198,6 +281,9 @@ pub struct ControllerConfig {
     pub health_sweep_interval_secs: Option<u64>,
     #[serde(default)]
     pub maintenance_window: Option<MaintenanceWindowConfig>,
+    /// P1 points ledger; absent or `enabled: false` leaves billing off.
+    #[serde(default)]
+    pub billing: Option<BillingRuntimeConfig>,
 }
 
 impl ControllerConfig {
@@ -252,6 +338,9 @@ impl ControllerConfig {
             if let Some(secret) = &ep.secret {
                 secret.resolve()?;
             }
+        }
+        if let Some(billing) = &self.billing {
+            billing.validate()?;
         }
         Ok(())
     }

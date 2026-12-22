@@ -7,10 +7,12 @@
 //! - [`controller`]: assembles `AppState` and serves the REST API plus the
 //!   CP-04 agent mTLS listener.
 //! - [`agent_daemon`]: the resident agent process on an instance host.
+//! - [`billing`]: optional P1 points ledger, RBAC API and sink injection.
 //! - [`config`]: fail-closed JSON config with env/file secret references.
 //! - [`tls_runtime`]: BoringSSL listeners, connectors and framed agent links.
 
 pub mod agent_daemon;
+pub mod billing;
 pub mod config;
 pub mod controller;
 pub mod tls_runtime;

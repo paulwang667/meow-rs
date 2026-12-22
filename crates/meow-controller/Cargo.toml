@@ -10,6 +10,9 @@ homepage.workspace = true
 
 [dependencies]
 meow-control-plane = { path = "../meow-control-plane" }
+meow-billing = { path = "../meow-billing" }
+meow-common = { path = "../meow-common" }
+meow-iroh = { path = "../meow-iroh" }
 tokio = { workspace = true }
 axum = { workspace = true }
 serde = { workspace = true }

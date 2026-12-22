@@ -3251,7 +3251,9 @@ dependencies = [
 name = "meow-billing"
 version = "0.30.0"
 dependencies = [
+ "axum",
  "crc32fast",
+ "http-body-util",
  "meow-common",
  "parking_lot",
  "proptest",
@@ -3259,6 +3261,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tower",
  "tracing",
 ]
 
@@ -3387,7 +3391,10 @@ dependencies = [
  "boring",
  "clap",
  "http-body-util",
+ "meow-billing",
+ "meow-common",
  "meow-control-plane",
+ "meow-iroh",
  "rcgen 0.13.2",
  "serde",
  "serde_json",

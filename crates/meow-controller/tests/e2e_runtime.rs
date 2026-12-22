@@ -145,6 +145,7 @@ fn controller_config(
         drift_interval_secs: Some(1),
         health_sweep_interval_secs: Some(1),
         maintenance_window: None,
+        billing: None,
     }
 }
 

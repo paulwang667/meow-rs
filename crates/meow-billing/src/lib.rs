@@ -4,6 +4,7 @@
 //! derived from immutable append-only entries. No cash settlement, no floating
 //! point, no inline secrets.
 
+pub mod api;
 pub mod ledger;
 pub mod model;
 pub mod pricing;

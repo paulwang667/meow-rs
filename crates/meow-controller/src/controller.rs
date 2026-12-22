@@ -3,7 +3,8 @@
 //! Wires the real actuators (`HttpActuator`, `HttpOperationActuator`,
 //! `HttpConfigFetcher`) from `EndpointResolver` configured out-of-band, the
 //! versioned SEC-04 `SecurityStore`, the CP-04 agent mTLS listener, and the
-//! periodic OBS-05 health/drift sweeps.
+//! periodic OBS-05 health/drift sweeps. When `billing.enabled` is set it also
+//! mounts the P1 points ledger API and injects a channel-backed sink.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use tokio::sync::watch;
 use meow_control_plane::server::{build_router, AppState, DEFAULT_HEARTBEAT_TTL_MS};
 use meow_control_plane::tls::{SecurityStore, TransportSecurityConfig};
 
+use crate::billing::BillingRuntime;
 use crate::config::{parse_role, ControllerConfig, MaintenanceWindowConfig, SecretRef};
 use crate::tls_runtime::{bind_tls, framed_link, HttpsListener};
 
@@ -33,6 +35,27 @@ use crate::tls_runtime::{bind_tls, framed_link, HttpsListener};
 const DEFAULT_DRIFT_INTERVAL: Duration = Duration::from_secs(60);
 /// Default interval for periodic health sweeps when not configured.
 const DEFAULT_HEALTH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Resolve every configured kernel endpoint (URL + out-of-band secret).
+/// Rollout, operation, drift and billing reconciliation share this shape so
+/// an instance's URL and secret are configured exactly once.
+fn kernel_resolver(config: &ControllerConfig) -> Result<StaticEndpoints, String> {
+    let endpoints = StaticEndpoints::new();
+    for ep in &config.kernel_endpoints {
+        let secret = ep
+            .secret
+            .as_ref()
+            .map(SecretRef::resolve)
+            .transpose()?
+            .unwrap_or_default();
+        let mut endpoint = KernelEndpoint::new(&ep.base_url, secret);
+        if let Some(timeout) = ep.timeout_ms {
+            endpoint = endpoint.with_timeout_ms(timeout);
+        }
+        endpoints.insert(&ep.instance_id, endpoint);
+    }
+    Ok(endpoints)
+}
 
 /// Assemble the full `AppState` from a validated controller config.
 ///
@@ -58,21 +81,8 @@ pub fn build_state(config: &ControllerConfig) -> Result<AppState, String> {
         );
     }
 
-    let endpoints = StaticEndpoints::new();
-    for ep in &config.kernel_endpoints {
-        let secret = ep
-            .secret
-            .as_ref()
-            .map(SecretRef::resolve)
-            .transpose()?
-            .unwrap_or_default();
-        let mut endpoint = KernelEndpoint::new(&ep.base_url, secret);
-        if let Some(timeout) = ep.timeout_ms {
-            endpoint = endpoint.with_timeout_ms(timeout);
-        }
-        endpoints.insert(&ep.instance_id, endpoint);
-    }
-    let resolver: Arc<dyn meow_control_plane::EndpointResolver> = Arc::new(endpoints);
+    let resolver: Arc<dyn meow_control_plane::EndpointResolver> =
+        Arc::new(kernel_resolver(config)?);
 
     let registry = Arc::new(InstanceRegistry::new());
     let fleet = Arc::new(FleetAggregator::new());
@@ -123,6 +133,18 @@ pub fn build_state(config: &ControllerConfig) -> Result<AppState, String> {
     })
 }
 
+/// Assemble the optional P1 billing runtime from the same config and state.
+/// Constructed outside an async context (the audit fetcher owns a blocking
+/// HTTP client), so `run_on_runtime` calls this alongside `build_state`.
+pub fn build_billing(
+    config: &ControllerConfig,
+    state: &AppState,
+) -> Result<Option<BillingRuntime>, String> {
+    let resolver: Arc<dyn meow_control_plane::EndpointResolver> =
+        Arc::new(kernel_resolver(config)?);
+    crate::billing::build(config, state, resolver)
+}
+
 /// Run the control plane until `shutdown` resolves.
 ///
 /// When `https.enabled` is true the management API is served over BoringSSL
@@ -151,12 +173,14 @@ fn run_on_runtime(config: ControllerConfig, stop_rx: watch::Receiver<bool>) -> R
     // `reqwest::blocking::Client::builder().build()` creates and drops a
     // temporary runtime of its own, which panics inside tokio workers.
     let state = build_state(&config)?;
+    let billing = build_billing(&config, &state)?;
     let holder = state.clone();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("controller runtime init failed: {e}"))?;
-    let result = rt.block_on(async move { serve_state(&state, &config, stop_rx).await });
+    let result =
+        rt.block_on(async move { serve_state(&state, &config, stop_rx, billing.as_ref()).await });
     // Cancel all tasks on this thread (not inside an async context), then drop
     // the last `AppState` handle so the blocking HTTP clients' runtimes are
     // torn down safely.
@@ -169,11 +193,20 @@ async fn serve_state(
     state: &AppState,
     config: &ControllerConfig,
     stop_rx: watch::Receiver<bool>,
+    billing: Option<&BillingRuntime>,
 ) -> Result<(), String> {
-    let router = build_router(state.clone());
+    let mut router = build_router(state.clone());
+    if let Some(runtime) = billing {
+        router = router.merge(runtime.router.clone());
+    }
 
     // Background OBS-05 sweeps: health TTL and report-only drift checks.
     spawn_periodic_tasks(state, config, stop_rx.clone());
+
+    // P1 billing: inject the channel-backed sink and sweep expired holds.
+    if let Some(runtime) = billing {
+        crate::billing::attach(runtime, stop_rx.clone());
+    }
 
     // CP-04 agent mTLS listener.
     if config.agent_mtls.enabled {

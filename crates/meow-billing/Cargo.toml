@@ -10,6 +10,8 @@ homepage.workspace = true
 
 [dependencies]
 meow-common = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 crc32fast = { workspace = true }
@@ -20,6 +22,8 @@ tracing = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 proptest = { workspace = true }
+tower = { workspace = true }
+http-body-util = "0.1"
 
 [lints]
 workspace = true

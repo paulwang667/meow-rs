@@ -583,6 +583,119 @@ fn redact_reqwest_error(err: &reqwest::Error) -> String {
     }
 }
 
+/// One gateway-side dial attempt, reduced to the fields billing needs.
+/// `billable_bytes` is `bytes_out + bytes_in` from `/api/iroh/audit`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AuditTrace {
+    pub trace_id: String,
+    /// `DialOutcome::as_str()`; only `"established"` can bill.
+    pub outcome: String,
+    pub billable_bytes: u64,
+}
+
+/// Best-effort gateway observations used by billing reconciliation and the
+/// Prometheus degradation gauges. Never carries credentials or targets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BillingObservations {
+    pub traces: Vec<AuditTrace>,
+    /// `billing_backpressure` alerts: settlement events dropped under load.
+    pub backpressure: u64,
+    /// `billing_unavailable` alerts: sink errors, unmetered forwarding.
+    pub unavailable: u64,
+}
+
+/// Real P1 reconciliation source: reads `GET /api/iroh/audit` and
+/// `GET /api/iroh/alerts` from every configured kernel instance. Both calls
+/// are synchronous (`reqwest::blocking`), so handlers must dispatch `fetch`
+/// through `spawn_blocking`. Failures are reduced to absence — a missing
+/// kernel must never fabricate a ledger diff or block the control plane.
+#[derive(Debug)]
+pub struct HttpAuditFetcher {
+    resolver: Arc<dyn EndpointResolver>,
+    instance_ids: Vec<String>,
+    client: Client,
+}
+
+impl HttpAuditFetcher {
+    pub fn new(resolver: Arc<dyn EndpointResolver>, instance_ids: Vec<String>) -> Self {
+        let client = Client::builder()
+            .pool_max_idle_per_host(4)
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self {
+            resolver,
+            instance_ids,
+            client,
+        }
+    }
+
+    pub fn instance_ids(&self) -> &[String] {
+        &self.instance_ids
+    }
+
+    pub fn fetch(&self) -> BillingObservations {
+        let mut out = BillingObservations::default();
+        let mut seen = std::collections::HashSet::new();
+        for id in &self.instance_ids {
+            let Some(ep) = self.resolver.resolve(id) else {
+                continue;
+            };
+            if let Some(body) = self.get_json(&ep, "/api/iroh/audit") {
+                if let Some(events) = body.get("events").and_then(Value::as_array) {
+                    for event in events {
+                        let Some(trace_id) = event.get("trace_id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        if !seen.insert(trace_id.to_owned()) {
+                            continue;
+                        }
+                        let bytes_out = event.get("bytes_out").and_then(Value::as_u64).unwrap_or(0);
+                        let bytes_in = event.get("bytes_in").and_then(Value::as_u64).unwrap_or(0);
+                        out.traces.push(AuditTrace {
+                            trace_id: trace_id.to_owned(),
+                            outcome: event
+                                .get("outcome")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            billable_bytes: bytes_out.saturating_add(bytes_in),
+                        });
+                    }
+                }
+            }
+            if let Some(body) = self.get_json(&ep, "/api/iroh/alerts") {
+                if let Some(alerts) = body.get("alerts").and_then(Value::as_array) {
+                    for alert in alerts {
+                        match alert
+                            .get("kind")
+                            .and_then(|k| k.get("kind"))
+                            .and_then(Value::as_str)
+                        {
+                            Some("billing_backpressure") => out.backpressure += 1,
+                            Some("billing_unavailable") => out.unavailable += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn get_json(&self, ep: &KernelEndpoint, path: &str) -> Option<Value> {
+        let req = self
+            .client
+            .get(ep.url(path))
+            .timeout(Duration::from_millis(ep.timeout_ms));
+        let resp = authorized(req, ep).send().ok()?;
+        if !resp.status().is_success() {
+            tracing::debug!(instance = "kernel", "audit endpoint returned non-2xx");
+            return None;
+        }
+        resp.json().ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,6 +825,64 @@ mod tests {
         )
         .unwrap();
         assert_eq!(call.body.unwrap()["path"], "/etc/meow/config.yaml");
+    }
+
+    #[test]
+    fn http_audit_fetcher_reads_traces_and_degradation() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("/api/iroh/audit") {
+                    r#"{"enabled":true,"events":[{"trace_id":"t1","outcome":"established","bytes_out":3000,"bytes_in":2000},{"trace_id":"t2","outcome":"failed","bytes_out":0,"bytes_in":0}]}"#
+                } else {
+                    r#"{"enabled":true,"alerts":[{"kind":{"kind":"billing_backpressure"}},{"kind":{"kind":"billing_unavailable"}},{"kind":{"kind":"edge_offline"}}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        let endpoints = StaticEndpoints::new();
+        endpoints.insert(
+            "i1",
+            KernelEndpoint::new(format!("http://{addr}"), "secret").with_timeout_ms(2000),
+        );
+        let fetcher = HttpAuditFetcher::new(Arc::new(endpoints), vec!["i1".into()]);
+        let obs = fetcher.fetch();
+        assert_eq!(fetcher.instance_ids(), &["i1".to_owned()]);
+        assert_eq!(obs.traces.len(), 2);
+        assert_eq!(
+            obs.traces[0],
+            AuditTrace {
+                trace_id: "t1".into(),
+                outcome: "established".into(),
+                billable_bytes: 5000,
+            }
+        );
+        assert_eq!(obs.backpressure, 1);
+        assert_eq!(obs.unavailable, 1);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_audit_fetcher_unreachable_kernel_is_empty() {
+        let endpoints = StaticEndpoints::new();
+        endpoints.insert(
+            "i1",
+            KernelEndpoint::new("http://127.0.0.1:1", "").with_timeout_ms(200),
+        );
+        let fetcher = HttpAuditFetcher::new(Arc::new(endpoints), vec!["i1".into()]);
+        assert_eq!(fetcher.fetch(), BillingObservations::default());
     }
 
     #[test]
