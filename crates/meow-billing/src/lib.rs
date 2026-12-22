@@ -11,7 +11,9 @@ pub mod pricing;
 pub mod sink;
 pub mod wal;
 
-pub use ledger::{consumer_account, provider_account, Ledger, LedgerCounters, PLATFORM_ACCOUNT};
+pub use ledger::{
+    consumer_account, provider_account, EdgeOwnerSpan, Ledger, LedgerCounters, PLATFORM_ACCOUNT,
+};
 pub use model::{
     Account, AccountSnapshot, AccountStatus, BillingError, BillingEvent, EntryKind, LedgerEntry,
     OwnerType, ReconcileDiff, Reservation, Settlement,

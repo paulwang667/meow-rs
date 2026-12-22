@@ -225,6 +225,106 @@ fn rejected_paths_release_hold_without_minting_points() {
 }
 
 #[test]
+fn provider_credit_follows_owner_at_event_start() {
+    let ledger = Ledger::with_store(Box::new(meow_billing::MemoryLedger::default())).unwrap();
+    ledger
+        .adjust(&consumer_account(CRED), 1000, "initial grant", 1)
+        .unwrap();
+    ledger.bind_edge_at(EDGE, "owner-a", 1_000);
+    ledger.reserve("t1", CRED, 100, 1_500).unwrap();
+    let mut first = event("t1", CRED, EDGE, "established", 10 * MIB as u64);
+    first.start_ts_ms = 1_600;
+    first.end_ts_ms = 1_700;
+    // Reassign the edge before the in-flight event settles: attribution is
+    // bound to the owner at the event start, not the settlement time.
+    ledger.bind_edge_at(EDGE, "owner-b", 1_800);
+    let settlement = ledger.finalize(&first).unwrap().expect("billable");
+    assert_eq!(
+        settlement.provider_account,
+        provider_account("owner-a"),
+        "in-flight event stays with the owner at its start"
+    );
+    assert_eq!(
+        ledger
+            .account(&provider_account("owner-a"))
+            .unwrap()
+            .1
+            .balance,
+        70
+    );
+    assert!(ledger.account(&provider_account("owner-b")).is_none());
+
+    // New events after the reassignment credit the new owner.
+    ledger.reserve("t2", CRED, 100, 1_900).unwrap();
+    let mut second = event("t2", CRED, EDGE, "established", 10 * MIB as u64);
+    second.start_ts_ms = 2_000;
+    second.end_ts_ms = 2_100;
+    let settlement = ledger.finalize(&second).unwrap().expect("billable");
+    assert_eq!(settlement.provider_account, provider_account("owner-b"));
+    assert_eq!(
+        ledger
+            .account(&provider_account("owner-a"))
+            .unwrap()
+            .1
+            .balance,
+        70,
+        "historical settled entries are not rewritten by ownership changes"
+    );
+    assert_eq!(
+        ledger
+            .account(&provider_account("owner-b"))
+            .unwrap()
+            .1
+            .balance,
+        70
+    );
+    assert_eq!(
+        ledger.edge_owner_at(EDGE, 1_600).as_deref(),
+        Some("owner-a")
+    );
+    assert_eq!(
+        ledger.edge_owner_at(EDGE, 1_800).as_deref(),
+        Some("owner-b")
+    );
+    assert_eq!(ledger.edge_owner_at(EDGE, 999), None);
+}
+
+#[test]
+fn revoked_edge_releases_events_that_start_after_revocation() {
+    let ledger = granted_ledger(1000);
+    ledger.revoke_edge_at(EDGE, 150);
+
+    // Event started at ts 100, before revocation, keeps its attribution.
+    ledger.reserve_default("t1", CRED, 100).unwrap();
+    let settlement = ledger
+        .finalize(&event("t1", CRED, EDGE, "established", MIB as u64))
+        .unwrap()
+        .expect("started before revocation");
+    assert_eq!(settlement.provider_account, provider_account(OWNER));
+    assert_eq!(
+        ledger.account(&provider_account(OWNER)).unwrap().1.balance,
+        7
+    );
+
+    // Event started after revocation releases the hold without minting points.
+    ledger.reserve_default("t2", CRED, 100).unwrap();
+    let mut late = event("t2", CRED, EDGE, "established", MIB as u64);
+    late.start_ts_ms = 200;
+    late.end_ts_ms = 300;
+    assert!(ledger.finalize(&late).unwrap().is_none());
+    assert_eq!(
+        ledger.account(&provider_account(OWNER)).unwrap().1.balance,
+        7,
+        "revoked edge earns nothing for post-revocation events"
+    );
+    assert_eq!(
+        ledger.account(&consumer_account(CRED)).unwrap().1.available,
+        990,
+        "late event only releases its hold"
+    );
+}
+
+#[test]
 fn reserve_and_finalize_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = Ledger::open(&dir.path().join("l.wal")).unwrap();

@@ -39,6 +39,16 @@ pub struct LedgerCounters {
     pub total_fees: i64,
 }
 
+/// One half-open ownership span `[from_ts_ms, until_ts_ms)` for an edge.
+/// Attribution is resolved from these spans at settlement time (P2-2), so an
+/// owner change never rewrites an already settled event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeOwnerSpan {
+    pub owner_id: String,
+    pub from_ts_ms: u64,
+    pub until_ts_ms: Option<u64>,
+}
+
 struct State {
     seq: u64,
     store: Box<dyn LedgerStore>,
@@ -48,7 +58,10 @@ struct State {
     /// `event_id -> billable_bytes` for billable settled events.
     settled: HashMap<String, u64>,
     reservations: HashMap<String, Reservation>,
-    edge_owners: HashMap<String, String>,
+    /// Edge ownership spans ordered by `from_ts_ms` (P2-2 event-time
+    /// attribution). In-memory only: the controller replays the authoritative
+    /// registry history into the ledger on startup.
+    edge_history: HashMap<String, Vec<EdgeOwnerSpan>>,
     counters: LedgerCounters,
 }
 
@@ -74,7 +87,7 @@ impl Ledger {
             entries: Vec::with_capacity(entries.len()),
             settled: HashMap::new(),
             reservations: HashMap::new(),
-            edge_owners: HashMap::new(),
+            edge_history: HashMap::new(),
             counters: LedgerCounters::default(),
         };
         for entry in &entries {
@@ -91,13 +104,62 @@ impl Ledger {
         })
     }
 
-    /// Bind an edge EndpointId to an owner id (P1 static mapping; P2 will
-    /// source this from CP-01 registry + owner consent).
+    /// Bind an edge EndpointId to an owner id as a legacy static mapping
+    /// effective from timestamp 0 (P1 config / tests). Runtime ownership
+    /// changes should use [`Ledger::bind_edge_at`] and
+    /// [`Ledger::revoke_edge_at`].
     pub fn link_edge(&self, edge_id: &str, owner_id: &str) {
         let mut state = self.state.lock();
-        state
-            .edge_owners
-            .insert(edge_id.to_owned(), owner_id.to_owned());
+        state.edge_history.insert(
+            edge_id.to_owned(),
+            vec![EdgeOwnerSpan {
+                owner_id: owner_id.to_owned(),
+                from_ts_ms: 0,
+                until_ts_ms: None,
+            }],
+        );
+    }
+
+    /// Bind or reassign an edge owner effective at `ts_ms` (P2-2). Any open
+    /// span is closed at `ts_ms`; an already-active identical owner is a
+    /// no-op. Attribution is half-open `[from, until)`.
+    pub fn bind_edge_at(&self, edge_id: &str, owner_id: &str, ts_ms: u64) {
+        let mut state = self.state.lock();
+        let spans = state.edge_history.entry(edge_id.to_owned()).or_default();
+        if let Some(last) = spans.last_mut() {
+            if last.until_ts_ms.is_none() {
+                if last.owner_id == owner_id && last.from_ts_ms <= ts_ms {
+                    return;
+                }
+                last.until_ts_ms = Some(ts_ms.max(last.from_ts_ms));
+            }
+        }
+        spans.push(EdgeOwnerSpan {
+            owner_id: owner_id.to_owned(),
+            from_ts_ms: ts_ms,
+            until_ts_ms: None,
+        });
+    }
+
+    /// Revoke ownership for an edge effective at `ts_ms`. A second revoke or
+    /// an unknown edge is a no-op.
+    pub fn revoke_edge_at(&self, edge_id: &str, ts_ms: u64) {
+        let mut state = self.state.lock();
+        if let Some(last) = state
+            .edge_history
+            .get_mut(edge_id)
+            .and_then(|spans| spans.last_mut())
+        {
+            if last.until_ts_ms.is_none() {
+                last.until_ts_ms = Some(ts_ms.max(last.from_ts_ms));
+            }
+        }
+    }
+
+    /// Owner attributed to `edge_id` at `ts_ms`, if any span covers it.
+    pub fn edge_owner_at(&self, edge_id: &str, ts_ms: u64) -> Option<String> {
+        let state = self.state.lock();
+        owner_at(&state, edge_id, ts_ms)
     }
 
     pub fn set_account_status(&self, account_id: &str, status: AccountStatus) {
@@ -193,11 +255,14 @@ impl Ledger {
                 "event credential_hash disagrees with reservation".into(),
             ));
         }
-        let owner = state.edge_owners.get(&event.edge_id).cloned();
+        // P2-2: attribute the provider by ownership at the moment the tunnel
+        // started, not at settlement time. A later owner change or revocation
+        // therefore never re-attributes an in-flight or already settled event.
+        let owner = owner_at(&state, &event.edge_id, event.start_ts_ms);
         let provider = owner.as_deref().map(provider_account);
-        // P1 guard: unattributed edge, self-trade (same owner id as the
-        // credential hash), or non-billable outcome releases the hold without
-        // minting points.
+        // P1/P2-2 guard: unattributed, unauthorized (no span at start),
+        // self-trade (same owner id as the credential hash), or non-billable
+        // outcome releases the hold without minting points.
         let eligible =
             is_billable(event) && owner.is_some_and(|owner_id| owner_id != event.credential_hash);
         if !eligible {
@@ -496,6 +561,18 @@ impl Ledger {
     }
 }
 
+fn owner_at(state: &State, edge_id: &str, ts_ms: u64) -> Option<String> {
+    state
+        .edge_history
+        .get(edge_id)?
+        .iter()
+        .rev()
+        .find_map(|span| {
+            (span.from_ts_ms <= ts_ms && span.until_ts_ms.is_none_or(|until| ts_ms < until))
+                .then(|| span.owner_id.clone())
+        })
+}
+
 fn owner_type_of(account_id: &str) -> OwnerType {
     if account_id == PLATFORM_ACCOUNT {
         OwnerType::Platform
@@ -560,6 +637,11 @@ fn make_entry(
 }
 
 fn apply_entry(state: &mut State, entry: &LedgerEntry) {
+    let reservation_provider = if entry.kind == EntryKind::Reservation {
+        owner_at(state, &entry.edge_id, entry.ts_ms).map(|owner| provider_account(&owner))
+    } else {
+        None
+    };
     ensure_account(
         state,
         &entry.account_id,
@@ -573,16 +655,12 @@ fn apply_entry(state: &mut State, entry: &LedgerEntry) {
     match entry.kind {
         EntryKind::Reservation => {
             snap.hold = snap.hold.saturating_add(entry.amount.unsigned_abs() as i64);
-            let provider = state
-                .edge_owners
-                .get(&entry.edge_id)
-                .map(|owner| provider_account(owner));
             state.reservations.insert(
                 entry.event_id.clone(),
                 Reservation {
                     event_id: entry.event_id.clone(),
                     consumer_account: entry.account_id.clone(),
-                    provider_account: provider,
+                    provider_account: reservation_provider,
                     hold_amount: entry.amount.unsigned_abs() as i64,
                     captured: false,
                     expires_ts_ms: entry.ts_ms.saturating_add(RESERVATION_TTL_MS),
