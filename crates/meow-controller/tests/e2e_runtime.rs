@@ -13,6 +13,7 @@ use axum::{Json, Router};
 use boring::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
 use boring::x509::store::X509StoreBuilder;
 use boring::x509::X509;
+use meow_common::BillingSink;
 use meow_control_plane::tls::TlsVersion;
 use meow_controller::agent_daemon;
 use meow_controller::config::{
@@ -573,5 +574,108 @@ async fn agent_daemon_reports_real_metrics_and_serves_commands_over_mtls() {
     let _ = agent_stop_tx.send(true);
     let _ = stop_tx.send(true);
     let _ = daemon.await;
+    let _ = server.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_billing_sink_settles_over_controller_https() {
+    const CRED: &str = "cred_12345678";
+    const EDGE: &str = "abababababababababababababababababababababababababababababababab";
+    let dir = tempfile::tempdir().unwrap();
+    let pki = generate_pki(dir.path());
+    let admin_file = write_pem(dir.path(), "admin.token", "admin-secret-https\n");
+    let ingest_file = write_pem(dir.path(), "ingest.token", "ingest-secret-https\n");
+    let api_port = free_port();
+    let agent_port = free_port();
+    let mut cfg = controller_config(&pki, api_port, agent_port, file_secret(admin_file));
+    cfg.billing = Some(meow_controller::config::BillingRuntimeConfig {
+        enabled: true,
+        wal_dir: Some(dir.path().join("wal")),
+        queue_capacity: Some(64),
+        sweep_interval_secs: Some(1),
+        ingest_token: Some(file_secret(ingest_file)),
+        edge_owners: vec![meow_controller::config::EdgeOwnerConfig {
+            edge_id: EDGE.into(),
+            owner_id: "owner-a".into(),
+        }],
+        grants: vec![meow_controller::config::BillingGrantConfig {
+            account_id: meow_billing::consumer_account(CRED),
+            amount: 1000,
+        }],
+    });
+    let api_addr: SocketAddr = format!("127.0.0.1:{api_port}").parse().unwrap();
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let server = tokio::spawn(async move {
+        controller::run(cfg, async move {
+            let _ = stop_rx.changed().await;
+        })
+        .await
+    });
+
+    // Wait for the real BoringSSL HTTPS listener to accept requests.
+    let ca_pem = load_pem(&pki.ca).unwrap();
+    let connector = https_connector(&ca_pem, None);
+    let mut ready = false;
+    for _ in 0..80 {
+        if https_request(
+            &connector,
+            api_addr,
+            "/api/v1/instances",
+            Some("admin-secret-https"),
+            None,
+        )
+        .await
+        .is_ok()
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "controller HTTPS did not become ready");
+
+    // Remote gateway sink verifies the controller with the configured CA and
+    // uses the dedicated ingest token, never an RBAC token.
+    let mut rcfg = meow_iroh::RemoteBillingConfig::new(
+        format!("https://127.0.0.1:{api_port}"),
+        "ingest-secret-https",
+        dir.path().join("spool.json"),
+    );
+    rcfg.ca_cert_pem = Some(ca_pem);
+    rcfg.timeout = Duration::from_secs(3);
+    let sink = meow_iroh::RemoteBillingSink::spawn(rcfg).unwrap();
+    sink.reserve("t-https", CRED, 160).unwrap();
+    sink.finalize(meow_common::BillingEvent {
+        trace_id: "t-https".into(),
+        start_ts_ms: 1,
+        end_ts_ms: 2,
+        credential_hash: CRED.into(),
+        edge_id: EDGE.into(),
+        outcome: meow_common::BILLABLE_OUTCOME.into(),
+        bytes_out: meow_billing::MIB as u64,
+        bytes_in: meow_billing::MIB as u64,
+        billable_bytes: 2 * meow_billing::MIB as u64,
+    })
+    .unwrap();
+
+    let path = format!(
+        "/api/v1/billing/accounts/{}",
+        meow_billing::consumer_account(CRED)
+    );
+    let (status, body) = https_request(
+        &connector,
+        api_addr,
+        &path,
+        Some("admin-secret-https"),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200);
+    assert!(body.contains("\"balance\":980"), "unexpected body: {body}");
+    assert!(body.contains("\"hold\":0"), "unexpected body: {body}");
+
+    drop(sink);
+    let _ = stop_tx.send(true);
     let _ = server.await;
 }

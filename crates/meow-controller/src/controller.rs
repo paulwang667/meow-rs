@@ -198,6 +198,9 @@ async fn serve_state(
     let mut router = build_router(state.clone());
     if let Some(runtime) = billing {
         router = router.merge(runtime.router.clone());
+        if let Some(ingest) = &runtime.ingest_router {
+            router = router.merge(ingest.clone());
+        }
     }
 
     // Background OBS-05 sweeps: health TTL and report-only drift checks.

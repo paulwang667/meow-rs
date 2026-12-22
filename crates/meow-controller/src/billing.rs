@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use axum::Router;
 use meow_billing::api::{
-    billing_router, AuditSnapshot, AuditSource, BillingApiState, BillingAudit, BillingAuditRecord,
-    BillingAuth, BillingPrincipal, BillingRole, BillingRuntimeMetrics,
+    billing_ingest_router, billing_router, AuditSnapshot, AuditSource, BillingApiState,
+    BillingAudit, BillingAuditRecord, BillingAuth, BillingIngestAuth, BillingIngestState,
+    BillingPrincipal, BillingRole, BillingRuntimeMetrics,
 };
 use meow_billing::{Ledger, BILLABLE_OUTCOME, MIN_BILLABLE_BYTES};
 use meow_common::BillingSink;
@@ -37,6 +38,17 @@ impl BillingAuth for ControllerBillingAuth {
             Role::Admin => BillingRole::Admin,
         };
         Some(BillingPrincipal { id: p.id, role })
+    }
+}
+
+/// Dedicated gateway ingest authentication. Backed by its own `AuthStore`
+/// containing only the ingest token, so ingest callers can never read or
+/// mutate the RBAC surface and RBAC tokens can never call ingest (P2-1).
+pub struct ControllerBillingIngestAuth(pub Arc<AuthStore>);
+
+impl BillingIngestAuth for ControllerBillingIngestAuth {
+    fn authenticate(&self, token: &str) -> bool {
+        self.0.authenticate(token).is_some()
     }
 }
 
@@ -91,6 +103,8 @@ impl AuditSource for KernelAuditSource {
 pub struct BillingRuntime {
     pub ledger: Arc<Ledger>,
     pub router: Router,
+    /// Optional gateway ingest router (`billing.ingest_token` configured).
+    pub ingest_router: Option<Router>,
     pub queue_capacity: usize,
     pub sweep_interval: Duration,
 }
@@ -141,10 +155,36 @@ pub fn build(
         audit: Arc::new(ControllerBillingAudit(Arc::clone(&state.audit))),
         audit_source: Arc::new(KernelAuditSource { fetcher }),
     };
+    // P2-1: gateway ingest is mounted only with a dedicated token. The token
+    // lives in its own AuthStore so it is disjoint from RBAC principals.
+    let ingest_router = match &cfg.ingest_token {
+        Some(secret) => {
+            let value = secret.resolve()?;
+            if value.trim().is_empty() {
+                return Err("billing.ingest_token resolves to an empty value".into());
+            }
+            let mut ingest_auth = AuthStore::new();
+            ingest_auth.insert(
+                &value,
+                Principal {
+                    id: "gateway-ingest".into(),
+                    name: "gateway ingest".into(),
+                    role: Role::Viewer,
+                },
+            );
+            tracing::info!("billing gateway ingest enabled");
+            Some(billing_ingest_router(BillingIngestState {
+                ledger: Arc::clone(&ledger),
+                auth: Arc::new(ControllerBillingIngestAuth(Arc::new(ingest_auth))),
+            }))
+        }
+        None => None,
+    };
     tracing::info!(wal = %wal.display(), "P1 billing ledger ready");
     Ok(Some(BillingRuntime {
         ledger,
         router: billing_router(api_state),
+        ingest_router,
         queue_capacity: cfg.queue(),
         sweep_interval: cfg.sweep(),
     }))

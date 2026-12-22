@@ -196,8 +196,9 @@ pub struct BillingGrantConfig {
     pub amount: i64,
 }
 
-/// Optional P1 points ledger (spec §9). Disabled by default: no WAL, no
-/// billing routes and no `BillingSink` injection unless explicitly enabled.
+/// Optional points ledger (spec `meow-billing-p1.md`). Disabled by default:
+/// no WAL, no billing routes and no `BillingSink` injection unless explicitly
+/// enabled.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BillingRuntimeConfig {
@@ -211,6 +212,11 @@ pub struct BillingRuntimeConfig {
     /// Interval for releasing expired reservations (default 60s).
     #[serde(default)]
     pub sweep_interval_secs: Option<u64>,
+    /// Dedicated gateway ingest token (P2-1). When set, the internal ingest
+    /// routes `/api/v1/billing/ingest/*` are mounted and authenticated with
+    /// this token only (never an RBAC token). Must be a `SecretRef`.
+    #[serde(default)]
+    pub ingest_token: Option<SecretRef>,
     #[serde(default)]
     pub edge_owners: Vec<EdgeOwnerConfig>,
     #[serde(default)]
@@ -244,6 +250,11 @@ impl BillingRuntimeConfig {
         }
         if self.sweep_interval_secs == Some(0) {
             return Err("billing.sweep_interval_secs must be positive".into());
+        }
+        if let Some(token) = &self.ingest_token {
+            if token.resolve()?.trim().is_empty() {
+                return Err("billing.ingest_token resolves to an empty value".into());
+            }
         }
         for owner in &self.edge_owners {
             if owner.edge_id.trim().is_empty() || owner.owner_id.trim().is_empty() {

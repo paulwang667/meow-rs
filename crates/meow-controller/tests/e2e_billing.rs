@@ -145,6 +145,7 @@ fn enabled_billing(dir: &Path) -> BillingRuntimeConfig {
         wal_dir: Some(dir.join("wal")),
         queue_capacity: Some(64),
         sweep_interval_secs: Some(1),
+        ingest_token: None,
         edge_owners: vec![EdgeOwnerConfig {
             edge_id: EDGE.into(),
             owner_id: "owner-a".into(),
@@ -183,7 +184,11 @@ async fn call(
 }
 
 fn mount(state: &meow_control_plane::server::AppState, billing: &BillingRuntime) -> Router {
-    build_router(state.clone()).merge(billing.router.clone())
+    let mut router = build_router(state.clone()).merge(billing.router.clone());
+    if let Some(ingest) = &billing.ingest_router {
+        router = router.merge(ingest.clone());
+    }
+    router
 }
 
 /// `HttpActuator` / `HttpConfigFetcher` / `HttpAuditFetcher` own
@@ -424,4 +429,172 @@ async fn attach_injects_channel_sink_and_settles_a_tunnel() {
     tokio::task::spawn_blocking(move || drop((state, billing, ledger)))
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingest_route_uses_dedicated_token_and_settles_into_controller_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let kernel_state = KernelState {
+        auth: Arc::new(Mutex::new(Vec::new())),
+    };
+    let addr = start_kernel(kernel_state).await;
+    let mut billing_cfg = enabled_billing(dir.path());
+    billing_cfg.ingest_token = Some(file_secret(write_secret(
+        dir.path(),
+        "ingest.token",
+        "ingest-secret",
+    )));
+    let cfg = config(dir.path(), addr, Some(billing_cfg));
+    let (state, billing) = build_all(cfg).await;
+    let router = mount(&state, &billing);
+    let account = meow_billing::consumer_account(CRED);
+
+    // Ingest rejects missing tokens and SEC-03 RBAC tokens alike.
+    for token in [None, Some("viewer-secret"), Some("admin-secret")] {
+        assert_eq!(
+            call(
+                &router,
+                "POST",
+                "/api/v1/billing/ingest/reserve",
+                token,
+                Some(json!({"trace_id": "t-ctl", "credential_hash": CRED, "hold": 160})),
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    // The ingest token cannot call the RBAC billing surface.
+    assert_eq!(
+        call(
+            &router,
+            "GET",
+            &format!("/api/v1/billing/accounts/{account}"),
+            Some("ingest-secret"),
+            None,
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        "/api/v1/billing/ingest/reserve",
+        Some("ingest-secret"),
+        Some(json!({"trace_id": "t-ctl", "credential_hash": CRED, "hold": 160})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["reserved"], true);
+
+    let event = json!({
+        "trace_id": "t-ctl",
+        "start_ts_ms": 1,
+        "end_ts_ms": 2,
+        "credential_hash": CRED,
+        "edge_id": EDGE,
+        "outcome": "established",
+        "bytes_out": meow_billing::MIB as u64,
+        "bytes_in": meow_billing::MIB as u64,
+        "billable_bytes": 2 * meow_billing::MIB as u64,
+    });
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        "/api/v1/billing/ingest/finalize",
+        Some("ingest-secret"),
+        Some(event.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["settled"], true);
+
+    // Read back through the viewer RBAC surface: 1000 - 20 = 980, provider 14.
+    let (status, body, _) = call(
+        &router,
+        "GET",
+        &format!("/api/v1/billing/accounts/{account}"),
+        Some("viewer-secret"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["balance"], 980);
+    assert_eq!(body["hold"], 0);
+    let (status, body, _) = call(
+        &router,
+        "GET",
+        &format!(
+            "/api/v1/billing/accounts/{}",
+            meow_billing::provider_account("owner-a")
+        ),
+        Some("viewer-secret"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["balance"], 14);
+
+    // Replaying the same finalize over ingest is idempotent.
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        "/api/v1/billing/ingest/finalize",
+        Some("ingest-secret"),
+        Some(event),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["settled"], false);
+
+    dispose(state, billing, router).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingest_route_requires_configured_token_and_rejects_empty_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let kernel_state = KernelState {
+        auth: Arc::new(Mutex::new(Vec::new())),
+    };
+    let addr = start_kernel(kernel_state).await;
+    let cfg = config(dir.path(), addr, Some(enabled_billing(dir.path())));
+    let (state, billing) = build_all(cfg).await;
+    assert!(billing.ingest_router.is_none());
+    let router = mount(&state, &billing);
+    // Ingest is fail-closed: not mounted without `billing.ingest_token`
+    // (an authenticated viewer falls through to 404; unauthenticated calls
+    // are stopped by the control-plane auth gate with 401).
+    for (token, expected) in [
+        (Some("viewer-secret"), StatusCode::NOT_FOUND),
+        (Some("ingest-secret"), StatusCode::UNAUTHORIZED),
+    ] {
+        assert_eq!(
+            call(
+                &router,
+                "POST",
+                "/api/v1/billing/ingest/reserve",
+                token,
+                Some(json!({"trace_id": "t-ctl", "credential_hash": CRED, "hold": 160})),
+            )
+            .await
+            .0,
+            expected
+        );
+    }
+    dispose(state, billing, router).await;
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let bad = BillingRuntimeConfig {
+        enabled: true,
+        wal_dir: Some(dir2.path().join("wal")),
+        queue_capacity: Some(16),
+        sweep_interval_secs: Some(1),
+        ingest_token: Some(file_secret(write_secret(dir2.path(), "empty.token", ""))),
+        edge_owners: Vec::new(),
+        grants: Vec::new(),
+    };
+    let err = bad.validate().unwrap_err();
+    assert!(err.contains("billing.ingest_token"), "unexpected: {err}");
 }
