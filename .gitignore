@@ -1,6 +1,8 @@
 /target
 # WorkBuddy local session data (memory/logs) — not project source.
 .workbuddy/
+# Locally issued CA, certificates, tokens and filled-in configs (never commit).
+/deploy/controller/local/
 config.yaml
 config.yaml.bak
 config.yaml.tmp

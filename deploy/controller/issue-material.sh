@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+# Issue a self-signed CA, controller/agent certificates and out-of-band
+# secrets for the production control plane (SEC-04 / CP-04).
+#
+# All private keys and token files are created with mode 0600 in a 0700
+# directory; no secret is ever embedded in controller.json or agent.json,
+# printed to stdout, or added to git. The generated configs use absolute
+# paths so the daemons can be started from any working directory.
+#
+# Usage:
+#   ./issue-material.sh [--out-dir DIR] [--server-name FQDN]
+#                       [--agent-id ID] [--api-listen ADDR]
+#                       [--agent-listen ADDR] [--agent-server ADDR]
+#                       [--kernel-base-url URL] [--days N] [--force]
+#                       [--rotate-ca]
+#
+# Defaults issue a local/loopback-ready set under ./local with SAN
+# localhost + 127.0.0.1. For a real deployment pass the public FQDN:
+#   ./issue-material.sh --out-dir /etc/meow-controller \
+#     --server-name cp.example.com --agent-listen 0.0.0.0:9092 \
+#     --kernel-base-url http://127.0.0.1:9090
+#
+# Re-issue agent/server leaves and secrets while KEEPING the existing CA:
+#   ./issue-material.sh --out-dir /etc/meow-controller \
+#     --server-name cp.example.com --agent-id edge-2 --force
+# Replace the root CA as well (invalidates all previously issued certs):
+#   ./issue-material.sh --out-dir /etc/meow-controller --rotate-ca --force
+#
+# Requires: openssl (3.x), POSIX sh utilities.
+
+set -euo pipefail
+
+OUT_DIR="$(cd "$(dirname "$0")" && pwd)/local"
+SERVER_NAME="localhost"
+AGENT_ID="edge-1"
+API_LISTEN="127.0.0.1:9091"
+AGENT_LISTEN="127.0.0.1:9092"
+AGENT_SERVER=""
+KERNEL_BASE_URL="http://127.0.0.1:9090"
+DAYS=825
+FORCE=0
+ROTATE_CA=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --server-name) SERVER_NAME="$2"; shift 2 ;;
+    --agent-id) AGENT_ID="$2"; shift 2 ;;
+    --api-listen) API_LISTEN="$2"; shift 2 ;;
+    --agent-listen) AGENT_LISTEN="$2"; shift 2 ;;
+    --agent-server) AGENT_SERVER="$2"; shift 2 ;;
+    --kernel-base-url) KERNEL_BASE_URL="$2"; shift 2 ;;
+    --days) DAYS="$2"; shift 2 ;;
+    --force) FORCE=1; shift ;;
+    --rotate-ca) ROTATE_CA=1; FORCE=1; shift ;;
+    -h|--help)
+      sed -n '2,26p' "$0"
+      exit 0
+      ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+command -v openssl >/dev/null || { echo "openssl is required" >&2; exit 1; }
+[[ "$DAYS" =~ ^[0-9]+$ ]] && (( DAYS > 0 )) || { echo "--days must be a positive integer" >&2; exit 2; }
+[[ "$AGENT_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "--agent-id contains unsafe characters" >&2; exit 2; }
+[[ "$SERVER_NAME" =~ ^[A-Za-z0-9.:_-]+$ ]] || { echo "--server-name contains unsafe characters" >&2; exit 2; }
+
+if [[ -z "$AGENT_SERVER" ]]; then
+  # 0.0.0.0 / :: are bind addresses, not dial targets.
+  AGENT_SERVER="${AGENT_LISTEN/0.0.0.0/127.0.0.1}"
+  AGENT_SERVER="${AGENT_SERVER/\[::\]/[::1]}"
+fi
+
+mkdir -p "$OUT_DIR/secrets"
+chmod 700 "$OUT_DIR" "$OUT_DIR/secrets"
+umask 077
+
+CA_PEM="$OUT_DIR/ca.pem"
+CA_KEY="$OUT_DIR/ca.key"
+SERVER_PEM="$OUT_DIR/server.pem"
+SERVER_KEY="$OUT_DIR/server.key"
+AGENT_PEM="$OUT_DIR/agent.pem"
+AGENT_KEY="$OUT_DIR/agent.key"
+CTRL_JSON="$OUT_DIR/controller.json"
+AGENT_JSON="$OUT_DIR/agent.json"
+
+if [[ -e "$CA_PEM" && -e "$CA_KEY" ]]; then
+  if (( ROTATE_CA == 1 )); then
+    echo "rotating root CA in $OUT_DIR (all existing certificates will be invalidated)"
+  elif (( FORCE == 0 )); then
+    echo "existing issuance in $OUT_DIR; pass --force to reissue leaves/secrets (keeping CA) or --rotate-ca" >&2
+    exit 1
+  else
+    echo "keeping existing CA in $OUT_DIR"
+  fi
+elif [[ -e "$CA_PEM" || -e "$CA_KEY" ]]; then
+  echo "incomplete CA material in $OUT_DIR; pass --rotate-ca to regenerate" >&2
+  exit 1
+fi
+
+# --- Root CA (ECDSA P-256) -------------------------------------------------
+if [[ ! -e "$CA_PEM" || "$ROTATE_CA" -eq 1 ]]; then
+  openssl ecparam -name prime256v1 -genkey -noout -out "$CA_KEY"
+  openssl req -new -x509 -key "$CA_KEY" -sha256 -days "$(( DAYS * 2 ))" \
+    -subj "/CN=meow-control-plane-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -addext "subjectKeyIdentifier=hash" \
+    -out "$CA_PEM"
+fi
+
+# --- Controller server leaf (serverAuth, SAN) ------------------------------
+if [[ "$SERVER_NAME" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+  SAN="IP:${SERVER_NAME},IP:127.0.0.1"
+elif [[ "$SERVER_NAME" == "localhost" ]]; then
+  SAN="DNS:localhost,IP:127.0.0.1"
+else
+  SAN="DNS:${SERVER_NAME},DNS:localhost,IP:127.0.0.1"
+fi
+
+openssl ecparam -name prime256v1 -genkey -noout -out "$SERVER_KEY"
+openssl req -new -key "$SERVER_KEY" -subj "/CN=${SERVER_NAME}" \
+  -out "$OUT_DIR/server.csr"
+cat > "$OUT_DIR/server.ext" <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=${SAN}
+authorityKeyIdentifier=keyid:always
+EOF
+openssl x509 -req -in "$OUT_DIR/server.csr" -CA "$CA_PEM" -CAkey "$CA_KEY" \
+  -CAserial "$OUT_DIR/ca.srl" -CAcreateserial -days "$DAYS" -sha256 \
+  -extfile "$OUT_DIR/server.ext" -out "$OUT_DIR/server.leaf.pem"
+cat "$OUT_DIR/server.leaf.pem" "$CA_PEM" > "$SERVER_PEM"
+
+# --- Agent client leaf (clientAuth) ----------------------------------------
+openssl ecparam -name prime256v1 -genkey -noout -out "$AGENT_KEY"
+openssl req -new -key "$AGENT_KEY" -subj "/CN=${AGENT_ID}" \
+  -out "$OUT_DIR/agent.csr"
+cat > "$OUT_DIR/agent.ext" <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=clientAuth
+subjectAltName=DNS:${AGENT_ID}
+authorityKeyIdentifier=keyid:always
+EOF
+openssl x509 -req -in "$OUT_DIR/agent.csr" -CA "$CA_PEM" -CAkey "$CA_KEY" \
+  -CAserial "$OUT_DIR/ca.srl" -CAcreateserial -days "$DAYS" -sha256 \
+  -extfile "$OUT_DIR/agent.ext" -out "$OUT_DIR/agent.leaf.pem"
+cat "$OUT_DIR/agent.leaf.pem" "$CA_PEM" > "$AGENT_PEM"
+
+# --- Out-of-band secrets (0600, never in JSON) -----------------------------
+for name in admin.token viewer.token "${AGENT_ID}.token" controller.token; do
+  openssl rand -hex 32 > "$OUT_DIR/secrets/$name"
+  chmod 600 "$OUT_DIR/secrets/$name"
+done
+
+# --- Filled-in runtime configs (absolute paths, no inline secrets) ---------
+cat > "$CTRL_JSON" <<EOF
+{
+  "listen": "${API_LISTEN}",
+  "https": {
+    "enabled": true,
+    "cert": "${SERVER_PEM}",
+    "key": "${SERVER_KEY}",
+    "min_tls_version": "tls13"
+  },
+  "agent_mtls": {
+    "enabled": true,
+    "listen": "${AGENT_LISTEN}",
+    "ca_cert": "${CA_PEM}",
+    "cert": "${SERVER_PEM}",
+    "key": "${SERVER_KEY}",
+    "server_name": "${SERVER_NAME}"
+  },
+  "tokens": [
+    {
+      "id": "admin-1",
+      "name": "Ops admin",
+      "role": "admin",
+      "token": { "file": "$OUT_DIR/secrets/admin.token" }
+    },
+    {
+      "id": "viewer-1",
+      "name": "Read-only dashboard",
+      "role": "viewer",
+      "token": { "file": "$OUT_DIR/secrets/viewer.token" }
+    }
+  ],
+  "kernel_endpoints": [
+    {
+      "instance_id": "${AGENT_ID}",
+      "base_url": "${KERNEL_BASE_URL}",
+      "secret": { "file": "$OUT_DIR/secrets/${AGENT_ID}.token" },
+      "timeout_ms": 10000
+    }
+  ],
+  "heartbeat_ttl_ms": 30000,
+  "drift_interval_secs": 60,
+  "health_sweep_interval_secs": 15,
+  "maintenance_window": { "start_hour": 0, "end_hour": 24 }
+}
+EOF
+
+cat > "$AGENT_JSON" <<EOF
+{
+  "instance_id": "${AGENT_ID}",
+  "name": "Home PC 1",
+  "server": "${AGENT_SERVER}",
+  "tls": {
+    "ca_cert": "${CA_PEM}",
+    "cert": "${AGENT_PEM}",
+    "key": "${AGENT_KEY}",
+    "server_name": "${SERVER_NAME}"
+  },
+  "controller": {
+    "base_url": "${KERNEL_BASE_URL}",
+    "secret": { "file": "$OUT_DIR/secrets/controller.token" }
+  },
+  "tags": { "region": "ap-east", "role": "edge" },
+  "heartbeat_interval_secs": 10,
+  "metrics_interval_secs": 15,
+  "reconnect_backoff_ms": 1000
+}
+EOF
+
+# --- Self-check: chain validity, private key integrity, permissions --------
+openssl verify -CAfile "$CA_PEM" "$OUT_DIR/server.leaf.pem" >/dev/null
+openssl verify -CAfile "$CA_PEM" "$OUT_DIR/agent.leaf.pem" >/dev/null
+openssl pkey -in "$CA_KEY" -noout -check >/dev/null
+openssl pkey -in "$SERVER_KEY" -noout -check >/dev/null
+openssl pkey -in "$AGENT_KEY" -noout -check >/dev/null
+for f in "$CA_KEY" "$SERVER_KEY" "$AGENT_KEY" "$OUT_DIR/secrets/"*; do
+  [[ "$(stat -f '%Lp' "$f" 2>/dev/null || stat -c '%a' "$f")" == "600" ]] || {
+    echo "insecure permissions on $f" >&2; exit 1;
+  }
+done
+
+# Intermediate CSR/ext/leaf files are not needed at runtime.
+rm -f "$OUT_DIR/server.csr" "$OUT_DIR/server.ext" "$OUT_DIR/server.leaf.pem" \
+      "$OUT_DIR/agent.csr" "$OUT_DIR/agent.ext" "$OUT_DIR/agent.leaf.pem"
+chmod 600 "$CTRL_JSON" "$AGENT_JSON" "$OUT_DIR/ca.srl"
+
+echo "Issued CA + certificates + secrets in $OUT_DIR"
+echo "  CA fingerprint: $(openssl x509 -in "$CA_PEM" -noout -fingerprint -sha256)"
+echo "  server SAN:     ${SAN}"
+echo "  agent id:       ${AGENT_ID}"
+echo "  controller:     $CTRL_JSON"
+echo "  agent:          $AGENT_JSON"
+echo "  secrets:        $OUT_DIR/secrets/ (0600)"
+echo "Start: meow-controller --config $CTRL_JSON"
+echo "       meow-cp-agent --config $AGENT_JSON"
