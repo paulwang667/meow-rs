@@ -58,11 +58,19 @@ P2 要解决的是「把单机可信账本升级为可多实例运营的站内�
   - 派单闸门：`meow-billing` ingest 新增 `GET /api/v1/billing/ingest/edges/authorized`（专用 ingest token）；controller 进程内直接同步 `meow_iroh::set_authorized_edges`，独立 gateway 由 `RemoteBillingSink` 工作线程按重试间隔轮询同步。`ResidentialPoolGroup::candidates` 与 sticky 绑定路径只允许授权集合内的 edge（集合为空即不派单；首轮同步前的冷启动/旧部署保持不强制，首次同步后维持 last-known，避免故障时重新放行已撤销 edge）。
   - 测试：`meow-billing` 账本事件时归属/撤销与 API RBAC+审计+ingest 授权列表；`meow-control-plane` 归属校验/历史/快照往返；`meow-iroh` pool 授权过滤单测与远程 sink 轮询撤销 e2e；`meow-controller` `e2e_ownership.rs` 覆盖静态 seed、绑定/撤销审计、事件时归属、重启后持久化与已撤销 edge 不再计分。
 
-### P2-3 反作弊与风控护栏
+### P2-3 反作弊与风控护栏 — 已完成（2026-12-22）
 
 - 依赖：P2-2 归属事实、OBS-03/04。
 - 内容：同主体拦截从 `consumer == provider` 扩到身份图谱（账户/设备/凭证组/同出口 IP）；`per-edge` 日积分上限、`per-account` 日预扣上限、单隧道最大计费字节、并发隧道上限；对偶循环流量/高频自买自卖/突发大流量检测；新账户与 edge 积分信任冻结期（pending → mature，T+1 可消费），账本扩展分录状态并保持 WAL 向后兼容，冲正可从冻结余额扣回。
 - 验收：构造同主体、循环、超限场景均不产生可消费积分；冻结/解冻与冲正后守恒不变；旧 WAL 可重放升级。
+- 落地记录：
+  - 策略与身份图谱（`meow-billing::risk`）：`RiskPolicy` 整数限额（默认每 edge 日计分上限 1,000,000、每账户日预扣上限 1,000,000、单隧道最大 16 GiB、并发隧道 64、速度窗口 60s/30 次、循环窗口 600s、突发 1 GiB、信任冻结 24h；全部可在 `billing.risk` 配置并启动校验）。`IdentityGraph` 以 `subject_id ↔ (kind,value)` 唯一映射持久化，`kind` 支持 `owner / edge / credential / credential_group / device / egress_ip`；同一标识绑定到不同 subject 返回冲突（fail-closed）；`same_subject` 同时覆盖图谱与旧 `credential_hash == owner_id`。
+  - 账本分录状态与冻结期：`LedgerEntry` 增加向后兼容字段 `state: mature|pending`、`mature_ts_ms`、`source_seq`（旧 WAL 缺省即 mature），新增 `EntryKind::Mature`。新账户或新 edge（创建/首次归属时间距今 < `trust_freeze_ms`）的 provider `Credit` 记为 pending；`AccountSnapshot.pending` 计入 `balance` 但 `available = balance - hold - pending`；`Ledger::mature_pending(now)` 追加不可变 `Mature` 分录使 `pending → mature`，controller 周期 sweep 与过期预扣释放一并执行。负向 `Reversal` 可先扣可消费余额、不足部分从 pending lot 扣回并削减后续解冻金额；正向人工调整仍即时可消费。`debit = credit + fee` 与总分叉守恒不变。
+  - 预扣护栏：`reserve` 在写 WAL 前检查每账户 UTC 日累计预扣上限（释放不回退日累计）与并发未结预扣数上限，超限返回 `BillingError::RiskRejected`（ingest 映射 `429 {"error":"risk_rejected"}`，gateway 直接拒绝拨号并写 `QuotaExceeded` 审计/告警，无需 `fail_closed`）；结算需追加预扣且会超日上限时仅释放预扣不计分。
+  - 结算护栏：同主体、单隧道超 `max_tunnel_billable_bytes`、突发 `>= burst_bytes_threshold`、同一消费→供给实体在速度窗口内超过 `max_settlements_per_window`、以及反向实体在循环窗口内已有成功结算（对偶循环）均只追加 `Release`（reason `risk:*`）不产生任何 provider 积分，并计入 `risk_rejected`；每 edge UTC 日计分上限通过截断 `credit`、差额计入 `platform fee` 实现（超出部分无新增可消费积分且保持守恒）。风险流历史按 `Credit` 分录在 WAL 重放时重建。
+  - API 与持久化：`GET /api/v1/billing/risk/identities`、`GET /api/v1/billing/risk/policy`（viewer），`POST .../identities`（operator 绑定），`POST .../identities/unlink`（admin 解绑），`billing.risk.identity.link|unlink` 全量脱敏审计（含拒绝/冲突结果）；`BillingApiState` 注入 `BillingRiskControl`，controller `ControllerRiskControl` 将图谱持久化到 `billing.wal_dir/identities.json`（`billing.identities_file` 可覆盖；0700 目录/0600 文件/原子重写 + fsync，损坏或版本不符 fail-closed；写失败回滚内存）。账户 API 增加 `pending` 字段；Prometheus 增加 `meow_billing_pending_points`、`meow_billing_risk_rejections`。
+  - 数据面：`ResidentialPoolGroup::dial_tcp` 对 `BillingError::RiskRejected` 立即拒绝拨号（与 `InsufficientPoints` / `Suspended` 同路径），`RemoteBillingSink` 将 `429 risk_rejected` 映射为 `RiskRejected`；spool 仅承载 finalize/release，风险拒绝不进入无限重试。
+  - 测试：`meow-billing` 新增 `tests/risk.rs`（冻结/解冻/WAL 重启、冻结余额冲正、身份图谱同主体、隧道/突发/日上限/并发上限、高频与循环、旧 WAL 升级重放）与 `tests/api.rs` 风控 API/429/pending 用例；`meow-control-plane` 无改动（图谱归 billing）；`meow-iroh` 新增远程 `risk_rejected` 映射与真实 relay 拒绝拨号用例；`meow-controller` 新增 `e2e_risk.rs` 覆盖策略端点、身份绑定/冲突/审计、同主体拦截、ingest 429、重启持久化与 pending→mature。
 
 ### P2-4 质量与地区差异化定价
 
@@ -148,4 +156,40 @@ P2-2（2026-12-22）：
 8. [x] `feat(billing): enforce versioned edge ownership across ledger and gateway` — 归属 API、ingest 授权列表、pool 闸门、远程轮询与 controller 持久化装配。
 9. [x] `docs(billing): document P2-2 ownership and agreement deployment` — 示例配置、README、上线清单与进度勾选。
 
-后续 P2-3~P2-6 在各自启动时补对应设计章节并更新本表进度。
+P2-3（2026-12-22）：
+
+10. [x] `feat(billing): add risk policy, identity graph and trust-frozen credits` — 账本状态/冻结期、策略与护栏、身份图谱与单测。
+11. [x] `feat(billing): expose risk policy, identity graph API and pending balances` — 风控 API/审计、429 映射、pending 指标与测试。
+12. [x] `feat(iroh): reject dials and map remote errors on risk blocks` — 数据面风险拒绝与远程映射测试。
+13. [x] `feat(controller): persist identity graph and run pending maturity sweep` — identities 持久化、周期解冻与 controller e2e。
+14. [x] `docs(billing): document P2-3 risk guardrails deployment` — 示例配置、签发脚本、清单、README 与进度勾选。
+
+后续 P2-4~P2-6 在各自启动时补对应设计章节并更新本表进度。
+
+## 7. P2-3 技术落点
+
+### 7.1 策略与身份图谱（`crates/meow-billing/src/risk.rs`）
+
+- `RiskPolicy` 为 `serde(default, deny_unknown_fields)` 的整数限额结构；`validate()` 拒绝 0 上限（`trust_freeze_ms = 0` 允许用于显式关闭冻结）。
+- `IdentityGraph` 以 `(kind, value)` 为唯一键、`subject_id` 为值，提供 `link / unlink / list / subject_of / same_subject / consumer_entity / provider_entity / snapshot / restore`。`IdentityLink { subject_id, kind, value, added_ts_ms, added_by }`；`IdentitySnapshot { version=1, links }` 持久化并逐项校验。
+- `same_subject(credential_hash, owner_id, edge_id)` 比较消费侧 `{credential_hash, credential→subject}` 与供给侧 `{owner_id, owner→subject, edge→subject}` 的交集，覆盖旧 `consumer == provider` 与图谱同主体；`consumer_entity` / `provider_entity` 产出速度与循环检测的实体键。
+
+### 7.2 账本（`crates/meow-billing/src/ledger.rs`、`model.rs`）
+
+- `EntryState { Mature(default), Pending }`；`LedgerEntry` 追加 `state`、`mature_ts_ms`、`source_seq`（全部 `serde(default)`/可选，旧 WAL 字段缺省按 mature 重放）；新增 `EntryKind::Mature`（金额等于剩余 pending lot，不改 balance，仅 `pending -= amount` 并移除 lot）。
+- `State` 维护 `pending_lots: BTreeMap<credit_seq, PendingLot>`、`daily_edge_credit`、`daily_account_reserve`、`settled_flows`、`risk_rejected`；`with_store_and_risk` 重放时由 `Credit` 分录重建日计分、流历史与 pending lot，由 `Reservation` 重建日预扣累计。
+- `reserve` 顺序：幂等/冲突 → 金额正数 → 账户/暂停 → 日预扣上限 → 并发未结预扣上限 → 可用余额 → 写 `Reservation`。`finalize` 在归属与 billable 判断后依次评估同主体、单隧道字节、突发、速度、循环；命中则写 `Release(reason="risk:*")` 并返回 `Ok(None)`；随后按日计分上限截断 `credit`（`fee = debit - credit`）；需要 top-up 时校验可用余额与日预扣上限（超限释放不计分）；新账户/edge 的 `Credit` 写 `state=Pending, mature_ts_ms=end+freeze`。
+- `apply_entry` 的 `Reversal` 负向先消耗 available，不足部分从最早 pending lot 扣减 `shortfall` 并同步 `pending`；`Mature` 释放剩余 lot。`mature_pending` 批量追加 `Mature` 分录，失败回滚 `seq`。
+- `Ledger::open_with_risk(path, policy, graph)`、`Ledger::with_store_and_risk(...)` 供 controller/测试注入；`risk_policy()`、`identity_graph()`、`total_pending_points()`、`pending_lots()` 供 API/指标/测试使用。
+
+### 7.3 API 与 controller 装配（`api.rs`、`crates/meow-controller`）
+
+- `BillingRiskControl` trait + `RiskControlError { Invalid|Conflict|NotFound|Storage }` + `From<IdentityError>`；`BillingApiState.risk`。路由：`GET /api/v1/billing/risk/identities`、`GET /api/v1/billing/risk/policy`、`POST /api/v1/billing/risk/identities`、`POST /api/v1/billing/risk/identities/unlink`。错误码：`400` 校验消息、`409 identity_conflict`、`404 identity_not_found`、`500 risk_storage_error`。
+- `ingest_error` / `ledger_status` 将 `BillingError::RiskRejected` 映射为 `429 risk_rejected`；账户响应与调整响应暴露 `pending`；Prometheus 增加 `meow_billing_pending_points` 与 `meow_billing_risk_rejections`。
+- controller `BillingRuntimeConfig` 增加 `risk: RiskPolicy` 与 `identities_file`；`identities_path()` 默认 `wal_dir/identities.json`；`validate()` 校验策略。`ControllerRiskControl` 复用 ownership 的持久化模式（0700 目录、0600 文件、临时文件 + fsync + rename、父目录 fsync、写失败 restore 回滚），`build()` 先加载图谱再 `Ledger::open_with_risk`，并把同一 `Arc<IdentityGraph>` 注入账本与 API；`spawn_sweep` 同周期调用 `sweep_expired` 与 `mature_pending`。
+
+### 7.4 数据面（`crates/meow-iroh`）
+
+- `pool.rs` 的 reserve 拒绝分支增加 `BillingError::RiskRejected(_)`，走 `reject_billing`（`QuotaExceeded` 审计 + 告警 + 拨号错误），不依赖 `fail_closed`。
+- `remote_billing.rs` 的 `reserve_remote` 将 `"risk_rejected"` 映射为 `BillingError::RiskRejected("remote")`；finalize/release 的风险释放由账本返回 200，不会被 spool 无限重放。
+

@@ -47,6 +47,18 @@
     "sweep_interval_secs": 60,
     "ingest_token": { "env": "MEOW_CP_BILLING_INGEST_TOKEN" },
     "ownership_file": "/var/lib/meow-controller/billing/ownership.json",
+    "identities_file": "/var/lib/meow-controller/billing/identities.json",
+    "risk": {
+      "per_edge_daily_credit_cap": 1000000,
+      "per_account_daily_reserve_cap": 1000000,
+      "max_tunnel_billable_bytes": 17179869184,
+      "max_concurrent_tunnels": 64,
+      "velocity_window_ms": 60000,
+      "max_settlements_per_window": 30,
+      "circular_window_ms": 600000,
+      "burst_bytes_threshold": 1073741824,
+      "trust_freeze_ms": 86400000
+    },
     "edge_owners": [],
     "grants": []
   }

@@ -39,6 +39,12 @@
 # through /api/v1/billing/edges with operator/admin tokens; revoked or
 # unbound edges are excluded from gateway dispatch.
 #
+# Risk guardrails (P2-3): limits live in billing.risk (see controller.json),
+# and the identity graph persists to billing/identities.json (0600). Manage
+# links through /api/v1/billing/risk/identities with operator (link) and admin
+# (unlink) tokens. New accounts/edges earn pending provider points until the
+# T+1 trust window matures them.
+#
 # Requires: openssl (3.x), POSIX sh utilities.
 
 set -euo pipefail
@@ -67,7 +73,7 @@ while [[ $# -gt 0 ]]; do
     --force) FORCE=1; shift ;;
     --rotate-ca) ROTATE_CA=1; FORCE=1; shift ;;
     -h|--help)
-      sed -n '2,42p' "$0"
+      sed -n '2,48p' "$0"
       exit 0
       ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -220,6 +226,18 @@ cat > "$CTRL_JSON" <<EOF
     "sweep_interval_secs": 60,
     "ingest_token": { "file": "$OUT_DIR/secrets/ingest.token" },
     "ownership_file": "$OUT_DIR/billing/ownership.json",
+    "identities_file": "$OUT_DIR/billing/identities.json",
+    "risk": {
+      "per_edge_daily_credit_cap": 1000000,
+      "per_account_daily_reserve_cap": 1000000,
+      "max_tunnel_billable_bytes": 17179869184,
+      "max_concurrent_tunnels": 64,
+      "velocity_window_ms": 60000,
+      "max_settlements_per_window": 30,
+      "circular_window_ms": 600000,
+      "burst_bytes_threshold": 1073741824,
+      "trust_freeze_ms": 86400000
+    },
     "edge_owners": [],
     "grants": []
   }

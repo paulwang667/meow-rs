@@ -337,6 +337,16 @@ enforcement is off (preserving legacy deployments); after that a failed poll
 keeps the last known set instead of re-admitting revoked edges. Covered by
 `tests/remote_authorization.rs`.
 
+**Risk guardrails (P2-3).** A pre-dial reserve rejected by the controller's
+risk controls (`429 {"error":"risk_rejected"}`, e.g. daily reserve cap or
+concurrent tunnel limit) is mapped to `BillingError::RiskRejected` and
+refuses the dial with the same `QuotaExceeded` audit/alert as other
+authorization rejections — no `fail_closed` flag is required. Settlement-side
+limits (identity graph same-subject blocks, per-edge daily credit cap, tunnel
+byte cap, burst/velocity/circular-flow checks) are enforced by the ledger and
+return no provider points; the gateway still receives 200. Covered by
+`tests/remote_billing.rs` and `tests/e2e_billing.rs`.
+
 ## Tests
 
 ```bash
