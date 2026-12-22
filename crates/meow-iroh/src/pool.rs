@@ -499,6 +499,18 @@ impl ProxyAdapter for ResidentialPoolGroup {
                     return Err(err);
                 }
                 Err(e) => {
+                    if sink.fail_closed() {
+                        let reason = format!(
+                            "billing authorization unavailable for {credential_hash} (fail-closed)"
+                        );
+                        return Err(self.reject_billing(
+                            &targeting,
+                            metadata,
+                            quota_credential,
+                            &trace_id,
+                            &reason,
+                        ));
+                    }
                     crate::billing::emit_billing_error(&trace_id, &e);
                     None
                 }

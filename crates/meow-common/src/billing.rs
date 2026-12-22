@@ -74,4 +74,12 @@ pub trait BillingSink: Send + Sync + 'static {
 
     /// Release a reservation that never produced a billable tunnel.
     fn release(&self, trace_id: &str) -> Result<(), BillingError>;
+
+    /// Whether a non-authorization sink failure on `reserve` must refuse the
+    /// dial instead of degrading to unmetered forwarding (P2-1). Defaults to
+    /// `false`, preserving the P1 fail-open degradation; a remote sink can
+    /// opt into fail-closed authorization.
+    fn fail_closed(&self) -> bool {
+        false
+    }
 }

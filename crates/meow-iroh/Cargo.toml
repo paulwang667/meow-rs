@@ -29,9 +29,16 @@ rand = { workspace = true }
 dashmap = { workspace = true }
 smol_str = { workspace = true }
 parking_lot = { workspace = true }
+# P2-1 remote billing sink: the HTTP client runs on a dedicated OS thread,
+# never on a Tokio worker; TLS is the same reqwest/rustls stack the control
+# plane uses for kernel actuators (iroh already links rustls).
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
 
 [dev-dependencies]
 meow-billing = { workspace = true }
+axum = { workspace = true }
+tower = { workspace = true }
+http-body-util = "0.1"
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }

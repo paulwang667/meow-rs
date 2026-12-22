@@ -1854,6 +1854,17 @@ async fn run(
             Ok(id) => tracing::info!(gateway_id = %id.fmt_short(), "iroh gateway ready for edges"),
             Err(e) => tracing::error!(%e, "iroh gateway failed to bind; edges cannot connect"),
         }
+        // P2-1: when this gateway settles remotely, install the remote billing
+        // sink before any residential-pool flow can dial. Unset
+        // MEOW_BILLING_ENDPOINT leaves the process unchanged.
+        match meow_iroh::install_remote_billing_from_env() {
+            Ok(true) => tracing::info!("remote billing sink installed from environment"),
+            Ok(false) => {}
+            Err(e) => tracing::error!(
+                %e,
+                "remote billing configuration invalid; settlement disabled"
+            ),
+        }
     }
     // The `ntp:` supervisor holds only a Weak at the tunnel so shutdown's
     // drop order can't strand it; the worker starts after TUN binding

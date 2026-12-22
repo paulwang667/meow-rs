@@ -306,6 +306,10 @@ impl BillingSink for ChannelBillingSink {
     fn release(&self, trace_id: &str) -> Result<(), BillingError> {
         self.enqueue(BillingOp::Release(trace_id.to_owned()), trace_id)
     }
+
+    fn fail_closed(&self) -> bool {
+        self.inner.fail_closed()
+    }
 }
 
 #[cfg(test)]

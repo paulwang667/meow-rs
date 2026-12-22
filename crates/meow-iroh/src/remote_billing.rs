@@ -1,0 +1,969 @@
+//! P2-1 remote `BillingSink`: gateways deployed separately from the
+//! controller settle over the controller's ingest HTTP API
+//! (`/api/v1/billing/ingest/{reserve,finalize,release}`).
+//!
+//! `reqwest::blocking` owns an internal runtime, so the HTTP client is built
+//! and dropped on a dedicated OS thread (never on a Tokio worker). Trait
+//! methods are synchronous and wait for that thread's reply:
+//! - `reserve` returns the authorization result before the tunnel opens (I6);
+//! - `finalize`/`release` are delivered at-least-once: on transport errors,
+//!   timeouts, 5xx, 401/403/404/408/429 the operation is persisted to a local
+//!   spool file (atomic rewrite + fsync) before returning `Ok`, then replayed
+//!   in order until the controller accepts it. The ledger deduplicates by
+//!   `trace_id` (I2), so retries never double-settle.
+//!
+//! Spool overflow or a failed spool write returns `Unavailable`; the gateway
+//! then degrades (or refuses the dial when `fail_closed` is configured).
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use meow_common::{BillingError, BillingEvent, BillingSink};
+use parking_lot::Mutex;
+use reqwest::blocking::Client;
+use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::observability::{self, Alert, AlertKind};
+
+pub const BILLING_ENDPOINT_ENV: &str = "MEOW_BILLING_ENDPOINT";
+pub const BILLING_TOKEN_ENV: &str = "MEOW_BILLING_TOKEN";
+pub const BILLING_TOKEN_FILE_ENV: &str = "MEOW_BILLING_TOKEN_FILE";
+pub const BILLING_CA_CERT_ENV: &str = "MEOW_BILLING_CA_CERT";
+pub const BILLING_SPOOL_ENV: &str = "MEOW_BILLING_SPOOL";
+pub const BILLING_TIMEOUT_MS_ENV: &str = "MEOW_BILLING_TIMEOUT_MS";
+pub const BILLING_RETRY_INTERVAL_SECS_ENV: &str = "MEOW_BILLING_RETRY_INTERVAL_SECS";
+pub const BILLING_MAX_SPOOL_ENV: &str = "MEOW_BILLING_MAX_SPOOL";
+pub const BILLING_FAIL_CLOSED_ENV: &str = "MEOW_BILLING_FAIL_CLOSED";
+
+const DEFAULT_TIMEOUT_MS: u64 = 2_000;
+const DEFAULT_RETRY_INTERVAL_SECS: u64 = 5;
+const DEFAULT_MAX_SPOOL: usize = 20_000;
+const DEFAULT_SPOOL_PATH: &str = "billing-spool.json";
+/// Extra time granted to the worker beyond the HTTP timeout for spool fsync
+/// and channel handoff before the caller treats an operation as unavailable.
+const REPLY_GRACE: Duration = Duration::from_secs(2);
+
+const RESERVE_PATH: &str = "/api/v1/billing/ingest/reserve";
+const FINALIZE_PATH: &str = "/api/v1/billing/ingest/finalize";
+const RELEASE_PATH: &str = "/api/v1/billing/ingest/release";
+
+/// Gateway-side remote settlement configuration. Secrets are carried only in
+/// memory and redacted from `Debug`.
+#[derive(Clone)]
+pub struct RemoteBillingConfig {
+    /// Controller base URL, e.g. `https://cp.example.com:9091`.
+    pub endpoint: String,
+    /// Dedicated ingest Bearer token (never an RBAC token).
+    pub token: String,
+    /// Optional PEM CA bundle used to verify the controller's HTTPS cert.
+    pub ca_cert_pem: Option<Vec<u8>>,
+    /// Per-request timeout for reserve/finalize/release.
+    pub timeout: Duration,
+    /// Local durable spool file for settlements that cannot be delivered.
+    pub spool_path: PathBuf,
+    /// How often the background worker retries spooled settlements.
+    pub retry_interval: Duration,
+    /// Maximum number of spooled operations before refusing new ones.
+    pub max_spool: usize,
+    /// Refuse dials when pre-dial authorization is unavailable (default
+    /// false: P1 fail-open degradation with an alert).
+    pub fail_closed: bool,
+}
+
+impl fmt::Debug for RemoteBillingConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteBillingConfig")
+            .field("endpoint", &self.endpoint)
+            .field("token", &"<redacted>")
+            .field("ca_cert_pem", &self.ca_cert_pem.as_ref().map(Vec::len))
+            .field("timeout", &self.timeout)
+            .field("spool_path", &self.spool_path)
+            .field("retry_interval", &self.retry_interval)
+            .field("max_spool", &self.max_spool)
+            .field("fail_closed", &self.fail_closed)
+            .finish()
+    }
+}
+
+impl RemoteBillingConfig {
+    /// Build a config with production defaults for a given endpoint, token
+    /// and spool path.
+    pub fn new(endpoint: impl Into<String>, token: impl Into<String>, spool_path: PathBuf) -> Self {
+        Self {
+            endpoint: normalize_endpoint(&endpoint.into()),
+            token: token.into(),
+            ca_cert_pem: None,
+            timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
+            spool_path,
+            retry_interval: Duration::from_secs(DEFAULT_RETRY_INTERVAL_SECS),
+            max_spool: DEFAULT_MAX_SPOOL,
+            fail_closed: false,
+        }
+    }
+
+    /// Read `MEOW_BILLING_*` from the process environment. Returns `Ok(None)`
+    /// when `MEOW_BILLING_ENDPOINT` is unset, leaving the gateway unchanged.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
+        let endpoint = lookup(BILLING_ENDPOINT_ENV)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let Some(endpoint) = endpoint else {
+            return Ok(None);
+        };
+        if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
+            return Err(format!(
+                "{BILLING_ENDPOINT_ENV} must start with http:// or https://"
+            ));
+        }
+
+        let token = match lookup(BILLING_TOKEN_FILE_ENV)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            Some(path) => {
+                let raw = fs::read_to_string(&path).map_err(|_| {
+                    format!("cannot read secret file from {BILLING_TOKEN_FILE_ENV}")
+                })?;
+                raw.trim_end_matches(['\n', '\r']).to_owned()
+            }
+            None => lookup(BILLING_TOKEN_ENV)
+                .map(|v| v.trim().to_owned())
+                .unwrap_or_default(),
+        };
+        if token.is_empty() {
+            return Err(format!(
+                "{BILLING_TOKEN_ENV} or {BILLING_TOKEN_FILE_ENV} is required when \
+                 {BILLING_ENDPOINT_ENV} is set"
+            ));
+        }
+
+        let ca_cert_pem =
+            match lookup(BILLING_CA_CERT_ENV)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+            {
+                Some(path) => Some(fs::read(&path).map_err(|_| {
+                    format!("cannot read CA certificate from {BILLING_CA_CERT_ENV}")
+                })?),
+                None => None,
+            };
+
+        let timeout_ms: u64 = env_parse(&lookup, BILLING_TIMEOUT_MS_ENV, DEFAULT_TIMEOUT_MS)?;
+        if timeout_ms == 0 {
+            return Err(format!("{BILLING_TIMEOUT_MS_ENV} must be positive"));
+        }
+        let retry_secs: u64 = env_parse(
+            &lookup,
+            BILLING_RETRY_INTERVAL_SECS_ENV,
+            DEFAULT_RETRY_INTERVAL_SECS,
+        )?;
+        if retry_secs == 0 {
+            return Err(format!(
+                "{BILLING_RETRY_INTERVAL_SECS_ENV} must be positive"
+            ));
+        }
+        let max_spool: usize = env_parse(&lookup, BILLING_MAX_SPOOL_ENV, DEFAULT_MAX_SPOOL)?;
+        if max_spool == 0 {
+            return Err(format!("{BILLING_MAX_SPOOL_ENV} must be positive"));
+        }
+        let spool_path = lookup(BILLING_SPOOL_ENV)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| PathBuf::from(DEFAULT_SPOOL_PATH), PathBuf::from);
+        let fail_closed = lookup(BILLING_FAIL_CLOSED_ENV).is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+
+        Ok(Some(Self {
+            endpoint: normalize_endpoint(&endpoint),
+            token,
+            ca_cert_pem,
+            timeout: Duration::from_millis(timeout_ms),
+            spool_path,
+            retry_interval: Duration::from_secs(retry_secs),
+            max_spool,
+            fail_closed,
+        }))
+    }
+}
+
+fn normalize_endpoint(endpoint: &str) -> String {
+    endpoint.trim().trim_end_matches('/').to_owned()
+}
+
+fn env_parse<T>(
+    lookup: &impl Fn(&str) -> Option<String>,
+    key: &str,
+    default: T,
+) -> Result<T, String>
+where
+    T: std::str::FromStr,
+{
+    match lookup(key)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    {
+        Some(raw) => raw
+            .parse::<T>()
+            .map_err(|_| format!("{key} is not a valid value")),
+        None => Ok(default),
+    }
+}
+
+/// Point-in-time worker counters for diagnostics and tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct RemoteBillingStats {
+    /// Settlements currently persisted in the spool awaiting delivery.
+    pub pending: u64,
+    /// Settlements that were spooled after a transient failure.
+    pub spooled_total: u64,
+    /// Successful HTTP deliveries (direct and replayed).
+    pub delivered_total: u64,
+    /// Permanently rejected operations dropped without replay (e.g. 409).
+    pub dropped_permanent: u64,
+    /// Spool write failures or overflow rejections.
+    pub spool_errors: u64,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    pending: AtomicU64,
+    spooled_total: AtomicU64,
+    delivered_total: AtomicU64,
+    dropped_permanent: AtomicU64,
+    spool_errors: AtomicU64,
+}
+
+impl Counters {
+    fn snapshot(&self) -> RemoteBillingStats {
+        RemoteBillingStats {
+            pending: self.pending.load(Ordering::Relaxed),
+            spooled_total: self.spooled_total.load(Ordering::Relaxed),
+            delivered_total: self.delivered_total.load(Ordering::Relaxed),
+            dropped_permanent: self.dropped_permanent.load(Ordering::Relaxed),
+            spool_errors: self.spool_errors.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum SpoolOp {
+    Finalize { event: BillingEvent },
+    Release { trace_id: String },
+}
+
+impl SpoolOp {
+    fn trace_id(&self) -> &str {
+        match self {
+            Self::Finalize { event } => &event.trace_id,
+            Self::Release { trace_id } => trace_id,
+        }
+    }
+}
+
+enum Command {
+    Reserve {
+        trace_id: String,
+        credential_hash: String,
+        hold: i64,
+        reply: SyncSender<Result<(), BillingError>>,
+    },
+    Finalize {
+        event: BillingEvent,
+        reply: SyncSender<Result<(), BillingError>>,
+    },
+    Release {
+        trace_id: String,
+        reply: SyncSender<Result<(), BillingError>>,
+    },
+}
+
+enum Delivery {
+    Delivered,
+    Permanent(String),
+    Transient(String),
+}
+
+/// Synchronous remote `BillingSink`. Wrap in
+/// [`crate::billing::ChannelBillingSink`] before injecting into the gateway
+/// so `finalize`/`release` never run on a Tokio worker.
+pub struct RemoteBillingSink {
+    tx: Mutex<mpsc::Sender<Command>>,
+    timeout: Duration,
+    fail_closed: bool,
+    counters: Arc<Counters>,
+}
+
+impl fmt::Debug for RemoteBillingSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteBillingSink")
+            .field("timeout", &self.timeout)
+            .field("fail_closed", &self.fail_closed)
+            .field("stats", &self.counters.snapshot())
+            .finish()
+    }
+}
+
+impl RemoteBillingSink {
+    /// Start the dedicated HTTP worker thread and return the sink. The worker
+    /// exits when the sink is dropped.
+    pub fn spawn(config: RemoteBillingConfig) -> Result<Arc<Self>, String> {
+        let timeout = config.timeout;
+        let fail_closed = config.fail_closed;
+        let counters = Arc::new(Counters::default());
+        let worker_counters = Arc::clone(&counters);
+        let (tx, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+
+        thread::Builder::new()
+            .name("meow-remote-billing".into())
+            .spawn(move || match RemoteWorker::new(config, worker_counters) {
+                Ok(mut worker) => {
+                    let _ = ready_tx.send(Ok(()));
+                    worker.run(&rx);
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                }
+            })
+            .map_err(|e| format!("failed to spawn remote billing worker: {e}"))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Arc::new(Self {
+                tx: Mutex::new(tx),
+                timeout,
+                fail_closed,
+                counters,
+            })),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("remote billing worker exited during startup".into()),
+        }
+    }
+
+    /// Diagnostic counters snapshot.
+    pub fn stats(&self) -> RemoteBillingStats {
+        self.counters.snapshot()
+    }
+
+    fn dispatch(&self, command: Command) -> Result<(), BillingError> {
+        self.tx
+            .lock()
+            .send(command)
+            .map_err(|_| BillingError::Unavailable)
+    }
+}
+
+impl BillingSink for RemoteBillingSink {
+    fn reserve(
+        &self,
+        trace_id: &str,
+        credential_hash: &str,
+        hold: i64,
+    ) -> Result<(), BillingError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.dispatch(Command::Reserve {
+            trace_id: trace_id.to_owned(),
+            credential_hash: credential_hash.to_owned(),
+            hold,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv_timeout(self.timeout + REPLY_GRACE)
+            .map_err(|_| BillingError::Unavailable)?
+    }
+
+    fn finalize(&self, event: BillingEvent) -> Result<(), BillingError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.dispatch(Command::Finalize {
+            event,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv_timeout(self.timeout + REPLY_GRACE)
+            .map_err(|_| BillingError::Unavailable)?
+    }
+
+    fn release(&self, trace_id: &str) -> Result<(), BillingError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.dispatch(Command::Release {
+            trace_id: trace_id.to_owned(),
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv_timeout(self.timeout + REPLY_GRACE)
+            .map_err(|_| BillingError::Unavailable)?
+    }
+
+    fn fail_closed(&self) -> bool {
+        self.fail_closed
+    }
+}
+
+struct RemoteWorker {
+    client: Client,
+    base: String,
+    token: String,
+    spool_path: PathBuf,
+    retry_interval: Duration,
+    max_spool: usize,
+    pending: Vec<SpoolOp>,
+    offline: bool,
+    counters: Arc<Counters>,
+}
+
+impl RemoteWorker {
+    fn new(config: RemoteBillingConfig, counters: Arc<Counters>) -> Result<Self, String> {
+        let mut builder = Client::builder()
+            .timeout(config.timeout)
+            .connect_timeout(config.timeout);
+        if let Some(pem) = &config.ca_cert_pem {
+            let cert = reqwest::Certificate::from_pem(pem)
+                .map_err(|e| format!("invalid remote billing CA certificate: {e}"))?;
+            builder = builder.add_root_certificate(cert);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("cannot build remote billing HTTP client: {e}"))?;
+        let pending = load_spool(&config.spool_path);
+        counters
+            .pending
+            .store(pending.len() as u64, Ordering::Relaxed);
+        if !pending.is_empty() {
+            tracing::warn!(
+                pending = pending.len(),
+                spool = %config.spool_path.display(),
+                "loaded spooled billing events; replaying"
+            );
+        }
+        Ok(Self {
+            client,
+            base: normalize_endpoint(&config.endpoint),
+            token: config.token,
+            spool_path: config.spool_path,
+            retry_interval: config.retry_interval,
+            max_spool: config.max_spool,
+            offline: !pending.is_empty(),
+            pending,
+            counters,
+        })
+    }
+
+    fn run(&mut self, rx: &Receiver<Command>) {
+        self.flush_pending();
+        loop {
+            match rx.recv_timeout(self.retry_interval) {
+                Ok(command) => self.handle(command),
+                Err(RecvTimeoutError::Timeout) => self.flush_pending(),
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn handle(&mut self, command: Command) {
+        match command {
+            Command::Reserve {
+                trace_id,
+                credential_hash,
+                hold,
+                reply,
+            } => {
+                let result = self.reserve_remote(&trace_id, &credential_hash, hold);
+                let _ = reply.send(result);
+            }
+            Command::Finalize { event, reply } => {
+                let result = self.deliver_or_spool(SpoolOp::Finalize { event });
+                let _ = reply.send(result);
+            }
+            Command::Release { trace_id, reply } => {
+                let result = self.deliver_or_spool(SpoolOp::Release { trace_id });
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    fn reserve_remote(
+        &mut self,
+        trace_id: &str,
+        credential_hash: &str,
+        hold: i64,
+    ) -> Result<(), BillingError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            trace_id: &'a str,
+            credential_hash: &'a str,
+            hold: i64,
+        }
+        let url = format!("{}{}", self.base, RESERVE_PATH);
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&Body {
+                trace_id,
+                credential_hash,
+                hold,
+            })
+            .send();
+        let response = match response {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!(error = %e, "billing reserve transport error");
+                return Err(BillingError::Unavailable);
+            }
+        };
+        if response.status().is_success() {
+            if self.offline && self.pending.is_empty() {
+                self.offline = false;
+                tracing::info!("billing controller reachable again");
+            }
+            return Ok(());
+        }
+        let status = response.status();
+        let code = response
+            .json::<Value>()
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_default();
+        match code.as_str() {
+            "insufficient_points" => Err(BillingError::InsufficientPoints),
+            "account_suspended" => Err(BillingError::Suspended("remote".into())),
+            "duplicate_billing_event" => Err(BillingError::Duplicate(trace_id.to_owned())),
+            "reservation_conflict" => Err(BillingError::ReservationConflict(trace_id.to_owned())),
+            "invalid_amount"
+            | "invalid_credential_hash"
+            | "invalid_trace_id"
+            | "invariant_violation" => Err(BillingError::InvalidAmount(code)),
+            _ => {
+                tracing::warn!(
+                    status = status.as_u16(),
+                    "billing controller refused reserve without a known error code"
+                );
+                Err(BillingError::Unavailable)
+            }
+        }
+    }
+
+    fn deliver_once(&self, op: &SpoolOp) -> Delivery {
+        let response = match op {
+            SpoolOp::Finalize { event } => self
+                .client
+                .post(format!("{}{}", self.base, FINALIZE_PATH))
+                .bearer_auth(&self.token)
+                .json(event)
+                .send(),
+            SpoolOp::Release { trace_id } => self
+                .client
+                .post(format!("{}{}", self.base, RELEASE_PATH))
+                .bearer_auth(&self.token)
+                .json(&serde_json::json!({ "trace_id": trace_id }))
+                .send(),
+        };
+        classify_response(response)
+    }
+
+    fn deliver_or_spool(&mut self, op: SpoolOp) -> Result<(), BillingError> {
+        let trace_id = op.trace_id().to_owned();
+        match self.deliver_once(&op) {
+            Delivery::Delivered => {
+                self.counters
+                    .delivered_total
+                    .fetch_add(1, Ordering::Relaxed);
+                if self.offline {
+                    self.offline = false;
+                    tracing::info!("billing controller reachable again; resuming settlement");
+                }
+                Ok(())
+            }
+            Delivery::Permanent(reason) => {
+                self.counters
+                    .dropped_permanent
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    trace_id = %trace_id,
+                    reason = %reason,
+                    "billing event rejected permanently; dropping"
+                );
+                Ok(())
+            }
+            Delivery::Transient(reason) => {
+                if self.pending.len() >= self.max_spool {
+                    self.counters.spool_errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::error!(
+                        trace_id = %trace_id,
+                        pending = self.pending.len(),
+                        "billing spool is full; event dropped"
+                    );
+                    return Err(BillingError::Unavailable);
+                }
+                self.pending.push(op);
+                if let Err(e) = self.persist() {
+                    self.pending.pop();
+                    self.counters.spool_errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::error!(trace_id = %trace_id, error = %e, "billing spool write failed");
+                    return Err(BillingError::Unavailable);
+                }
+                self.counters
+                    .pending
+                    .store(self.pending.len() as u64, Ordering::Relaxed);
+                self.counters.spooled_total.fetch_add(1, Ordering::Relaxed);
+                if self.offline {
+                    tracing::debug!(
+                        trace_id = %trace_id,
+                        reason = %reason,
+                        "billing event spooled while controller is offline"
+                    );
+                } else {
+                    self.offline = true;
+                    tracing::warn!(
+                        trace_id = %trace_id,
+                        reason = %reason,
+                        "billing controller unavailable; spooling settlement locally"
+                    );
+                    observability::observability().emit(Alert {
+                        ts_ms: observability::observability_now_ms(),
+                        trace_id: Some(trace_id.clone()),
+                        kind: AlertKind::BillingUnavailable { trace_id },
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn flush_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let ops = std::mem::take(&mut self.pending);
+        let mut remaining = Vec::with_capacity(ops.len());
+        let mut delivered = 0usize;
+        let mut blocked = false;
+        for op in ops {
+            if blocked {
+                remaining.push(op);
+                continue;
+            }
+            match self.deliver_once(&op) {
+                Delivery::Delivered => {
+                    delivered += 1;
+                    self.counters
+                        .delivered_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Delivery::Permanent(reason) => {
+                    self.counters
+                        .dropped_permanent
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        trace_id = %op.trace_id(),
+                        reason = %reason,
+                        "spooled billing event rejected permanently; dropping"
+                    );
+                }
+                Delivery::Transient(reason) => {
+                    tracing::debug!(reason = %reason, "billing spool replay still failing");
+                    blocked = true;
+                    remaining.push(op);
+                }
+            }
+        }
+        self.pending = remaining;
+        self.counters
+            .pending
+            .store(self.pending.len() as u64, Ordering::Relaxed);
+        if delivered > 0 {
+            if let Err(e) = self.persist() {
+                self.counters.spool_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(error = %e, "billing spool persist failed after replay");
+            }
+        }
+        if self.pending.is_empty() && self.offline {
+            self.offline = false;
+            tracing::info!(delivered, "billing spool drained; controller reachable");
+        } else if !self.pending.is_empty() {
+            self.offline = true;
+        }
+    }
+
+    fn persist(&self) -> Result<(), String> {
+        if let Some(parent) = self.spool_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create spool directory: {e}"))?;
+                restrict_mode(parent, 0o700);
+            }
+        }
+        let body = serde_json::to_vec(&self.pending)
+            .map_err(|e| format!("spool serialization failed: {e}"))?;
+        let tmp = self.spool_path.with_extension("tmp");
+        {
+            let mut file = open_private(&tmp)?;
+            file.write_all(&body)
+                .map_err(|e| format!("spool write failed: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("spool fsync failed: {e}"))?;
+        }
+        fs::rename(&tmp, &self.spool_path).map_err(|e| format!("spool rename failed: {e}"))?;
+        restrict_mode(&self.spool_path, 0o600);
+        if let Some(parent) = self.spool_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Ok(dir) = File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn classify_response(response: Result<reqwest::blocking::Response, reqwest::Error>) -> Delivery {
+    let response = match response {
+        Ok(r) => r,
+        Err(e) => return Delivery::Transient(format!("transport: {e}")),
+    };
+    let status = response.status();
+    if status.is_success() {
+        return Delivery::Delivered;
+    }
+    if matches!(
+        status,
+        StatusCode::BAD_REQUEST | StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        let code = response
+            .json::<Value>()
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_default();
+        Delivery::Permanent(format!("HTTP {} {code}", status.as_u16()))
+    } else {
+        Delivery::Transient(format!("HTTP {}", status.as_u16()))
+    }
+}
+
+fn load_spool(path: &Path) -> Vec<SpoolOp> {
+    match fs::read_to_string(path) {
+        Ok(body) => match serde_json::from_str::<Vec<SpoolOp>>(&body) {
+            Ok(ops) => ops,
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "corrupt billing spool; moving aside and starting empty"
+                );
+                let corrupt = path.with_extension("corrupt");
+                let _ = fs::rename(path, &corrupt);
+                Vec::new()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "cannot read billing spool");
+            Vec::new()
+        }
+    }
+}
+
+fn open_private(path: &Path) -> Result<File, String> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))
+}
+
+fn restrict_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
+/// Install a [`RemoteBillingSink`] (wrapped in `ChannelBillingSink`) from the
+/// `MEOW_BILLING_*` environment variables. Must be called inside a Tokio
+/// runtime (the channel wrapper uses `spawn_blocking`). Returns `Ok(true)`
+/// when installed, `Ok(false)` when `MEOW_BILLING_ENDPOINT` is unset.
+pub fn install_from_env() -> Result<bool, String> {
+    let Some(config) = RemoteBillingConfig::from_env()? else {
+        return Ok(false);
+    };
+    let endpoint = config.endpoint.clone();
+    let spool_path = config.spool_path.clone();
+    let remote = RemoteBillingSink::spawn(config)?;
+    let inner: Arc<dyn BillingSink> = remote;
+    let (sink, _worker) =
+        crate::billing::ChannelBillingSink::spawn(inner, crate::billing::BILLING_CHANNEL_CAPACITY);
+    observability::set_billing_sink(Some(sink));
+    tracing::info!(
+        endpoint = %endpoint,
+        spool = %spool_path.display(),
+        "remote billing sink installed"
+    );
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn lookup_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |key: &str| map.get(key).cloned()
+    }
+
+    #[test]
+    fn from_lookup_is_disabled_without_endpoint() {
+        let none = lookup_from(&[]);
+        assert!(RemoteBillingConfig::from_lookup(none).unwrap().is_none());
+        let empty = lookup_from(&[(BILLING_ENDPOINT_ENV, "  ")]);
+        assert!(RemoteBillingConfig::from_lookup(empty).unwrap().is_none());
+    }
+
+    #[test]
+    fn from_lookup_parses_defaults_and_overrides() {
+        let lookup = lookup_from(&[
+            (BILLING_ENDPOINT_ENV, "https://cp.example.com:9091/"),
+            (BILLING_TOKEN_ENV, "ingest-hex-token"),
+            (BILLING_FAIL_CLOSED_ENV, "true"),
+            (BILLING_TIMEOUT_MS_ENV, "750"),
+            (BILLING_MAX_SPOOL_ENV, "42"),
+            (BILLING_SPOOL_ENV, "/var/lib/meow/spool.json"),
+        ]);
+        let cfg = RemoteBillingConfig::from_lookup(lookup)
+            .unwrap()
+            .expect("enabled");
+        assert_eq!(cfg.endpoint, "https://cp.example.com:9091");
+        assert_eq!(cfg.token, "ingest-hex-token");
+        assert_eq!(cfg.timeout, Duration::from_millis(750));
+        assert_eq!(cfg.max_spool, 42);
+        assert_eq!(cfg.spool_path, PathBuf::from("/var/lib/meow/spool.json"));
+        assert!(cfg.fail_closed);
+
+        let minimal = lookup_from(&[
+            (BILLING_ENDPOINT_ENV, "https://cp.example.com"),
+            (BILLING_TOKEN_ENV, "t"),
+        ]);
+        let cfg = RemoteBillingConfig::from_lookup(minimal).unwrap().unwrap();
+        assert_eq!(cfg.timeout, Duration::from_millis(DEFAULT_TIMEOUT_MS));
+        assert_eq!(
+            cfg.retry_interval,
+            Duration::from_secs(DEFAULT_RETRY_INTERVAL_SECS)
+        );
+        assert_eq!(cfg.max_spool, DEFAULT_MAX_SPOOL);
+        assert_eq!(cfg.spool_path, PathBuf::from(DEFAULT_SPOOL_PATH));
+        assert!(!cfg.fail_closed);
+    }
+
+    #[test]
+    fn from_lookup_reads_token_file_and_rejects_bad_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_file = dir.path().join("ingest.token");
+        fs::write(&token_file, "file-token\n").unwrap();
+        let lookup = lookup_from(&[
+            (BILLING_ENDPOINT_ENV, "https://cp.example.com"),
+            (BILLING_TOKEN_FILE_ENV, token_file.to_str().unwrap()),
+        ]);
+        let cfg = RemoteBillingConfig::from_lookup(lookup).unwrap().unwrap();
+        assert_eq!(cfg.token, "file-token");
+
+        for (pairs, needle) in [
+            (
+                vec![(BILLING_ENDPOINT_ENV, "ftp://cp.example.com")],
+                "must start with http",
+            ),
+            (
+                vec![(BILLING_ENDPOINT_ENV, "https://cp.example.com")],
+                "TOKEN",
+            ),
+            (
+                vec![
+                    (BILLING_ENDPOINT_ENV, "https://cp.example.com"),
+                    (BILLING_TOKEN_ENV, "t"),
+                    (BILLING_TIMEOUT_MS_ENV, "0"),
+                ],
+                "must be positive",
+            ),
+            (
+                vec![
+                    (BILLING_ENDPOINT_ENV, "https://cp.example.com"),
+                    (BILLING_TOKEN_ENV, "t"),
+                    (BILLING_TIMEOUT_MS_ENV, "abc"),
+                ],
+                "not a valid value",
+            ),
+        ] {
+            let err = RemoteBillingConfig::from_lookup(lookup_from(&pairs)).unwrap_err();
+            assert!(err.contains(needle), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn debug_redacts_token() {
+        let cfg =
+            RemoteBillingConfig::new("https://cp.example.com", "super-secret", "s.json".into());
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("super-secret"));
+        assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn spool_roundtrip_and_corrupt_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool.json");
+        let event = BillingEvent {
+            trace_id: "t-spool".into(),
+            start_ts_ms: 1,
+            end_ts_ms: 2,
+            credential_hash: "cred_12345678".into(),
+            edge_id: "ab".repeat(32),
+            outcome: "established".into(),
+            bytes_out: 8192,
+            bytes_in: 0,
+            billable_bytes: 8192,
+        };
+        let ops = vec![
+            SpoolOp::Finalize { event },
+            SpoolOp::Release {
+                trace_id: "t-release".into(),
+            },
+        ];
+        fs::write(&path, serde_json::to_vec(&ops).unwrap()).unwrap();
+        let loaded = load_spool(&path);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].trace_id(), "t-spool");
+        assert_eq!(loaded[1].trace_id(), "t-release");
+
+        fs::write(&path, b"{not json").unwrap();
+        assert!(load_spool(&path).is_empty());
+        assert!(!path.exists(), "corrupt spool moved aside");
+        assert!(path.with_extension("corrupt").exists());
+    }
+}

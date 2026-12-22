@@ -1,0 +1,334 @@
+//! P2-1 remote billing acceptance tests: a real HTTP controller exposing the
+//! ingest router from `meow-billing`, and `RemoteBillingSink` settling over
+//! the network with a durable local spool.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use meow_billing::api::{billing_ingest_router, BillingIngestAuth, BillingIngestState};
+use meow_billing::{consumer_account, provider_account, AccountStatus, Ledger, MemoryLedger, MIB};
+use meow_common::{BillingError, BillingEvent, BillingSink};
+use meow_iroh::observability::{self, AlertKind};
+use meow_iroh::remote_billing::{
+    RemoteBillingConfig, RemoteBillingSink, RemoteBillingStats, BILLING_ENDPOINT_ENV,
+};
+use meow_iroh::ChannelBillingSink;
+
+const CRED: &str = "cred_12345678";
+const EDGE: &str = "abababababababababababababababababababababababababababababababab";
+const OWNER: &str = "owner-a";
+const INGEST_TOKEN: &str = "ingest-secret";
+
+struct TestIngestAuth;
+
+impl BillingIngestAuth for TestIngestAuth {
+    fn authenticate(&self, token: &str) -> bool {
+        token == INGEST_TOKEN
+    }
+}
+
+async fn gate(State(up): State<Arc<AtomicBool>>, req: Request<Body>, next: Next) -> Response {
+    if up.load(Ordering::SeqCst) {
+        next.run(req).await
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "controller down").into_response()
+    }
+}
+
+struct IngestServer {
+    addr: SocketAddr,
+    up: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl IngestServer {
+    async fn start(ledger: Arc<Ledger>) -> Self {
+        let up = Arc::new(AtomicBool::new(true));
+        let state = BillingIngestState {
+            ledger,
+            auth: Arc::new(TestIngestAuth),
+        };
+        let router = billing_ingest_router(state)
+            .layer(middleware::from_fn_with_state(Arc::clone(&up), gate));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        Self { addr, up, handle }
+    }
+
+    fn set_up(&self, up: bool) {
+        self.up.store(up, Ordering::SeqCst);
+    }
+
+    fn stop(self) {
+        self.handle.abort();
+    }
+}
+
+fn test_ledger() -> Arc<Ledger> {
+    let ledger = Arc::new(Ledger::with_store(Box::new(MemoryLedger::default())).unwrap());
+    ledger.link_edge(EDGE, OWNER);
+    ledger
+        .adjust(&consumer_account(CRED), 1000, "initial grant", 1)
+        .unwrap();
+    ledger
+}
+
+fn remote_config(addr: SocketAddr, spool: PathBuf) -> RemoteBillingConfig {
+    let mut cfg = RemoteBillingConfig::new(format!("http://{addr}"), INGEST_TOKEN, spool);
+    cfg.timeout = Duration::from_millis(1_000);
+    cfg.retry_interval = Duration::from_millis(100);
+    cfg
+}
+
+fn event(trace_id: &str, mib_total: u64) -> BillingEvent {
+    let half = mib_total / 2;
+    let bytes_out = half * MIB as u64;
+    let bytes_in = (mib_total - half) * MIB as u64;
+    BillingEvent {
+        trace_id: trace_id.into(),
+        start_ts_ms: now_ms(),
+        end_ts_ms: now_ms(),
+        credential_hash: CRED.into(),
+        edge_id: EDGE.into(),
+        outcome: meow_common::BILLABLE_OUTCOME.into(),
+        bytes_out,
+        bytes_in,
+        billable_bytes: bytes_out + bytes_in,
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+async fn wait_until<F: Fn() -> bool>(pred: F) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !pred() {
+        assert!(
+            Instant::now() < deadline,
+            "condition not met before timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_sink_settles_over_http_and_maps_error_codes() {
+    let ledger = test_ledger();
+    let server = IngestServer::start(Arc::clone(&ledger)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let sink = RemoteBillingSink::spawn(remote_config(server.addr, dir.path().join("spool.json")))
+        .unwrap();
+
+    // Pre-dial reserve then settle 2 MiB: 20 debit = 14 credit + 6 fee.
+    sink.reserve("t-remote-1", CRED, 160).unwrap();
+    sink.finalize(event("t-remote-1", 2)).unwrap();
+    wait_until(|| {
+        ledger
+            .account(&consumer_account(CRED))
+            .is_some_and(|(_, s)| s.balance == 980 && s.hold == 0)
+    })
+    .await;
+    let (_, provider) = ledger.account(&provider_account(OWNER)).unwrap();
+    assert_eq!(provider.balance, 14);
+    let entries_before = ledger.entries(&consumer_account(CRED), None, None).len();
+
+    // Duplicate finalize is an idempotent 200 settled=false on the wire.
+    sink.finalize(event("t-remote-1", 2)).unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (_, consumer) = ledger.account(&consumer_account(CRED)).unwrap();
+    assert_eq!(consumer.balance, 980);
+    assert_eq!(
+        ledger.entries(&consumer_account(CRED), None, None).len(),
+        entries_before
+    );
+
+    // Machine-readable rejection codes map to BillingError variants.
+    assert!(matches!(
+        sink.reserve("t-remote-poor", CRED, 5_000),
+        Err(BillingError::InsufficientPoints)
+    ));
+    ledger.set_account_status("consumer:cred_deadbeef", AccountStatus::Suspended);
+    assert!(matches!(
+        sink.reserve("t-remote-susp", "cred_deadbeef", 10),
+        Err(BillingError::Suspended(_))
+    ));
+
+    // Release path: reserve then release returns the hold.
+    sink.reserve("t-remote-rel", CRED, 50).unwrap();
+    sink.release("t-remote-rel").unwrap();
+    wait_until(|| {
+        ledger
+            .account(&consumer_account(CRED))
+            .is_some_and(|(_, s)| s.hold == 0)
+    })
+    .await;
+
+    let stats = sink.stats();
+    assert_eq!(stats.pending, 0);
+    assert_eq!(stats.spooled_total, 0);
+    // finalize + duplicate finalize + release (reserve is not a delivery).
+    assert_eq!(stats.delivered_total, 3);
+    drop(sink);
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_sink_spools_across_outage_and_restart_then_replays() {
+    let ledger = test_ledger();
+    let server = IngestServer::start(Arc::clone(&ledger)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.json");
+
+    let sink = RemoteBillingSink::spawn(remote_config(server.addr, spool.clone())).unwrap();
+    sink.reserve("t-spool-a", CRED, 160).unwrap();
+    sink.reserve("t-spool-b", CRED, 160).unwrap();
+
+    // Controller outage: both finalizes are durably spooled and return Ok.
+    server.set_up(false);
+    let before_alerts = observability::observability().alert_snapshot().len();
+    sink.finalize(event("t-spool-a", 2)).unwrap();
+    sink.finalize(event("t-spool-b", 2)).unwrap();
+    let stats = sink.stats();
+    assert_eq!(stats.pending, 2);
+    assert_eq!(stats.spooled_total, 2);
+    assert_eq!(stats.spool_errors, 0);
+    let spooled: Vec<BillingEvent> =
+        serde_json::from_str::<Vec<serde_json::Value>>(&std::fs::read_to_string(&spool).unwrap())
+            .unwrap()
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v["event"].clone()).ok())
+            .collect();
+    assert_eq!(spooled.len(), 2);
+    assert_eq!(spooled[0].trace_id, "t-spool-a");
+    wait_until(|| {
+        observability::observability()
+            .alert_snapshot()
+            .iter()
+            .skip(before_alerts)
+            .any(|a| matches!(&a.kind, AlertKind::BillingUnavailable { trace_id } if trace_id == "t-spool-a"))
+    })
+    .await;
+    // Nothing was settled during the outage; holds remain frozen.
+    let (_, consumer) = ledger.account(&consumer_account(CRED)).unwrap();
+    assert_eq!((consumer.balance, consumer.hold), (1000, 320));
+
+    // Simulate a gateway process restart: the new worker reloads the spool
+    // and replays once the controller is reachable again.
+    drop(sink);
+    server.set_up(true);
+    let restarted = RemoteBillingSink::spawn(remote_config(server.addr, spool.clone())).unwrap();
+    wait_until(|| {
+        restarted.stats().pending == 0
+            && ledger
+                .account(&consumer_account(CRED))
+                .is_some_and(|(_, s)| s.balance == 960 && s.hold == 0)
+    })
+    .await;
+    let (_, provider) = ledger.account(&provider_account(OWNER)).unwrap();
+    assert_eq!(provider.balance, 28);
+    assert_eq!(ledger.counters().settled_events, 2);
+    let remaining: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&spool).unwrap()).unwrap();
+    assert!(remaining.is_empty(), "spool is compacted after replay");
+
+    drop(restarted);
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_sink_drops_permanent_errors_and_bounds_spool() {
+    let ledger = test_ledger();
+    let server = IngestServer::start(Arc::clone(&ledger)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = remote_config(server.addr, dir.path().join("spool.json"));
+    cfg.max_spool = 1;
+    let sink = RemoteBillingSink::spawn(cfg).unwrap();
+
+    // 409 missing reservation is permanent: accepted as "dropped", not spooled.
+    sink.finalize(event("t-missing-reservation", 2)).unwrap();
+    wait_until(|| sink.stats().dropped_permanent == 1).await;
+    let stats: RemoteBillingStats = sink.stats();
+    assert_eq!(stats.pending, 0);
+
+    // Outage + max_spool=1: first op spools, second fails with Unavailable.
+    server.set_up(false);
+    sink.finalize(event("t-overflow-1", 2)).unwrap();
+    assert!(matches!(
+        sink.finalize(event("t-overflow-2", 2)),
+        Err(BillingError::Unavailable)
+    ));
+    let stats = sink.stats();
+    assert_eq!(stats.pending, 1);
+    assert_eq!(stats.spooled_total, 1);
+    assert_eq!(stats.spool_errors, 1);
+    drop(sink);
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fail_closed_flag_flows_through_channel_wrapper() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Default: fail-open (P1 degradation semantics).
+    let open = RemoteBillingConfig::new(
+        "http://127.0.0.1:1",
+        INGEST_TOKEN,
+        dir.path().join("open.json"),
+    );
+    assert!(!open.fail_closed);
+    let open_sink = RemoteBillingSink::spawn(open).unwrap();
+    let (open_wrapped, open_worker) = ChannelBillingSink::spawn(open_sink, 8);
+    assert!(!open_wrapped.fail_closed());
+    drop(open_wrapped);
+    open_worker.await.unwrap();
+
+    // Opt-in fail-closed must be visible to the pool through the wrapper.
+    let mut closed = RemoteBillingConfig::new(
+        "http://127.0.0.1:1",
+        INGEST_TOKEN,
+        dir.path().join("closed.json"),
+    );
+    closed.timeout = Duration::from_millis(200);
+    closed.fail_closed = true;
+    let closed_sink = RemoteBillingSink::spawn(closed).unwrap();
+    let (closed_wrapped, closed_worker) = ChannelBillingSink::spawn(closed_sink, 8);
+    assert!(closed_wrapped.fail_closed());
+    drop(closed_wrapped);
+    closed_worker.await.unwrap();
+
+    // Unreachable controller: reserve reports Unavailable (pool then either
+    // degrades or refuses based on fail_closed()).
+    let unreachable = RemoteBillingConfig::new(
+        "http://127.0.0.1:1",
+        INGEST_TOKEN,
+        dir.path().join("reserve.json"),
+    );
+    let mut unreachable = unreachable;
+    unreachable.timeout = Duration::from_millis(200);
+    let sink = RemoteBillingSink::spawn(unreachable).unwrap();
+    assert!(matches!(
+        sink.reserve("t-unreachable", CRED, 160),
+        Err(BillingError::Unavailable)
+    ));
+    // The test env does not define the endpoint; from_env stays disabled.
+    if std::env::var(BILLING_ENDPOINT_ENV).is_err() {
+        assert!(meow_iroh::RemoteBillingConfig::from_env()
+            .unwrap()
+            .is_none());
+    }
+}

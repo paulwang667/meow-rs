@@ -3446,16 +3446,19 @@ name = "meow-iroh"
 version = "0.30.0"
 dependencies = [
  "async-trait",
+ "axum",
  "bytes",
  "clap",
  "dashmap",
  "hex",
+ "http-body-util",
  "iroh",
  "iroh-relay",
  "meow-billing",
  "meow-common",
  "parking_lot",
  "rand 0.9.5",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3464,6 +3467,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]

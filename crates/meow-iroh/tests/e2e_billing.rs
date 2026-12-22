@@ -251,6 +251,24 @@ impl BillingSink for FailingSink {
     }
 }
 
+/// Unavailable ledger with fail-closed pre-dial authorization (P2-1).
+struct FailClosedSink;
+
+impl BillingSink for FailClosedSink {
+    fn reserve(&self, _: &str, _: &str, _: i64) -> Result<(), BillingError> {
+        Err(BillingError::Unavailable)
+    }
+    fn finalize(&self, _: BillingEvent) -> Result<(), BillingError> {
+        Err(BillingError::Unavailable)
+    }
+    fn release(&self, _: &str) -> Result<(), BillingError> {
+        Err(BillingError::Unavailable)
+    }
+    fn fail_closed(&self) -> bool {
+        true
+    }
+}
+
 /// Blocks the first finalize call so a bounded queue can be filled to test
 /// backpressure deterministically.
 struct BlockingSink {
@@ -487,6 +505,25 @@ async fn billing_failure_and_backpressure_degrade_without_blocking_traffic() {
         .alert_snapshot()
         .iter()
         .any(|a| matches!(a.kind, AlertKind::BillingUnavailable { .. })));
+    set_billing_sink(None);
+
+    // 1b) Opt-in fail_closed: an unavailable ledger refuses the dial instead
+    // of degrading to unmetered forwarding.
+    let before_alerts = observability::observability().alert_snapshot().len();
+    set_billing_sink(Some(Arc::new(FailClosedSink)));
+    let Err(err) = group.dial_tcp(&dial_metadata(cred, port)).await else {
+        panic!("fail-closed must refuse the dial");
+    };
+    assert!(
+        err.to_string().contains("fail-closed"),
+        "unexpected error: {err}"
+    );
+    let alerts = observability::observability().alert_snapshot();
+    assert!(alerts.len() > before_alerts);
+    assert!(alerts
+        .iter()
+        .skip(before_alerts)
+        .any(|a| matches!(a.kind, AlertKind::QuotaExceeded { .. })));
     set_billing_sink(None);
 
     // 2) Bounded queue full: enqueue is non-blocking and emits backpressure.
