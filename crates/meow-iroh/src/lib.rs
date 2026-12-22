@@ -41,7 +41,10 @@ pub use billing::{
     BILLING_CHANNEL_CAPACITY,
 };
 pub use breaker::{BreakerConfig, BreakerInfo, BreakerPhase, EdgeBreaker};
-pub use compliance::{redact_url_userinfo, scan_plaintext_secret, ConsentGate};
+pub use compliance::{
+    blocked_domains_enabled, is_target_blocked, redact_url_userinfo, scan_plaintext_secret,
+    set_blocked_domains, ConsentGate,
+};
 pub use conn::IrohStreamConn;
 pub use edge::{endpoint_id_from_key, EdgeConfig, EdgeConfig as EdgeAgentConfig};
 pub use egress::{EgressProbe, HttpEgressProbe, StaticEgressProbe, DEFAULT_EGRESS_URL};

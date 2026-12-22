@@ -7,7 +7,9 @@
 //! machine) remains a human/process responsibility; the code provides the
 //! verifiable minimum and the log-minimization rules.
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{OnceLock, PoisonError, RwLock};
 
 use meow_common::{MeowError, TrafficFlow};
 
@@ -76,6 +78,115 @@ impl ConsentGate {
             flow: std::sync::Arc::new(TrafficFlow::default()),
         });
         let _ = has_consent; // validated before audit; kept out of the record
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P2-5 target domain blocklist.
+//
+// The controller owns the compliance policy; gateways receive the normalized
+// blocklist with the authorization feed (in-process push or remote poll).
+// Matching is suffix-based: blocking `example.com` also blocks
+// `api.example.com`, never a lookalike such as `notexample.com`.
+// ---------------------------------------------------------------------------
+
+static BLOCKED_DOMAINS: OnceLock<RwLock<Option<HashSet<String>>>> = OnceLock::new();
+
+fn blocked_cell() -> &'static RwLock<Option<HashSet<String>>> {
+    BLOCKED_DOMAINS.get_or_init(|| RwLock::new(None))
+}
+
+/// Install the target domain blocklist. `None` disables enforcement (legacy
+/// deployments without a compliance control plane). Entries are normalized to
+/// lowercase without trailing dots; empty entries are ignored.
+pub fn set_blocked_domains(domains: Option<HashSet<String>>) {
+    let normalized = domains.map(|domains| {
+        domains
+            .into_iter()
+            .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect()
+    });
+    *blocked_cell()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = normalized;
+}
+
+/// Whether a target blocklist is currently installed.
+pub fn blocked_domains_enabled() -> bool {
+    blocked_cell()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
+}
+
+/// Whether `host` matches the installed target domain blocklist (exact host or
+/// any suffix-aligned subdomain). No blocklist installed means not blocked.
+pub fn is_target_blocked(host: &str) -> bool {
+    let guard = blocked_cell()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(blocked) = guard.as_ref() else {
+        return false;
+    };
+    if blocked.is_empty() {
+        return false;
+    }
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    let mut candidate = host.as_str();
+    loop {
+        if blocked.contains(candidate) {
+            return true;
+        }
+        match candidate.split_once('.') {
+            Some((_, rest)) if !rest.is_empty() => candidate = rest,
+            _ => return false,
+        }
+    }
+}
+
+/// Serializes tests that mutate the process-global blocklist.
+#[cfg(test)]
+static BLOCKLIST_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod blocklist_tests {
+    use super::*;
+
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        BLOCKLIST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[test]
+    fn blocklist_matches_exact_and_subdomains_only() {
+        let _guard = lock();
+        set_blocked_domains(None);
+        assert!(!blocked_domains_enabled());
+        assert!(!is_target_blocked("example.com"));
+
+        let domains: HashSet<String> = ["Example.COM.", "bank.example"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        set_blocked_domains(Some(domains));
+        assert!(blocked_domains_enabled());
+        assert!(is_target_blocked("example.com"));
+        assert!(is_target_blocked("api.example.com"));
+        assert!(is_target_blocked("API.Example.COM."));
+        assert!(is_target_blocked("online.bank.example"));
+        assert!(!is_target_blocked("notexample.com"));
+        assert!(!is_target_blocked("example.com.evil.net"));
+        assert!(!is_target_blocked(""));
+
+        let empty = HashSet::new();
+        set_blocked_domains(Some(empty));
+        assert!(!is_target_blocked("example.com"));
+        set_blocked_domains(None);
     }
 }
 

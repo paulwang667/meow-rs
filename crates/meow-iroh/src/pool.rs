@@ -437,6 +437,24 @@ impl ProxyAdapter for ResidentialPoolGroup {
         let trace_id = crate::observability::new_trace_id();
         let start_ts_ms = crate::observability::observability_now_ms();
 
+        // P2-5: the compliance target-domain blocklist is enforced before any
+        // quota or billing reservation, so a blocked target never freezes or
+        // charges points.
+        if crate::compliance::is_target_blocked(&metadata.host) {
+            let _ = self.audit(
+                &targeting,
+                metadata,
+                None,
+                crate::observability::DialOutcome::Blocked,
+                Some("target domain blocked by compliance policy".to_owned()),
+                &trace_id,
+            );
+            return Err(MeowError::Proxy(format!(
+                "residential-pool '{}': target domain blocked by compliance policy",
+                self.config.name
+            )));
+        }
+
         // OBS-02: byte-quota gate before any edge is dialed. Warn-only by
         // default (alert + audit, dial proceeds); `enforce=true` refuses the
         // dial with a 502-class error. Unmetered/anonymous flows use the
@@ -908,6 +926,35 @@ mod tests {
         let names: Vec<String> = g.members().unwrap();
         assert_eq!(names, vec!["a", "b"]);
         assert_eq!(g.member_proxies().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn blocked_target_domain_is_refused_before_billing() {
+        let _guard = test_guard();
+        crate::compliance::set_blocked_domains(Some(
+            std::iter::once("blocked.example".to_owned()).collect(),
+        ));
+        let g = ResidentialPoolGroup::new(
+            PoolConfig::default(),
+            vec![adapter("a", 1, Some("us"), None)],
+        );
+        let md = Metadata {
+            host: SmolStr::from("api.blocked.example"),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let err = match g.dial_tcp(&md).await {
+            Ok(_) => panic!("blocked target must not dial"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("blocked by compliance policy"), "{err}");
+        let obs = crate::observability::observability();
+        assert!(obs
+            .audit_snapshot()
+            .iter()
+            .any(|e| e.outcome == crate::observability::DialOutcome::Blocked));
+        crate::compliance::set_blocked_domains(None);
     }
 
     #[test]

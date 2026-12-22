@@ -498,6 +498,8 @@ impl RemoteWorker {
         struct Body {
             #[serde(default)]
             edges: Vec<Edge>,
+            #[serde(default)]
+            blocked_domains: Option<Vec<String>>,
         }
         let url = format!("{}{}", self.base, AUTHORIZED_EDGES_PATH);
         let result = self
@@ -513,6 +515,10 @@ impl RemoteWorker {
                     body.edges.into_iter().map(|e| e.edge_id).collect();
                 let count = edges.len();
                 crate::authorization::set_authorized_edges(Some(edges));
+                if let Some(domains) = body.blocked_domains {
+                    let blocked: std::collections::HashSet<String> = domains.into_iter().collect();
+                    crate::compliance::set_blocked_domains(Some(blocked));
+                }
                 if !self.authorization_synced {
                     tracing::info!(
                         authorized_edges = count,

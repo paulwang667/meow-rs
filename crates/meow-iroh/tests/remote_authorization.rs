@@ -2,22 +2,33 @@
 //! controller's authorized-edge feed and installs it as the process-wide
 //! pool authorization set; revocation takes effect on the next poll.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Router;
 use meow_billing::api::{
-    billing_ingest_router, BillingEdgeOwnership, BillingIngestAuth, BillingIngestState,
-    EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView,
+    billing_ingest_router, BillingAudit, BillingAuditRecord, BillingEdgeAuthenticity,
+    BillingEdgeOwnership, BillingIngestAuth, BillingIngestState, EdgeOwnerError,
+    EdgeOwnershipChange, EdgeOwnershipView,
 };
-use meow_billing::{Ledger, MemoryLedger};
+use meow_billing::{
+    AuthenticityPolicy, EdgeAuthenticityStore, Ledger, MemoryLedger, NetworkDirectory,
+    CURRENT_TERMS_VERSION,
+};
 use meow_iroh::remote_billing::{RemoteBillingConfig, RemoteBillingSink};
 use meow_iroh::{enforcement_enabled, is_edge_authorized, set_authorized_edges};
 
 const EDGE: &str = "abababababababababababababababababababababababababababababababab";
 const OTHER: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
 const INGEST_TOKEN: &str = "ingest-secret";
+
+struct NoopAudit;
+
+impl BillingAudit for NoopAudit {
+    fn append(&self, _record: BillingAuditRecord) {}
+}
 
 struct TestIngestAuth;
 
@@ -96,10 +107,21 @@ impl BillingEdgeOwnership for MutableOwnership {
 
 async fn start_server(ownership: Arc<MutableOwnership>) -> SocketAddr {
     let ledger = Arc::new(Ledger::with_store(Box::new(MemoryLedger::default())).unwrap());
+    let authenticity = EdgeAuthenticityStore::new(
+        Arc::new(NetworkDirectory::default()),
+        AuthenticityPolicy {
+            require_verification: false,
+            terms_version: CURRENT_TERMS_VERSION.into(),
+            blocked_domains: BTreeSet::from(["example.com".to_owned()]),
+        },
+    )
+    .unwrap();
     let router: Router = billing_ingest_router(BillingIngestState {
         ledger,
         auth: Arc::new(TestIngestAuth),
         ownership,
+        authenticity: Arc::new(authenticity) as Arc<dyn BillingEdgeAuthenticity>,
+        audit: Arc::new(NoopAudit),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -140,6 +162,10 @@ async fn remote_sink_polls_authorized_edges_and_drops_revoked_ones() {
         !is_edge_authorized(OTHER),
         "an edge without an active agreement must not be dispatchable"
     );
+    assert!(
+        meow_iroh::is_target_blocked("api.example.com"),
+        "gateway must install the controller's target domain blocklist"
+    );
 
     // Revoking EDGE and authorizing OTHER becomes visible on a later poll.
     ownership.set_active(&[OTHER]);
@@ -151,4 +177,5 @@ async fn remote_sink_polls_authorized_edges_and_drops_revoked_ones() {
 
     drop(sink);
     set_authorized_edges(None);
+    meow_iroh::set_blocked_domains(None);
 }

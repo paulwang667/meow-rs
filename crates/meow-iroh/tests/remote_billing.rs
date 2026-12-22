@@ -14,11 +14,12 @@ use axum::http::{Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use meow_billing::api::{
-    billing_ingest_router, BillingEdgeOwnership, BillingIngestAuth, BillingIngestState,
-    EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView,
+    billing_ingest_router, BillingEdgeAuthenticity, BillingEdgeOwnership, BillingIngestAuth,
+    BillingIngestState, EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView,
 };
 use meow_billing::{
-    consumer_account, provider_account, AccountStatus, Ledger, MemoryLedger, RiskPolicy, MIB,
+    consumer_account, provider_account, AccountStatus, EdgeAuthenticityStore, Ledger, MemoryLedger,
+    NetworkDirectory, RiskPolicy, MIB,
 };
 use meow_common::{BillingError, BillingEvent, BillingSink};
 use meow_iroh::observability::{self, AlertKind};
@@ -81,6 +82,12 @@ impl BillingIngestAuth for TestIngestAuth {
     }
 }
 
+struct NoopAudit;
+
+impl meow_billing::api::BillingAudit for NoopAudit {
+    fn append(&self, _record: meow_billing::api::BillingAuditRecord) {}
+}
+
 async fn gate(State(up): State<Arc<AtomicBool>>, req: Request<Body>, next: Next) -> Response {
     if up.load(Ordering::SeqCst) {
         next.run(req).await
@@ -102,6 +109,10 @@ impl IngestServer {
             ledger,
             auth: Arc::new(TestIngestAuth),
             ownership: Arc::new(NoOwnership),
+            authenticity: Arc::new(EdgeAuthenticityStore::permissive(Arc::new(
+                NetworkDirectory::default(),
+            ))) as Arc<dyn BillingEdgeAuthenticity>,
+            audit: Arc::new(NoopAudit),
         };
         let router = billing_ingest_router(state)
             .layer(middleware::from_fn_with_state(Arc::clone(&up), gate));

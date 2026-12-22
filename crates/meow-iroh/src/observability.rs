@@ -45,6 +45,8 @@ pub enum DialOutcome {
     /// Credential exceeded its byte quota. With `enforce=false` this is
     /// recorded as an alert/audit but the dial proceeds (warn-only).
     QuotaExceeded,
+    /// Target domain is on the P2-5 compliance blocklist; dial refused.
+    Blocked,
 }
 
 impl DialOutcome {
@@ -55,6 +57,7 @@ impl DialOutcome {
             Self::NoCandidate => "no_candidate",
             Self::StickyFailClosed => "sticky_fail_closed",
             Self::QuotaExceeded => "quota_exceeded",
+            Self::Blocked => "blocked",
         }
     }
 }
