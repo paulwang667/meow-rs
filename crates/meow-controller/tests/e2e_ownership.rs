@@ -79,6 +79,11 @@ fn config(
             risk: RiskPolicy::default(),
             identities_file: None,
             rates_file: None,
+            authenticity_file: None,
+            authenticity: meow_controller::config::AuthenticityConfig {
+                require_verification: false,
+                ..Default::default()
+            },
             edge_owners,
             grants: vec![BillingGrantConfig {
                 account_id: consumer_account(CRED),

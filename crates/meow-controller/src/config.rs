@@ -8,7 +8,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use meow_billing::RiskPolicy;
+use std::collections::BTreeSet;
+
+use meow_billing::{AuthenticityPolicy, RiskPolicy, CURRENT_TERMS_VERSION};
 use meow_control_plane::registry::InstanceTags;
 use meow_control_plane::tls::{TlsVersion, TransportSecurityConfig};
 use serde::Deserialize;
@@ -197,6 +199,57 @@ pub struct BillingGrantConfig {
     pub amount: i64,
 }
 
+/// P2-5 edge authenticity and compliance-policy configuration. Seeds the
+/// durable policy on first start (a persisted `authenticity.json` wins on
+/// later restarts); `network_table_file` is always loaded from disk.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuthenticityConfig {
+    /// Require every edge to report a verified network classification and
+    /// have accepted the current terms before dispatch/credit.
+    pub require_verification: bool,
+    /// Acceptable-use terms version edges must accept.
+    pub terms_version: String,
+    /// Initial target domain blocklist (normalized on load).
+    pub blocked_domains: Vec<String>,
+    /// Offline IPv4/IPv6 CIDR -> ASN/network-kind table used by the
+    /// pluggable classifier. Missing means every address classifies as
+    /// `unknown` (fail-closed).
+    pub network_table_file: Option<PathBuf>,
+}
+
+impl Default for AuthenticityConfig {
+    fn default() -> Self {
+        Self {
+            require_verification: true,
+            terms_version: CURRENT_TERMS_VERSION.to_owned(),
+            blocked_domains: Vec::new(),
+            network_table_file: None,
+        }
+    }
+}
+
+impl AuthenticityConfig {
+    pub fn policy(&self) -> AuthenticityPolicy {
+        AuthenticityPolicy {
+            require_verification: self.require_verification,
+            terms_version: self.terms_version.clone(),
+            blocked_domains: self
+                .blocked_domains
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.policy()
+            .normalize()
+            .map(|_| ())
+            .map_err(|e| format!("billing.authenticity: {e}"))
+    }
+}
+
 /// Optional points ledger (spec `meow-billing-p1.md`). Disabled by default:
 /// no WAL, no billing routes and no `BillingSink` injection unless explicitly
 /// enabled.
@@ -234,6 +287,13 @@ pub struct BillingRuntimeConfig {
     /// Defaults to `rates.json` next to `ledger.wal` (0700 dir, 0600 file).
     #[serde(default)]
     pub rates_file: Option<PathBuf>,
+    /// P2-5 compliance policy seed and offline network table configuration.
+    #[serde(default)]
+    pub authenticity: AuthenticityConfig,
+    /// P2-5 durable authenticity/compliance state. Defaults to
+    /// `authenticity.json` next to `ledger.wal` (0700 dir, 0600 file).
+    #[serde(default)]
+    pub authenticity_file: Option<PathBuf>,
     /// Legacy static bootstrap owners. Seeded into the registry only when an
     /// edge has no persisted ownership record; runtime bind/revoke wins.
     #[serde(default)]
@@ -277,6 +337,15 @@ impl BillingRuntimeConfig {
         })
     }
 
+    pub fn authenticity_path(&self) -> PathBuf {
+        self.authenticity_file.clone().unwrap_or_else(|| {
+            self.wal_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("billing"))
+                .join("authenticity.json")
+        })
+    }
+
     pub fn queue(&self) -> usize {
         self.queue_capacity.unwrap_or(8192).max(1)
     }
@@ -290,6 +359,7 @@ impl BillingRuntimeConfig {
             return Ok(());
         }
         self.risk.validate()?;
+        self.authenticity.validate()?;
         if let Some(cap) = self.queue_capacity {
             if cap == 0 {
                 return Err("billing.queue_capacity must be positive".into());

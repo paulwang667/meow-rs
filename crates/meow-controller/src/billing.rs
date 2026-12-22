@@ -5,7 +5,7 @@
 //! injects a channel-backed `BillingSink` into the linked `meow-iroh` data
 //! plane, and sweeps expired reservations. Billing stays off by default.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -14,15 +14,17 @@ use std::time::Duration;
 
 use axum::Router;
 use meow_billing::api::{
-    billing_ingest_router, billing_router, AuditSnapshot, AuditSource, BillingApiState,
-    BillingAudit, BillingAuditRecord, BillingAuth, BillingEdgeOwnership, BillingIngestAuth,
-    BillingIngestState, BillingPricingControl, BillingPrincipal, BillingRiskControl, BillingRole,
-    BillingRuntimeMetrics, EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView,
-    PricingControlError, RiskControlError,
+    billing_ingest_router, billing_router, AuditSnapshot, AuditSource, AuthenticityControlError,
+    BillingApiState, BillingAudit, BillingAuditRecord, BillingAuth, BillingEdgeAuthenticity,
+    BillingEdgeOwnership, BillingIngestAuth, BillingIngestState, BillingPricingControl,
+    BillingPrincipal, BillingRiskControl, BillingRole, BillingRuntimeMetrics, EdgeOwnerError,
+    EdgeOwnershipChange, EdgeOwnershipView, PricingControlError, RiskControlError,
 };
 use meow_billing::{
-    IdentityGraph, IdentityLink, IdentitySnapshot, Ledger, NewRateCard, PricingSnapshot,
-    ProviderQuality, RateCard, RateTable, BILLABLE_OUTCOME, MIN_BILLABLE_BYTES,
+    AuthenticityError, AuthenticityPolicy, AuthenticitySnapshot, EdgeAuthenticityStore,
+    EdgeEligibilityView, EligibilityEvent, EligibilityStatus, IdentityGraph, IdentityLink,
+    IdentitySnapshot, IpClassifier, Ledger, NetworkDirectory, NewRateCard, PricingSnapshot,
+    ProviderQuality, RateCard, RateTable, TermsAcceptance, BILLABLE_OUTCOME, MIN_BILLABLE_BYTES,
 };
 use meow_common::BillingSink;
 use meow_control_plane::actuator::{EndpointResolver, HttpAuditFetcher};
@@ -119,15 +121,22 @@ impl AuditSource for KernelAuditSource {
 pub struct ControllerEdgeOwnership {
     registry: Arc<InstanceRegistry>,
     ledger: Arc<Ledger>,
+    authenticity: Arc<EdgeAuthenticityStore>,
     path: PathBuf,
     persist_lock: Mutex<()>,
 }
 
 impl ControllerEdgeOwnership {
-    pub fn new(registry: Arc<InstanceRegistry>, ledger: Arc<Ledger>, path: PathBuf) -> Self {
+    pub fn new(
+        registry: Arc<InstanceRegistry>,
+        ledger: Arc<Ledger>,
+        path: PathBuf,
+        authenticity: Arc<EdgeAuthenticityStore>,
+    ) -> Self {
         Self {
             registry,
             ledger,
+            authenticity,
             path,
             persist_lock: Mutex::new(()),
         }
@@ -213,14 +222,20 @@ impl ControllerEdgeOwnership {
     }
 }
 
-fn sync_gateway_authorization(registry: &InstanceRegistry) {
+/// Push the dispatchable edge set (active ownership AND eligible
+/// authenticity) plus the target domain blocklist into the in-process
+/// gateway. Remote gateways poll the same facts from the ingest endpoint.
+fn sync_gateway_authorization(registry: &InstanceRegistry, authenticity: &EdgeAuthenticityStore) {
     let edges: HashSet<String> = registry
         .ownership()
         .authorized()
         .into_iter()
+        .filter(|record| authenticity.is_eligible(&record.edge_id))
         .map(|record| record.edge_id)
         .collect();
     meow_iroh::set_authorized_edges(Some(edges));
+    let blocklist: HashSet<String> = authenticity.policy().blocked_domains.into_iter().collect();
+    meow_iroh::set_blocked_domains(Some(blocklist));
 }
 
 fn ownership_view(record: &EdgeOwnership) -> EdgeOwnershipView {
@@ -280,7 +295,7 @@ impl BillingEdgeOwnership for ControllerEdgeOwnership {
         }
         self.ledger
             .bind_edge_at(edge_id, &record.owner_id, record.accepted_ts_ms);
-        sync_gateway_authorization(&self.registry);
+        sync_gateway_authorization(&self.registry, &self.authenticity);
         Ok(ownership_view(&record))
     }
 
@@ -303,7 +318,7 @@ impl BillingEdgeOwnership for ControllerEdgeOwnership {
             return Err(EdgeOwnerError::Storage(e));
         }
         self.ledger.revoke_edge_at(edge_id, ts_ms);
-        sync_gateway_authorization(&self.registry);
+        sync_gateway_authorization(&self.registry, &self.authenticity);
         Ok(ownership_view(&record))
     }
 
@@ -636,6 +651,241 @@ impl BillingPricingControl for ControllerPricingControl {
     }
 }
 
+/// P2-5 authenticity/compliance bridge: persists the durable store, rolls
+/// memory back on a failed write, replays eligibility spans into the ledger
+/// and synchronizes the gateway authorization set and domain blocklist.
+pub struct ControllerAuthenticityControl {
+    store: Arc<EdgeAuthenticityStore>,
+    ledger: Arc<Ledger>,
+    registry: Arc<InstanceRegistry>,
+    path: PathBuf,
+    persist_lock: Mutex<()>,
+}
+
+impl ControllerAuthenticityControl {
+    pub fn new(
+        store: Arc<EdgeAuthenticityStore>,
+        ledger: Arc<Ledger>,
+        registry: Arc<InstanceRegistry>,
+        path: PathBuf,
+    ) -> Self {
+        Self {
+            store,
+            ledger,
+            registry,
+            path,
+            persist_lock: Mutex::new(()),
+        }
+    }
+
+    fn lock_persist(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.persist_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Load the persisted authenticity snapshot. Missing file is a fresh
+    /// deployment (config-seeded policy); corrupt/unsupported files fail
+    /// closed.
+    pub fn load_from_disk(&self) -> Result<bool, String> {
+        let bytes = match fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(format!(
+                    "cannot read authenticity file {}: {e}",
+                    self.path.display()
+                ))
+            }
+        };
+        let snapshot: AuthenticitySnapshot = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("invalid authenticity file {}: {e}", self.path.display()))?;
+        self.store
+            .restore(snapshot)
+            .map_err(|e| format!("invalid authenticity snapshot: {e}"))?;
+        Ok(true)
+    }
+
+    /// Atomically rewrite the authenticity snapshot (0700 dir, 0600 file, fsync).
+    pub fn persist(&self) -> Result<(), String> {
+        let snapshot = self.store.snapshot();
+        let body = serde_json::to_vec_pretty(&snapshot)
+            .map_err(|e| format!("authenticity serialization failed: {e}"))?;
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create authenticity directory: {e}"))?;
+                restrict_mode(parent, 0o700);
+            }
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        let mut options = OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
+            .map_err(|e| format!("authenticity file open failed: {e}"))?;
+        file.write_all(&body)
+            .map_err(|e| format!("authenticity write failed: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("authenticity fsync failed: {e}"))?;
+        drop(file);
+        fs::rename(&tmp, &self.path).map_err(|e| format!("authenticity rename failed: {e}"))?;
+        restrict_mode(&self.path, 0o600);
+        if let Some(dir) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(d) = fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    }
+
+    /// Replay ineligible intervals into the ledger and push the dispatchable
+    /// edge set / domain blocklist into the in-process gateway.
+    pub fn sync_all(&self) {
+        sync_gateway_authorization(&self.registry, &self.store);
+        let mut edges: BTreeSet<String> = self
+            .registry
+            .ownership()
+            .list()
+            .into_iter()
+            .map(|record| record.edge_id)
+            .collect();
+        for view in self.store.records() {
+            edges.insert(view.edge_id);
+        }
+        for edge_id in edges {
+            let spans = self.store.ineligible_spans(&edge_id);
+            self.ledger.set_edge_ineligible_spans(&edge_id, spans);
+        }
+    }
+
+    fn commit<T>(
+        &self,
+        before: AuthenticitySnapshot,
+        result: Result<T, AuthenticityError>,
+    ) -> Result<T, AuthenticityControlError> {
+        let value = result.map_err(AuthenticityControlError::from)?;
+        if let Err(e) = self.persist() {
+            let _ = self.store.restore(before);
+            self.sync_all();
+            return Err(AuthenticityControlError::Storage(e));
+        }
+        self.sync_all();
+        Ok(value)
+    }
+}
+
+impl BillingEdgeAuthenticity for ControllerAuthenticityControl {
+    fn policy(&self) -> AuthenticityPolicy {
+        self.store.policy()
+    }
+
+    fn record(&self, edge_id: &str) -> Option<EdgeEligibilityView> {
+        self.store.record(edge_id)
+    }
+
+    fn records(&self) -> Vec<EdgeEligibilityView> {
+        self.store.records()
+    }
+
+    fn terms(&self, edge_id: &str) -> Option<TermsAcceptance> {
+        self.store.terms(edge_id)
+    }
+
+    fn history(&self, edge_id: Option<&str>) -> Vec<EligibilityEvent> {
+        self.store.history(edge_id)
+    }
+
+    fn is_eligible(&self, edge_id: &str) -> bool {
+        self.store.is_eligible(edge_id)
+    }
+
+    fn report(
+        &self,
+        edge_id: &str,
+        egress_ip: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<EdgeEligibilityView, AuthenticityControlError> {
+        let _guard = self.lock_persist();
+        let before = self.store.snapshot();
+        let result = self.store.report(edge_id, egress_ip, actor, ts_ms);
+        self.commit(before, result)
+    }
+
+    fn review(
+        &self,
+        edge_id: &str,
+        decision: EligibilityStatus,
+        reason: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<EdgeEligibilityView, AuthenticityControlError> {
+        let _guard = self.lock_persist();
+        let before = self.store.snapshot();
+        let result = self.store.review(edge_id, decision, reason, actor, ts_ms);
+        self.commit(before, result)
+    }
+
+    fn accept_terms(
+        &self,
+        edge_id: &str,
+        version: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<TermsAcceptance, AuthenticityControlError> {
+        let _guard = self.lock_persist();
+        let before = self.store.snapshot();
+        let result = self.store.accept_terms(edge_id, version, actor, ts_ms);
+        self.commit(before, result)
+    }
+
+    fn revoke_terms(
+        &self,
+        edge_id: &str,
+        reason: &str,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<TermsAcceptance, AuthenticityControlError> {
+        let _guard = self.lock_persist();
+        let before = self.store.snapshot();
+        let result = self.store.revoke_terms(edge_id, actor, reason, ts_ms);
+        self.commit(before, result)
+    }
+
+    fn set_policy(
+        &self,
+        policy: &AuthenticityPolicy,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<AuthenticityPolicy, AuthenticityControlError> {
+        let _guard = self.lock_persist();
+        let before = self.store.snapshot();
+        let result = self.store.set_policy(policy.clone(), actor, ts_ms);
+        self.commit(before, result)
+    }
+}
+
+fn load_network_directory(
+    cfg: &crate::config::AuthenticityConfig,
+) -> Result<Arc<dyn IpClassifier>, String> {
+    match &cfg.network_table_file {
+        Some(path) => {
+            let bytes = fs::read(path)
+                .map_err(|e| format!("cannot read network table {}: {e}", path.display()))?;
+            let directory = NetworkDirectory::from_json(&bytes)
+                .map_err(|e| format!("invalid network table {}: {e}", path.display()))?;
+            Ok(Arc::new(directory))
+        }
+        None => Ok(Arc::new(NetworkDirectory::default())),
+    }
+}
+
 fn restrict_mode(path: &Path, mode: u32) {
     #[cfg(unix)]
     {
@@ -699,6 +949,22 @@ pub fn build(
         )
         .map_err(|e| format!("billing WAL open failed: {e}"))?,
     );
+    // P2-5: restore the durable authenticity/compliance store before edge
+    // eligibility is consulted; the same store gates dispatch and credit.
+    let classifier = load_network_directory(&cfg.authenticity)?;
+    let authenticity_store = Arc::new(
+        EdgeAuthenticityStore::new(classifier, cfg.authenticity.policy())
+            .map_err(|e| format!("billing authenticity policy invalid: {e}"))?,
+    );
+    let authenticity_control = Arc::new(ControllerAuthenticityControl::new(
+        Arc::clone(&authenticity_store),
+        Arc::clone(&ledger),
+        Arc::clone(&state.registry),
+        cfg.authenticity_path(),
+    ));
+    authenticity_control
+        .load_from_disk()
+        .map_err(|e| format!("billing authenticity load failed: {e}"))?;
     // P2-2: the registry is authoritative for edge ownership. Restore the
     // durable history first, then seed legacy static config only for edges
     // that have no persisted record yet.
@@ -706,6 +972,7 @@ pub fn build(
         Arc::clone(&state.registry),
         Arc::clone(&ledger),
         cfg.ownership_path(),
+        Arc::clone(&authenticity_store),
     ));
     ownership
         .load_from_disk()
@@ -741,10 +1008,12 @@ pub fn build(
             ledger.link_edge(edge_id, &record.owner_id);
         }
     }
-    // P2-2: unconfigured/revoked edges must not be dispatchable in the
-    // in-process gateway either. Remote gateways poll the same set over the
-    // ingest authorization endpoint.
-    sync_gateway_authorization(&state.registry);
+    // P2-2/P2-5: unconfigured, revoked or ineligible edges must not be
+    // dispatchable in the in-process gateway either, and the domain
+    // blocklist must be installed. Remote gateways poll the same facts over
+    // the ingest authorization endpoint. Also replay eligibility spans typed
+    // from the persisted compliance history into the ledger.
+    authenticity_control.sync_all();
     // Initial grants are idempotent across restarts: WAL replay already
     // restored the account's entries, so skip accounts that are not new.
     for grant in &cfg.grants {
@@ -770,14 +1039,18 @@ pub fn build(
     let ownership_api: Arc<dyn BillingEdgeOwnership> = Arc::clone(&ownership) as _;
     let risk_api: Arc<dyn BillingRiskControl> = Arc::clone(&risk_control) as _;
     let pricing_api: Arc<dyn BillingPricingControl> = Arc::clone(&pricing_control) as _;
+    let authenticity_api: Arc<dyn BillingEdgeAuthenticity> = Arc::clone(&authenticity_control) as _;
+    let audit_api: Arc<dyn BillingAudit> =
+        Arc::new(ControllerBillingAudit(Arc::clone(&state.audit)));
     let api_state = BillingApiState {
         ledger: Arc::clone(&ledger),
         auth: Arc::new(ControllerBillingAuth(Arc::clone(&state.auth))),
-        audit: Arc::new(ControllerBillingAudit(Arc::clone(&state.audit))),
+        audit: Arc::clone(&audit_api),
         audit_source: Arc::new(KernelAuditSource { fetcher }),
         ownership: Arc::clone(&ownership_api),
         risk: Arc::clone(&risk_api),
         pricing: Arc::clone(&pricing_api),
+        authenticity: Arc::clone(&authenticity_api),
     };
     // P2-1: gateway ingest is mounted only with a dedicated token. The token
     // lives in its own AuthStore so it is disjoint from RBAC principals.
@@ -801,6 +1074,8 @@ pub fn build(
                 ledger: Arc::clone(&ledger),
                 auth: Arc::new(ControllerBillingIngestAuth(Arc::new(ingest_auth))),
                 ownership: Arc::clone(&ownership_api),
+                authenticity: Arc::clone(&authenticity_api),
+                audit: Arc::clone(&audit_api),
             }))
         }
         None => None,
@@ -809,7 +1084,8 @@ pub fn build(
         wal = %wal.display(),
         identities = %cfg.identities_path().display(),
         rates = %cfg.rates_path().display(),
-        "billing ledger, risk controls and rate table ready"
+        authenticity = %cfg.authenticity_path().display(),
+        "billing ledger, risk controls, rate table and authenticity store ready"
     );
     Ok(Some(BillingRuntime {
         ledger,
