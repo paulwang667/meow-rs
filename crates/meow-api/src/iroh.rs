@@ -414,6 +414,14 @@ fn alert_kind_json(kind: &meow_iroh::AlertKind) -> serde_json::Value {
             "source": source,
             "ban_secs": ban_secs
         }),
+        BillingBackpressure { trace_id } => serde_json::json!({
+            "kind": "billing_backpressure",
+            "trace_id": trace_id
+        }),
+        BillingUnavailable { trace_id } => serde_json::json!({
+            "kind": "billing_unavailable",
+            "trace_id": trace_id
+        }),
     }
 }
 

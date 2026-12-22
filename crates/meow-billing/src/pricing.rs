@@ -15,8 +15,9 @@ pub const MIN_BILLABLE_BYTES: u64 = 4096;
 pub const DEFAULT_RESERVE_MIB: u64 = 16;
 /// Reservations without a matching finalize are released after this TTL.
 pub const RESERVATION_TTL_MS: u64 = 300_000;
-/// `DialOutcome::Established.as_str()` is the only billable outcome.
-pub const BILLABLE_OUTCOME: &str = "established";
+/// Shared workspace contract constants: `DialOutcome::Established.as_str()`
+/// is the only billable outcome, and the default hold is 160 points.
+pub use meow_common::{BILLABLE_OUTCOME, DEFAULT_RESERVE_POINTS};
 
 /// Convert bytes to integer points, rounded down, saturating at `i64::MAX`.
 pub fn points(bytes: u64, points_per_mib: u128) -> i64 {
@@ -33,7 +34,11 @@ pub fn points_from_mib(mib: u64, points_per_mib: u128) -> i64 {
 }
 
 pub fn default_reserve_points() -> i64 {
-    points_from_mib(DEFAULT_RESERVE_MIB, R_CONSUMER)
+    debug_assert_eq!(
+        points_from_mib(DEFAULT_RESERVE_MIB, R_CONSUMER),
+        DEFAULT_RESERVE_POINTS
+    );
+    DEFAULT_RESERVE_POINTS
 }
 
 /// `(debit, credit, platform_fee)` with `debit == credit + platform_fee`.

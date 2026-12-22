@@ -5,24 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Gateway-side immutable fact for one completed tunnel. `trace_id` is the
-/// idempotency key shared with `AuditEvent` (I2).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BillingEvent {
-    pub trace_id: String,
-    pub start_ts_ms: u64,
-    pub end_ts_ms: u64,
-    /// `cred_<8hex>` derived from the credential username; no plaintext.
-    pub credential_hash: String,
-    /// Edge EndpointId in lowercase hex.
-    pub edge_id: String,
-    /// `DialOutcome::as_str()` value; only `"established"` can bill.
-    pub outcome: String,
-    pub bytes_out: u64,
-    pub bytes_in: u64,
-    pub billable_bytes: u64,
-}
+pub use meow_common::{BillingError, BillingEvent};
 
 /// One immutable ledger entry. A batch of entries is written atomically in a
 /// single WAL frame (spec §6.3).
@@ -126,24 +109,4 @@ pub struct ReconcileDiff {
     pub extra: Vec<String>,
     /// Events whose settled byte count differs from the audit record.
     pub bytes_mismatch: Vec<(String, u64, u64)>,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum BillingError {
-    #[error("storage error: {0}")]
-    Storage(String),
-    #[error("account {0} is suspended")]
-    Suspended(String),
-    #[error("insufficient points for reservation")]
-    InsufficientPoints,
-    #[error("duplicate billing event {0}")]
-    Duplicate(String),
-    #[error("reservation {0} does not exist or was already settled")]
-    MissingReservation(String),
-    #[error("reservation conflict for {0}")]
-    ReservationConflict(String),
-    #[error("invalid amount: {0}")]
-    InvalidAmount(String),
-    #[error("ledger invariant violated: {0}")]
-    Invariant(String),
 }

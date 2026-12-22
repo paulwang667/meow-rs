@@ -22,14 +22,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::adapter::IrohAdapter;
+use crate::billing::{BillingConn, BillingContext, ReservationGuard};
 use crate::breaker::{BreakerConfig, BreakerInfo, EdgeBreaker};
+use crate::observability::{Alert, AlertKind};
 use crate::sticky::{StickyBindingInfo, StickyStore};
 use crate::targeting::{self, Targeting};
 use async_trait::async_trait;
 use iroh::EndpointId;
 use meow_common::{
-    AdapterType, DelayHistory, GroupDisplay, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn,
-    ProxyHealth, ProxyPacketConn, Result, TrafficFlow,
+    AdapterType, BillingError, BillingSink, DelayHistory, GroupDisplay, MeowError, Metadata, Proxy,
+    ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result, TrafficFlow,
+    DEFAULT_RESERVE_POINTS,
 };
 use smol_str::SmolStr;
 
@@ -257,6 +260,10 @@ impl ResidentialPoolGroup {
     /// `error` carries only an error class, never a token/payload. The caller
     /// attaches the returned flow to a successful conn via
     /// [`ProxyConn::set_traffic_flow`]; failed dials simply drop it (bytes=0).
+    ///
+    /// `trace_id` is generated once at the start of `dial_tcp` so quota,
+    /// reservation, audit, alerts and the eventual `BillingEvent` all share
+    /// the same idempotency key (P1 §6.1).
     fn audit(
         &self,
         targeting: &Targeting,
@@ -264,6 +271,7 @@ impl ResidentialPoolGroup {
         edge: Option<EndpointId>,
         outcome: crate::observability::DialOutcome,
         error: Option<String>,
+        trace_id: &str,
     ) -> Arc<TrafficFlow> {
         let obs = crate::observability::observability();
         let credential = if targeting.credential.is_empty() {
@@ -274,17 +282,14 @@ impl ResidentialPoolGroup {
         obs.meter(&credential)
             .requests
             .fetch_add(1, Ordering::Relaxed);
-        // OBS-01/08: one process-unique trace id per dial, shared by the audit
-        // record and any alert this dial raises so they can be correlated.
-        let trace_id = crate::observability::new_trace_id();
         // OBS-04: a sticky-bound edge failing to dial is operator-visible,
         // whether strict mode pinned it or availability-first cleared it.
         if outcome == crate::observability::DialOutcome::StickyFailClosed {
             if let Some(edge) = edge {
-                obs.emit(crate::observability::Alert {
+                obs.emit(Alert {
                     ts_ms: crate::observability::observability_now_ms(),
-                    trace_id: Some(trace_id.clone()),
-                    kind: crate::observability::AlertKind::StickyFailClosed {
+                    trace_id: Some(trace_id.to_owned()),
+                    kind: AlertKind::StickyFailClosed {
                         edge,
                         credential: credential.clone(),
                     },
@@ -296,7 +301,7 @@ impl ResidentialPoolGroup {
         let flow = Arc::new(TrafficFlow::default());
         obs.record_audit(crate::observability::AuditEvent {
             ts_ms: crate::observability::observability_now_ms(),
-            trace_id,
+            trace_id: trace_id.to_owned(),
             credential,
             session: targeting.session.as_ref().map(ToString::to_string),
             target: format!("{}:{}", metadata.host, metadata.dst_port),
@@ -306,6 +311,79 @@ impl ResidentialPoolGroup {
             flow: Arc::clone(&flow),
         });
         flow
+    }
+
+    /// Refuse a dial after a billing authorization failure, recording the
+    /// same `QuotaExceeded` audit/alert category as OBS-02.
+    fn reject_billing(
+        &self,
+        targeting: &Targeting,
+        metadata: &Metadata,
+        quota_credential: &str,
+        trace_id: &str,
+        reason: &str,
+    ) -> MeowError {
+        let obs = crate::observability::observability();
+        self.audit(
+            targeting,
+            metadata,
+            None,
+            crate::observability::DialOutcome::QuotaExceeded,
+            Some(reason.to_owned()),
+            trace_id,
+        );
+        obs.emit(Alert {
+            ts_ms: crate::observability::observability_now_ms(),
+            trace_id: Some(trace_id.to_owned()),
+            kind: AlertKind::QuotaExceeded {
+                credential: quota_credential.to_owned(),
+                used: 0,
+                limit: 0,
+            },
+        });
+        MeowError::Proxy(format!("residential-pool '{}': {reason}", self.config.name))
+    }
+
+    /// Stamp metering/audit hooks and wrap the conn in [`BillingConn`] when a
+    /// reservation was successfully frozen for this dial.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_dial(
+        &self,
+        mut conn: Box<dyn ProxyConn>,
+        flow: Arc<TrafficFlow>,
+        targeting: &Targeting,
+        edge: EndpointId,
+        trace_id: &str,
+        start_ts_ms: u64,
+        credential_hash: &str,
+        sink: Option<Arc<dyn BillingSink>>,
+        reservation: &mut Option<ReservationGuard>,
+    ) -> Box<dyn ProxyConn> {
+        if !targeting.credential.is_empty() {
+            conn.set_credential(targeting.credential.as_str());
+        }
+        conn.set_traffic_flow(Arc::clone(&flow));
+        let Some(sink) = sink else {
+            return conn;
+        };
+        if reservation.is_none() {
+            // Billing was degraded on this dial; never emit an unbacked event.
+            return conn;
+        }
+        if let Some(guard) = reservation.as_mut() {
+            guard.disarm();
+        }
+        Box::new(BillingConn::new(
+            conn,
+            BillingContext {
+                trace_id: trace_id.to_owned(),
+                credential_hash: credential_hash.to_owned(),
+                edge_id: crate::billing::edge_id_hex(edge),
+                start_ts_ms,
+                flow,
+                sink,
+            },
+        ))
     }
 
     /// Validate at config-load time that every member carries tags when
@@ -342,6 +420,9 @@ impl ProxyAdapter for ResidentialPoolGroup {
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         let targeting = self.targeting_of(metadata);
+        // P1 §6.1: one trace id from quota → reserve → audit → settlement.
+        let trace_id = crate::observability::new_trace_id();
+        let start_ts_ms = crate::observability::observability_now_ms();
 
         // OBS-02: byte-quota gate before any edge is dialed. Warn-only by
         // default (alert + audit, dial proceeds); `enforce=true` refuses the
@@ -355,7 +436,6 @@ impl ProxyAdapter for ResidentialPoolGroup {
         };
         let decision = obs.check_quota(quota_credential);
         // OBS-08: a quota alert shares the trace id of its audit record.
-        let quota_trace = crate::observability::new_trace_id();
         if decision.exceeded {
             if !decision.allowed {
                 // enforce=true: refuse the dial. limit is guaranteed Some
@@ -363,7 +443,7 @@ impl ProxyAdapter for ResidentialPoolGroup {
                 let limit = decision.limit.unwrap_or(0);
                 obs.record_audit(crate::observability::AuditEvent {
                     ts_ms: crate::observability::observability_now_ms(),
-                    trace_id: quota_trace.clone(),
+                    trace_id: trace_id.clone(),
                     credential: quota_credential.to_owned(),
                     session: targeting.session.as_ref().map(ToString::to_string),
                     target: format!("{}:{}", metadata.host, metadata.dst_port),
@@ -372,10 +452,10 @@ impl ProxyAdapter for ResidentialPoolGroup {
                     error: Some(format!("quota {limit} exceeded (used {})", decision.used)),
                     flow: Arc::new(TrafficFlow::default()),
                 });
-                obs.emit(crate::observability::Alert {
+                obs.emit(Alert {
                     ts_ms: crate::observability::observability_now_ms(),
-                    trace_id: Some(quota_trace.clone()),
-                    kind: crate::observability::AlertKind::QuotaExceeded {
+                    trace_id: Some(trace_id.clone()),
+                    kind: AlertKind::QuotaExceeded {
                         credential: quota_credential.to_owned(),
                         used: decision.used,
                         limit,
@@ -388,10 +468,10 @@ impl ProxyAdapter for ResidentialPoolGroup {
             }
             // Warn-only: alert once per dial but keep the request flowing.
             if let Some(limit) = decision.limit {
-                obs.emit(crate::observability::Alert {
+                obs.emit(Alert {
                     ts_ms: crate::observability::observability_now_ms(),
-                    trace_id: Some(quota_trace.clone()),
-                    kind: crate::observability::AlertKind::QuotaExceeded {
+                    trace_id: Some(trace_id.clone()),
+                    kind: AlertKind::QuotaExceeded {
                         credential: quota_credential.to_owned(),
                         used: decision.used,
                         limit,
@@ -399,6 +479,32 @@ impl ProxyAdapter for ResidentialPoolGroup {
                 });
             }
         }
+
+        // P1 §6.1: freeze the default point authorization before touching an
+        // edge. Suspended / insufficient points refuse the dial; any other
+        // sink failure degrades to unmetered forwarding with an alert (§7).
+        let credential_hash = crate::billing::credential_hash(quota_credential);
+        let active_sink = crate::observability::billing_sink();
+        let mut reservation = match &active_sink {
+            Some(sink) => match sink.reserve(&trace_id, &credential_hash, DEFAULT_RESERVE_POINTS) {
+                Ok(()) => Some(ReservationGuard::new(trace_id.clone(), Arc::clone(sink))),
+                Err(BillingError::InsufficientPoints | BillingError::Suspended(_)) => {
+                    let err = self.reject_billing(
+                        &targeting,
+                        metadata,
+                        quota_credential,
+                        &trace_id,
+                        &format!("billing authorization rejected for {credential_hash}"),
+                    );
+                    return Err(err);
+                }
+                Err(e) => {
+                    crate::billing::emit_billing_error(&trace_id, &e);
+                    None
+                }
+            },
+            None => None,
+        };
 
         // STICKY flows: a bound session must keep its exit IP. If the bound
         // edge exists but fails to dial, return the error — do NOT silently
@@ -414,10 +520,7 @@ impl ProxyAdapter for ResidentialPoolGroup {
                     .filter(|m| m.is_online());
                 if let Some(member) = member {
                     return match member.dial_tcp(metadata).await {
-                        Ok(mut conn) => {
-                            if !targeting.credential.is_empty() {
-                                conn.set_credential(targeting.credential.as_str());
-                            }
+                        Ok(conn) => {
                             self.breaker.record_success(&bound);
                             self.health().set_alive(true);
                             let flow = self.audit(
@@ -426,9 +529,19 @@ impl ProxyAdapter for ResidentialPoolGroup {
                                 Some(bound),
                                 crate::observability::DialOutcome::Established,
                                 None,
+                                &trace_id,
                             );
-                            conn.set_traffic_flow(flow);
-                            Ok(conn)
+                            Ok(self.finish_dial(
+                                conn,
+                                flow,
+                                &targeting,
+                                bound,
+                                &trace_id,
+                                start_ts_ms,
+                                &credential_hash,
+                                active_sink,
+                                &mut reservation,
+                            ))
                         }
                         Err(e) => {
                             self.breaker.record_failure(&bound);
@@ -443,6 +556,7 @@ impl ProxyAdapter for ResidentialPoolGroup {
                                 Some(bound),
                                 outcome,
                                 Some(e.to_string()),
+                                &trace_id,
                             );
                             // ROUTE-02: strict mode keeps the binding pinned
                             // to the failed edge. A later dial retries the
@@ -469,6 +583,7 @@ impl ProxyAdapter for ResidentialPoolGroup {
                         Some(bound),
                         crate::observability::DialOutcome::StickyFailClosed,
                         Some(err.to_string()),
+                        &trace_id,
                     );
                     return Err(err);
                 }
@@ -491,6 +606,7 @@ impl ProxyAdapter for ResidentialPoolGroup {
                     None,
                     crate::observability::DialOutcome::NoCandidate,
                     Some(e.to_string()),
+                    &trace_id,
                 );
                 return Err(e);
             }
@@ -509,10 +625,7 @@ impl ProxyAdapter for ResidentialPoolGroup {
                 continue;
             }
             match member.dial_tcp(metadata).await {
-                Ok(mut conn) => {
-                    if !targeting.credential.is_empty() {
-                        conn.set_credential(targeting.credential.as_str());
-                    }
+                Ok(conn) => {
                     self.breaker.record_success(&id);
                     self.health().set_alive(true);
                     let flow = self.audit(
@@ -521,9 +634,19 @@ impl ProxyAdapter for ResidentialPoolGroup {
                         Some(id),
                         crate::observability::DialOutcome::Established,
                         None,
+                        &trace_id,
                     );
-                    conn.set_traffic_flow(flow);
-                    return Ok(conn);
+                    return Ok(self.finish_dial(
+                        conn,
+                        flow,
+                        &targeting,
+                        id,
+                        &trace_id,
+                        start_ts_ms,
+                        &credential_hash,
+                        active_sink,
+                        &mut reservation,
+                    ));
                 }
                 Err(e) => {
                     tracing::debug!(
@@ -551,6 +674,7 @@ impl ProxyAdapter for ResidentialPoolGroup {
             None,
             crate::observability::DialOutcome::Failed,
             Some(err.to_string()),
+            &trace_id,
         );
         Err(err)
     }

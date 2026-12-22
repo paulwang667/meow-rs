@@ -352,6 +352,7 @@ proptest = "1"
 # default-features = false on feature-gated crates so each consumer controls
 # which optional protocols/listeners are compiled (M2.E feature-flag infra).
 meow-common = { path = "crates/meow-common", version = "0.30.0" }
+meow-billing = { path = "crates/meow-billing", version = "0.30.0" }
 meow-trie = { path = "crates/meow-trie", version = "0.30.0" }
 # Vendored anytls fork (lib name `anytls_rs`); optional, pulled in only by
 # meow-proxy's `anytls` feature.

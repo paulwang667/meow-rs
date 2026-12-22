@@ -27,6 +27,7 @@ pub mod atomic;
 pub mod auth;
 pub mod auth_hardening;
 pub mod backoff;
+pub mod billing;
 pub mod chain_health;
 pub mod conn;
 pub mod conn_notes;
@@ -69,6 +70,9 @@ pub use auth_hardening::{
     hash_password_argon2id, AuthHardening, FailureLimiter, HardenedCredentials, SourceAllowList,
 };
 pub use backoff::ErrorBackoff;
+pub use billing::{
+    BillingError, BillingEvent, BillingSink, BILLABLE_OUTCOME, DEFAULT_RESERVE_POINTS,
+};
 pub use chain_health::{
     failure_reason, Blame, CarrierChange, ChainHealth, ChainTarget, ChainVerdict,
     CLOSED_BEFORE_REPLY,

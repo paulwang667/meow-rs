@@ -15,6 +15,7 @@
 
 pub mod acl;
 pub mod adapter;
+pub mod billing;
 pub mod breaker;
 pub mod compliance;
 pub mod conn;
@@ -32,6 +33,10 @@ pub use adapter::{
     adapter_by_name, all_adapters, register_adapter, shared_adapter, IrohAdapter,
     IrohAdapterConfig, SharedAdapter,
 };
+pub use billing::{
+    credential_hash, edge_id_hex, BillingConn, BillingContext, ChannelBillingSink,
+    BILLING_CHANNEL_CAPACITY,
+};
 pub use breaker::{BreakerConfig, BreakerInfo, BreakerPhase, EdgeBreaker};
 pub use compliance::{redact_url_userinfo, scan_plaintext_secret, ConsentGate};
 pub use conn::IrohStreamConn;
@@ -42,9 +47,9 @@ pub use gateway::{
     EdgeAdmission, EdgeInfo, IrohGateway, SecretKeyBytes, TokenHash, GATEWAY_KEY_ENV,
 };
 pub use observability::{
-    emit_auth_banned, mask_ip, new_trace_id, observability, observability_now_ms, Alert, AlertKind,
-    AuditEvent, AuditView, DialOutcome, EgressObservation, MeterCounters, MeterInfo, Observability,
-    QuotaConfig, QuotaDecision, RelayPolicy,
+    billing_sink, emit_auth_banned, mask_ip, new_trace_id, observability, observability_now_ms,
+    set_billing_sink, Alert, AlertKind, AuditEvent, AuditView, DialOutcome, EgressObservation,
+    MeterCounters, MeterInfo, Observability, QuotaConfig, QuotaDecision, RelayPolicy,
 };
 pub use pool::{PoolBreakerInfo, PoolConfig, PoolStickyInfo, ResidentialPoolGroup};
 pub use relay::{parse_relay_urls, relay_mode, relay_urls_from_env, RELAY_URLS_ENV};

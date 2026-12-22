@@ -3252,6 +3252,7 @@ name = "meow-billing"
 version = "0.30.0"
 dependencies = [
  "crc32fast",
+ "meow-common",
  "parking_lot",
  "proptest",
  "serde",
@@ -3444,6 +3445,7 @@ dependencies = [
  "hex",
  "iroh",
  "iroh-relay",
+ "meow-billing",
  "meow-common",
  "parking_lot",
  "rand 0.9.5",

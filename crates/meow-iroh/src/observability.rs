@@ -20,7 +20,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use crate::sticky::StickyStore;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use meow_common::TrafficFlow;
+use meow_common::{BillingSink, TrafficFlow};
 
 use dashmap::DashMap;
 use iroh::EndpointId;
@@ -218,6 +218,12 @@ pub enum AlertKind {
     /// A source IP was temporarily banned after too many auth failures
     /// (OBS-04). `source` is already masked by the emitter.
     AuthBanned { source: String, ban_secs: u64 },
+    /// Billing settlement queue is full; the event was dropped rather than
+    /// blocking the data path (P1 §7: under-bill, never stall traffic).
+    BillingBackpressure { trace_id: String },
+    /// Billing sink failed on reserve/finalize/release; traffic proceeds
+    /// without charging when safe to do so.
+    BillingUnavailable { trace_id: String },
 }
 
 impl AlertKind {
@@ -232,6 +238,8 @@ impl AlertKind {
             Self::StickyFailClosed { .. } => "sticky_fail_closed",
             Self::QuotaExceeded { .. } => "quota_exceeded",
             Self::AuthBanned { .. } => "auth_banned",
+            Self::BillingBackpressure { .. } => "billing_backpressure",
+            Self::BillingUnavailable { .. } => "billing_unavailable",
         }
     }
 }
@@ -811,6 +819,24 @@ static OBSERVABILITY: OnceLock<Arc<Observability>> = OnceLock::new();
 /// Process-global observability recorder. Always available (no config needed).
 pub fn observability() -> &'static Arc<Observability> {
     OBSERVABILITY.get_or_init(|| Arc::new(Observability::default()))
+}
+
+// ─── Injected billing sink ─────────────────────────────────────────────────
+
+static BILLING_SINK: OnceLock<parking_lot::RwLock<Option<Arc<dyn BillingSink>>>> = OnceLock::new();
+
+/// Install (or remove with `None`) the process-wide billing sink used by the
+/// residential pool. Startup wiring injects a channel-backed `Ledger` sink;
+/// when absent, the data plane runs unmetered and never blocks on billing.
+pub fn set_billing_sink(sink: Option<Arc<dyn BillingSink>>) {
+    *BILLING_SINK
+        .get_or_init(|| parking_lot::RwLock::new(None))
+        .write() = sink;
+}
+
+/// Current billing sink, if billing is enabled.
+pub fn billing_sink() -> Option<Arc<dyn BillingSink>> {
+    BILLING_SINK.get().and_then(|lock| lock.read().clone())
 }
 
 #[cfg(test)]

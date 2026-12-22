@@ -7,6 +7,7 @@
 pub mod ledger;
 pub mod model;
 pub mod pricing;
+pub mod sink;
 pub mod wal;
 
 pub use ledger::{consumer_account, provider_account, Ledger, LedgerCounters, PLATFORM_ACCOUNT};
