@@ -85,11 +85,19 @@ P2 要解决的是「把单机可信账本升级为可多实例运营的站内�
   - 测试：`meow-billing` `rates` 单测（默认卡复现 P1、整数系数与质量惩罚、tier/region/time/quality 报价、downlink、校验、CRUD 生效锁与快照往返）与 `tests/pricing.rs`（旧费率重算与 WAL 重启一致、仅生效后新事件用新卡、质量+地区+时段系数记录、tier+downlink 守恒、provider 溢价夹到 debit 守恒）及 `tests/api.rs` 费率 CRUD/RBAC/审计/锁定/指标；`tests/risk.rs` 旧 WAL 默认费率字段；`meow-controller` 新增 `e2e_pricing.rs` 覆盖 CRUD/RBAC/审计/生效锁、重启持久化 0600 与按新卡结算。
   - 剩余：生产 OBS 管道需以 operator token 将各 edge 的成功率/延迟/relay 比例/掉线率经 `PUT /api/v1/billing/pricing/quality/{edge}` 推送（账本不主动抓取内核指标）；tier 分配与地区标签由 admin 经对应 API 维护并留审计。
 
-### P2-5 住宅 IP 真实性校验与合规收口
+### P2-5 住宅 IP 真实性校验与合规收口 — 已完成（2026-12-22）
 
 - 依赖：P2-2、OBS-03/06。
 - 内容：edge 注册/心跳上报出口 IP 的 ASN 与类型（可插拔查询 trait，不在转发路径做外部实时查询），拒绝机房 ASN、代理/VPN 与一 IP 多 edge 重复出口；不合规标记 `ineligible` 不派单/不计供给分，提供人工复核；补齐用途条款、目标域名黑名单与可撤销授权。
 - 验收：数据中心 IP 与重复出口被拒；误判可人工恢复；判定与恢复过程有脱敏审计。
+- 落地记录：
+  - 存储与离线分类（`meow-billing::authenticity`）：`IpClassifier` trait + `NetworkDirectory`（最长前缀匹配 CIDR 表，文件格式 `{"version":1,"entries":[{"prefix","asn","kind"}]}`，`NETWORK_TABLE_VERSION=1`，`from_json` 校验版本/前缀/ASN 0；未命中前缀归类 `Unknown`，fail-closed）；`NetworkKind::{Residential,Business,Datacenter,ProxyVpn,Unknown}`，`deny_reason()` 拒绝 `DatacenterAsn`/`ProxyVpn`/`UnclassifiedNetwork`；`IneligibilityReason::{TermsNotAccepted,DatacenterAsn,ProxyVpn,UnclassifiedNetwork,DuplicateEgress,ManualHold}`、`EligibilityStatus::{Eligible,Ineligible}`；`AuthenticityPolicy { require_verification(默认 true), terms_version(默认 residential-use-v1), blocked_domains }` 归一化（小写、去尾点、DNS label 校验、上限 4096，拒绝 scheme/path/通配符），`host_matches_blocklist` 精确或后缀对齐子域匹配。`EdgeAuthenticityStore`：`report` 解析 IP+分类并做同 IP 多 edge 重复检测（同 IP 的 edge 全部 `duplicate_egress`，任一方移走即恢复），`review` 记录仅对当前 IP 生效的人工覆盖（`eligible` 清空原因恢复、`ineligible` 置 `manual_hold`，IP 变更自动清除），`accept_terms/revoke_terms` 版本化（版本必须等于当前 policy，revoke 清覆盖并需 admin），`set_policy` 归一化并传播（`terms_version` 变化使旧接受失效并清 eligible 覆盖）；所有状态/原因变化与操作追加脱敏 `EligibilityEvent`（`report|reevaluate|review|terms_accept|terms_revoke|policy_update`，IP 仅 `/24` 或 `/64` 掩码）；`ineligible_spans` 由追加历史推导半开不可用区间（严格模式无历史 edge 为 `[0,∞)`）；`AuthenticitySnapshot` 持久化并逐项校验（版本、edge_id、规范 IP、状态与原因/人工覆盖一致性、history `seq` 递增与 `next_seq`）。
+  - 账本（`ledger.rs`）：`State.edge_ineligible` + `Ledger::set_edge_ineligible_spans` / `edge_eligible_at`（controller 从持久历史重放）；`finalize` 在归属与同主体判定后增加 `event.start_ts_ms` 时点的资格检查，不可用时只追加 `Reservation|Release`，释放原因 `compliance:ineligible`（优先级低于 `risk:same_subject`、高于无原因），不产生任何 `Capture`/`Credit`/`PlatformFee`；`LedgerCounters.compliance_rejected` 与 Prometheus `meow_billing_compliance_rejections` 统计合规释放。
+  - API 与审计（`api.rs`）：`BillingEdgeAuthenticity` trait + `AuthenticityControlError`（`400 invalid_compliance_request` / `404 compliance_not_found` / `500 compliance_storage_error`）。RBAC：`GET /api/v1/billing/compliance/policy`（viewer）、`PUT .../policy`（admin，归一化）、`GET .../edges` 与 `GET .../edges/{edge_id}`（viewer，返回 `{edge,terms,history}` 且三者皆无 404）、`POST .../edges/{edge_id}/terms`（operator，body `{"version"}` 必须为当前版本）、`POST .../terms/revoke`（admin，必填 reason，返回 `{"revoked": version}`）、`POST .../review`（admin，`eligible|ineligible` + reason）。ingest：`GET /api/v1/billing/ingest/edges/authorized` 过滤 `is_eligible` 并下发 `require_verification`、`terms_version`、`blocked_domains`；新增 `POST /api/v1/billing/ingest/edges/{edge_id}/egress`（专用 ingest token，body `{"egress_ip"}` → `{"edge": view}`，审计 actor `gateway-ingest`）。审计动作 `billing.compliance.{policy.set,terms.accept,terms.revoke,eligibility.review,egress.report}` 覆盖成功、403、校验失败与 404，diff 只含掩码 IP/ASN/网络类型/状态与原因，原始 IP 不外泄。错误响应、历史与审计均无原始出口 IP。
+  - 数据面（`meow-iroh`）：`compliance` 进程级黑名单（`set_blocked_domains(Option<HashSet<String>>)`、`blocked_domains_enabled`、`is_target_blocked`，精确/子域匹配，大小写与尾点归一）；`RemoteBillingSink` 授权轮询解析响应 `blocked_domains` 并安装（未返回时保持现状）；`ResidentialPoolGroup::dial_tcp` 在生成 `trace_id` 后、quota/reserve 之前拦截黑名单目标：写 `DialOutcome::Blocked` 审计并返回 `MeowError::Proxy`，不冻结积分。
+  - Controller：`billing.authenticity`（`require_verification` 默认 true、`terms_version`、`blocked_domains`、`network_table_file`；配置校验错误前缀 `billing.authenticity:`）与 `billing.authenticity_file`（默认 `wal_dir/authenticity.json`，0700 目录/0600 文件/临时文件+fsync+rename+父目录 fsync；缺失视为首次部署使用配置种子，损坏或版本不符 fail-closed；写失败 `restore` 回滚）。`ControllerAuthenticityControl` 每次写入持久化后调用 `sync_all`：同步进程内网关授权集与黑名单、把 `ineligible_spans` 重放至账本；`build()` 在打开账本前加载网络表与快照、seed 归属后先同步再对外服务；旧部署可设 `require_verification: false` 保持 P1 行为。
+  - 测试：`meow-billing` `authenticity` 单测（最长前缀与 unknown、机房/代理/重复出口拒绝、人工恢复与被审 edge 隔离、条款版本/必需/可撤销及撤销压过人工恢复、域名归一化与子域匹配、未验证 edge 与 spans 迁移、快照校验与往返）与 `tests/authenticity.rs`（不可用区间释放不计分、恢复后结算）及 `tests/api.rs` 合规 API/ingest egress/角色/审计/掩码/指标；`meow-iroh` `compliance`/`pool` 黑名单单测与 `remote_authorization.rs` 远端黑名单同步、`pool.rs` 黑名单目标在计费前拒绝；`meow-controller` 新增 `e2e_authenticity.rs` 覆盖严格模式未验证不派单、机房/代理/重复出口拒绝、条款与策略生命周期、人工恢复/暂停、黑名单同步、脱敏审计、违规事件释放与指标、重启持久化 0600/重放 spans，以及非法配置/网络表/快照 fail-closed。
+  - 剩余：网关侧目前只同步授权集与黑名单，出口 IP 需由外部心跳/运维按授权 edge 周期调用 egress ingest API 上报（controller 已提供接口与全链路验证）；离线 `networks.json` 需运维按 ASN/BGP 数据生成并随 IP 段变化更新。
 
 ### P2-6 运营化：定时对账、报表与可观测
 
@@ -178,7 +186,14 @@ P2-4（2026-12-22）：
 17. [x] `feat(controller): persist rate table and wire differentiated pricing` — rates 持久化、controller 装配与 e2e。
 18. [x] `docs(billing): document P2-4 differentiated pricing deployment` — 示例配置、签发脚本、清单、README 与进度勾选。
 
-后续 P2-5~P2-6 在各自启动时补对应设计章节并更新本表进度。
+P2-5（2026-12-22）：
+
+19. [x] `feat(billing): add edge authenticity store, compliance ledger gates and audit APIs` — 离线网络分类、资格/条款/策略存储、账本合规释放与合规 API/审计。
+20. [x] `feat(iroh): enforce compliance blocklist and sync authenticity feed` — 网关黑名单同步、拨号前拦截与远程/数据面测试。
+21. [x] `feat(controller): persist authenticity policy and gate dispatch on edge eligibility` — authenticity 持久化、controller 装配、授权过滤与 e2e。
+22. [x] `docs(billing): document P2-5 authenticity and compliance deployment` — 示例配置、签发脚本、清单、README 与进度勾选。
+
+后续 P2-6 在启动时补对应设计章节并更新本表进度。
 
 ## 7. P2-3 技术落点
 
@@ -233,3 +248,33 @@ P2-4（2026-12-22）：
 ### 8.4 质量指标输入边界
 
 - 账本只在结算时读取 `RateTable` 中已写入的质量快照，不在转发或结算路径做任何外部查询。生产由 OBS 聚合器以 operator token 定期调 `PUT /api/v1/billing/pricing/quality/{edge_id}` 推送每条 edge 的成功率/延迟/relay 比例/掉线率；未推送的 edge 质量系数为 1.0x。tier 分配与地区标签由 admin 通过对应 API 维护并在审计中留痕。
+
+## 9. P2-5 技术落点
+
+### 9.1 离线网络分类与资格存储（`crates/meow-billing/src/authenticity.rs`）
+
+- `IpClassifier::classify(IpAddr) -> IpClassification { asn: Option<u32>, kind: NetworkKind }` 为唯一查询接口；`NetworkDirectory` 用最长前缀匹配的 IPv4/IPv6 CIDR 表实现，`from_json` 读取 `{"version":1,"entries":[{"prefix","asn","kind"}]}`，拒绝不支持的版本、非法前缀与 ASN 0；未命中归类 `Unknown`，缺失网络表同样是 fail-closed（全部 `unknown` → `unclassified_network`）。控制器/账本不在转发或结算热路径调用任何外部 ASN 查询。
+- `NetworkKind::{residential,business,datacenter,proxy_vpn,unknown}`，`deny_reason()` 对 `datacenter → DatacenterAsn`、`proxy_vpn → ProxyVpn`、`unknown → UnclassifiedNetwork`；`IneligibilityReason` 另含 `DuplicateEgress`、`TermsNotAccepted`、`ManualHold`（均为 snake_case）。
+- `AuthenticityPolicy { require_verification: bool (默认 true), terms_version: String (默认 residential-use-v1), blocked_domains: BTreeSet<String> }`；`normalize()` 小写化、去尾点、逐 label 校验 DNS 语法（拒绝 scheme/path/端口/通配符/首尾连字符），上限 4096；`validate()` 要求已归一化；`host_matches_blocklist(host, blocked)` 做精确或后缀对齐子域匹配。
+- `EdgeAuthenticityStore`：
+  - `report(edge, egress_ip, actor, ts)`：解析并规范化 IP、分类、更新记录（同 IP 保留人工覆盖，IP 变化清覆盖），对当前同 IP 全部 edge 以及旧 IP 残留的其它 edge 重新计算（重复检测），追加 `report`/`reevaluate` 历史事件。
+  - 自动判定顺序：有效人工覆盖优先（`eligible` → 恢复且原因为空；`ineligible` → `manual_hold`）；否则依次 `terms_not_accepted`（仅 `require_verification` 且无当前版本接受记录）→ 网络类型拒绝原因 → `duplicate_egress`（同一规范 IP 计数 >1）。
+  - `review(edge, decision, reason, actor, ts)`：仅作用于 edge 当前 IP 的人工覆盖，`eligible` 清空拒绝原因，`ineligible` 置 `manual_hold`；未知 edge 返回 `NotFound`。
+  - `accept_terms(edge, version, actor, ts)` 要求 `version == policy.terms_version`；`revoke_terms(edge, reason, actor, ts)` 删除接受记录、清除人工覆盖并重算（撤销压过人工恢复）。
+  - `set_policy(policy, actor, ts)`：归一化并替换；`terms_version` 变化时旧接受自动失效并清除状态为 `eligible` 的人工覆盖；对所有已有记录重算，对状态/原因发生变化的 edge 追加 `policy_update` 事件。
+  - `ineligible_spans(edge) -> Vec<(u64, Option<u64>)>`：从追加历史按 `seq` 重放半开不可用区间；`require_verification=true` 时无历史 edge 为 `[(0, None)]`，`permissive` 且无历史为空。
+  - 历史 `EligibilityEvent { seq, ts_ms, edge_id, actor, action, status, reasons, asn, network_kind, egress_ip: Option<String>, detail }`，`egress_ip` 只存掩码（IPv4 `/24`、IPv6 `/64`）；原始 IP 仅存在于内部 `EdgeEligibilityRecord`（用于重复检测与快照恢复）。
+  - `AuthenticitySnapshot { version: 1, policy, records, terms, history, next_seq }` 与 `restore` 严格校验（版本、policy、edge_id、规范 IP、`Eligible` 空原因/`Ineligible` 非空原因、override 与记录 IP 一致且 actor/reason 合法、无重复 edge、terms 版本与 actor、history `seq` 严格递增且 `next_seq > max seq`）；任何失败不改变当前状态。
+
+### 9.2 账本、API 与审计（`ledger.rs`、`api.rs`）
+
+- 账本：`LedgerCounters.compliance_rejected`、`State.edge_ineligible: HashMap<edge_id, Vec<EdgeIneligibleSpan>>`；`Ledger::set_edge_ineligible_spans` 过滤空区间并在空集合时移除 edge，`edge_eligible_at(edge, ts)` 按 `[from, until)` 判断。`finalize` 在归属/同主体之后计算 `edge_eligible = edge_eligible_at(edge, event.start_ts_ms)`，资格不足时走 `release_for_risk`：`reason = compliance:ineligible`（优先级：`risk:same_subject` > `compliance:ineligible` > None），只追加 `Reservation|Release` 分录，不写 `Capture/Credit/PlatformFee`，不记入 `settled`；WAL 重放重建区间与计数。Prometheus 新增 `meow_billing_compliance_rejections`。
+- `BillingEdgeAuthenticity` trait（`policy/record/records/terms/history/is_eligible/report/review/accept_terms/revoke_terms/set_policy`）注入 `BillingApiState` 与 `BillingIngestState`；`BillingIngestState` 同时注入 `BillingAudit` 供 gateway 动作审计；`AuthenticityControlError` 映射 `400 invalid_compliance_request`、`404 compliance_not_found`、`500 compliance_storage_error`。
+- RBAC 路由：`GET /api/v1/billing/compliance/policy`（viewer）；`PUT .../policy`（admin，归一化并返回生效策略）；`GET .../edges`、`GET .../edges/{edge_id}`（viewer，后者返回 `{edge, terms, history}`）；`POST .../edges/{edge_id}/terms`（operator，body `{"version"}`）；`POST .../terms/revoke`（admin，body `{"reason"}`）；`POST .../review`（admin，body `{"decision":"eligible"|"ineligible","reason"}`，非法 decision 为 400）。所有请求（成功/403/校验失败/404）写审计动作 `billing.compliance.{policy.set,terms.accept,terms.revoke,eligibility.review,egress.report}`；review diff 含 decision/reason/status/reasons/掩码 IP/ASN/网络类型。
+- ingest 路由：`GET /api/v1/billing/ingest/edges/authorized` 在 ownership active 基础上再过滤 `is_eligible`，响应增加 `blocked_domains`、`require_verification`、`terms_version`；新增 `POST /api/v1/billing/ingest/edges/{edge_id}/egress`（仅 ingest token；body `{"egress_ip"}`，审计 actor `gateway-ingest`，失败同样落审计）。响应中的 `edge` 为脱敏 `EdgeEligibilityView`（掩码 IP、ASN、网络类型、状态、原因、人工覆盖摘要，无原始 IP）。
+
+### 9.3 数据面、controller 与部署（`meow-iroh`、`meow-controller`）
+
+- `meow-iroh::compliance`：进程级 `blocked_domains`（`None` 关闭，`Some(set)` 启用；条目归一化）；`RemoteBillingSink` 授权轮询解析 `blocked_domains` 并安装，轮询失败保留上次集合；`ResidentialPoolGroup::dial_tcp` 在生成 `trace_id` 后、quota/reserve 前检查 `is_target_blocked(host)`，命中时写 `DialOutcome::Blocked` 审计并返回 `MeowError::Proxy`，不冻结积分。
+- Controller：`billing.authenticity`（`require_verification`、`terms_version`、`blocked_domains`、`network_table_file`）与 `billing.authenticity_file`（默认 `wal_dir/authenticity.json`）；`validate()` 归一化校验配置。`ControllerAuthenticityControl` 在 0700 目录/0600 文件下原子持久化（临时文件+fsync+rename+父目录 fsync），写失败 `restore` 回滚后返回 `Storage`；每次提交与启动时 `sync_all`：同步进程内网关授权集/黑名单并把所有已记录及已绑定 edge 的 `ineligible_spans` 写入账本。`build()` 打开账本后先加载网络表与真实性快照，seed 归属后执行首次同步。`issue-material.sh` 生成默认空 `networks.json` 占位（空表 fail-closed），示例配置给出 `authenticity_file` 与 `authenticity`。
+- 运维边界：`networks.json` 由 ASN/BGP 离线数据生成并由运维按 CIDR 变更更新；出口 IP 由网关心跳/外部探针携带 `egress_ip` 调 ingest egress API 上报（`RemoteBillingSink` 当前不自动上报，仅同步授权集与黑名单）；误判经 admin `review` 恢复/暂停并留脱敏历史与审计。

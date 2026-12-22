@@ -356,6 +356,18 @@ applied `rate_version`, `rated_bytes` and coefficients are stored on the ledger
 entries, so no gateway configuration changes are needed and historical events
 replay with their original rate. See `docs/specs/meow-billing-p2-plan.md` §8.
 
+**Authenticity & compliance (P2-5).** The gateway authorization poll
+(`GET /api/v1/billing/ingest/edges/authorized`) also returns the controller's
+`blocked_domains`, which the billing worker installs process-wide. `dial_tcp`
+checks the target host (exact or suffix-aligned subdomain, case/trailing-dot
+insensitive) before quota and billing; a blocked target writes a `Blocked` audit
+outcome and is refused without freezing points. Edge egress IPs are reported
+out of band with `POST /api/v1/billing/ingest/edges/{edge_id}/egress`
+(dedicated ingest token, body `{"egress_ip": "..."}`); the controller classifies
+the address offline and returns the masked eligibility view. Ineligible edges
+disappear from the authorized poll response and settlement releases their holds
+as `compliance:ineligible`. See `docs/specs/meow-billing-p2-plan.md` §9.
+
 ## Tests
 
 ```bash

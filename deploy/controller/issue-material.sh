@@ -51,6 +51,18 @@
 # use PUT /api/v1/billing/pricing/{tiers,regions,quality}/{id} (admin for
 # tiers/regions, operator for quality). Defaults keep the P1 flat rate.
 #
+# Authenticity & compliance (P2-5): the offline network table
+# (billing.authenticity.network_table_file, JSON version 1 CIDR -> ASN/kind)
+# and compliance policy persist to billing/authenticity.json (0600). Gateways
+# report edge egress IPs to POST /api/v1/billing/ingest/edges/{edge_id}/egress
+# with the ingest token; datacenter/proxy/duplicate egress and unaccepted terms
+# make an edge ineligible (no dispatch/credit). Review and terms/policy changes
+# use /api/v1/billing/compliance/* (viewer read, operator terms, admin review,
+# policy and revoke). blocked_domains is pushed to gateways and enforced before
+# billing. Populate the generated networks.json before enabling billing; empty
+# or unmatched prefixes classify as unknown (fail-closed). Set
+# require_verification=false only for legacy deployments.
+#
 # Requires: openssl (3.x), POSIX sh utilities.
 
 set -euo pipefail
@@ -79,7 +91,7 @@ while [[ $# -gt 0 ]]; do
     --force) FORCE=1; shift ;;
     --rotate-ca) ROTATE_CA=1; FORCE=1; shift ;;
     -h|--help)
-      sed -n '2,54p' "$0"
+      sed -n '2,66p' "$0"
       exit 0
       ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -181,6 +193,15 @@ for name in admin.token viewer.token "${AGENT_ID}.token" controller.token ingest
   chmod 600 "$OUT_DIR/secrets/$name"
 done
 
+# Fail-closed offline network table placeholder; populate CIDR -> ASN/kind
+# entries before enabling billing (see the header).
+cat > "$OUT_DIR/networks.json" <<'EOF'
+{
+  "version": 1,
+  "entries": []
+}
+EOF
+
 # --- Filled-in runtime configs (absolute paths, no inline secrets) ---------
 cat > "$CTRL_JSON" <<EOF
 {
@@ -234,6 +255,13 @@ cat > "$CTRL_JSON" <<EOF
     "ownership_file": "$OUT_DIR/billing/ownership.json",
     "identities_file": "$OUT_DIR/billing/identities.json",
     "rates_file": "$OUT_DIR/billing/rates.json",
+    "authenticity_file": "$OUT_DIR/billing/authenticity.json",
+    "authenticity": {
+      "require_verification": true,
+      "terms_version": "residential-use-v1",
+      "blocked_domains": [],
+      "network_table_file": "$OUT_DIR/networks.json"
+    },
     "risk": {
       "per_edge_daily_credit_cap": 1000000,
       "per_account_daily_reserve_cap": 1000000,
