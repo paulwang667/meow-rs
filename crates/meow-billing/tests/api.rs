@@ -9,12 +9,14 @@ use http_body_util::BodyExt;
 use meow_billing::api::{
     billing_ingest_router, billing_router, AuditSnapshot, AuditSource, BillingApiState,
     BillingAudit, BillingAuditRecord, BillingAuth, BillingEdgeOwnership, BillingIngestAuth,
-    BillingIngestState, BillingPrincipal, BillingRiskControl, BillingRole, BillingRuntimeMetrics,
-    EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView, RiskControlError, StaticAuditSource,
+    BillingIngestState, BillingPricingControl, BillingPrincipal, BillingRiskControl, BillingRole,
+    BillingRuntimeMetrics, EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView,
+    PricingControlError, RiskControlError, StaticAuditSource,
 };
 use meow_billing::{
     consumer_account, provider_account, AccountStatus, IdentityError, IdentityGraph, IdentityLink,
-    Ledger, MemoryLedger, RiskPolicy, MIB,
+    Ledger, MemoryLedger, NewRateCard, PricingSnapshot, ProviderQuality, RateCard, RateTable,
+    RiskPolicy, MIB,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -246,6 +248,80 @@ impl BillingRiskControl for TestRiskControl {
     }
 }
 
+struct TestPricingControl {
+    rates: Arc<RateTable>,
+}
+
+impl TestPricingControl {
+    fn new(rates: Arc<RateTable>) -> Self {
+        Self { rates }
+    }
+}
+
+impl BillingPricingControl for TestPricingControl {
+    fn snapshot(&self) -> PricingSnapshot {
+        self.rates.snapshot()
+    }
+
+    fn get(&self, version: u32) -> Option<RateCard> {
+        self.rates.card(version)
+    }
+
+    fn create(
+        &self,
+        request: &NewRateCard,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<RateCard, PricingControlError> {
+        self.rates
+            .create(request, actor, ts_ms)
+            .map_err(PricingControlError::from)
+    }
+
+    fn update(
+        &self,
+        version: u32,
+        request: &NewRateCard,
+        ts_ms: u64,
+    ) -> Result<RateCard, PricingControlError> {
+        self.rates
+            .update(version, request, ts_ms)
+            .map_err(PricingControlError::from)
+    }
+
+    fn delete(&self, version: u32, ts_ms: u64) -> Result<RateCard, PricingControlError> {
+        self.rates
+            .delete(version, ts_ms)
+            .map_err(PricingControlError::from)
+    }
+
+    fn set_tier(
+        &self,
+        credential_hash: &str,
+        tier: Option<&str>,
+    ) -> Result<(), PricingControlError> {
+        self.rates
+            .set_tier(credential_hash, tier)
+            .map_err(PricingControlError::from)
+    }
+
+    fn set_region(&self, edge_id: &str, region: Option<&str>) -> Result<(), PricingControlError> {
+        self.rates
+            .set_region(edge_id, region)
+            .map_err(PricingControlError::from)
+    }
+
+    fn set_quality(
+        &self,
+        edge_id: &str,
+        quality: Option<ProviderQuality>,
+    ) -> Result<(), PricingControlError> {
+        self.rates
+            .set_quality(edge_id, quality)
+            .map_err(PricingControlError::from)
+    }
+}
+
 struct FailingAuditSource;
 
 impl AuditSource for FailingAuditSource {
@@ -262,7 +338,16 @@ struct Fixture {
 }
 
 fn fixture(source: Arc<dyn AuditSource>) -> Fixture {
-    let ledger = Arc::new(Ledger::with_store(Box::new(MemoryLedger::default())).unwrap());
+    let rates = Arc::new(RateTable::new());
+    let ledger = Arc::new(
+        Ledger::with_store_and_risk_and_rates(
+            Box::new(MemoryLedger::default()),
+            RiskPolicy::default(),
+            Arc::new(IdentityGraph::new()),
+            Arc::clone(&rates),
+        )
+        .unwrap(),
+    );
     ledger.link_edge(EDGE, OWNER);
     ledger
         .adjust(&consumer_account(CRED), 1000, "initial grant", 1)
@@ -284,6 +369,7 @@ fn fixture(source: Arc<dyn AuditSource>) -> Fixture {
         .expect("billable settlement");
     let audit = Arc::new(TestAudit::default());
     let risk = Arc::new(TestRiskControl::default());
+    let pricing = Arc::new(TestPricingControl::new(rates));
     let state = BillingApiState {
         ledger: Arc::clone(&ledger),
         auth: Arc::new(TestAuth),
@@ -291,6 +377,7 @@ fn fixture(source: Arc<dyn AuditSource>) -> Fixture {
         audit_source: source,
         ownership: Arc::new(TestOwnership::default()),
         risk: Arc::clone(&risk) as Arc<dyn BillingRiskControl>,
+        pricing: Arc::clone(&pricing) as Arc<dyn BillingPricingControl>,
     };
     Fixture {
         router: billing_router(state),
@@ -606,6 +693,7 @@ async fn read_endpoints_and_prometheus_are_viewer_accessible() {
     assert!(text.contains("meow_billing_dropped_events 3"));
     assert!(text.contains("meow_billing_sink_errors 2"));
     assert!(text.contains("rate_id=\"p1-flat\""));
+    assert!(text.contains("meow_billing_rate_version 1"));
 }
 
 struct TestIngestAuth;
@@ -1148,11 +1236,13 @@ async fn ingest_risk_rejections_are_429_and_pending_credit_is_visible() {
         per_account_daily_reserve_cap: 1_000,
         ..RiskPolicy::default()
     };
+    let rates = Arc::new(RateTable::new());
     let ledger = Arc::new(
-        Ledger::with_store_and_risk(
+        Ledger::with_store_and_risk_and_rates(
             Box::new(MemoryLedger::default()),
             policy,
             Arc::new(IdentityGraph::new()),
+            Arc::clone(&rates),
         )
         .unwrap(),
     );
@@ -1161,6 +1251,7 @@ async fn ingest_risk_rejections_are_429_and_pending_credit_is_visible() {
         .adjust(&consumer_account(CRED), 1000, "grant", 1)
         .unwrap();
     let risk = Arc::new(TestRiskControl::default());
+    let pricing = Arc::new(TestPricingControl::new(rates));
     let audit = Arc::new(TestAudit::default());
     let api_state = BillingApiState {
         ledger: Arc::clone(&ledger),
@@ -1169,6 +1260,7 @@ async fn ingest_risk_rejections_are_429_and_pending_credit_is_visible() {
         audit_source: Arc::new(StaticAuditSource::default()),
         ownership: Arc::new(TestOwnership::default()),
         risk: Arc::clone(&risk) as Arc<dyn BillingRiskControl>,
+        pricing: Arc::clone(&pricing) as Arc<dyn BillingPricingControl>,
     };
     let ingest = billing_ingest_router(BillingIngestState {
         ledger: Arc::clone(&ledger),
@@ -1233,4 +1325,322 @@ async fn ingest_risk_rejections_are_429_and_pending_credit_is_visible() {
     assert_eq!(body["pending"], 0);
     assert_eq!(body["available"], 70);
     assert_eq!(body["recent_entries"][0]["kind"], "mature");
+}
+
+#[tokio::test]
+async fn rate_crud_rbac_audit_and_effective_versions() {
+    let f = fixture(Arc::new(StaticAuditSource::default()));
+    // Viewer can read the rate table (baseline v1).
+    let (status, body, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/rates",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["current"]["version"], 1);
+    assert_eq!(body["current"]["rate_id"], "p1-flat");
+    assert_eq!(body["current"]["billable_basis"], "total");
+    assert_eq!(body["cards"].as_array().unwrap().len(), 1);
+    let (status, body, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/rates/1",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["card"]["consumer_points_per_mib"], 10);
+    let (status, body, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/rates/99",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "rate_not_found");
+
+    let new_card = json!({
+        "rate_id": "p2-promo",
+        "effective_from_ts_ms": 4_102_444_800_000u64,
+        "consumer_points_per_mib": 20,
+        "provider_points_per_mib": 15,
+        "billable_basis": "downlink",
+        "consumer_tiers": {"vip": 15000},
+        "region_modifiers": {"jp": 12000},
+        "time_windows": [{"start_hour": 22, "end_hour": 6, "coeff_bps": 11000}],
+    });
+    // Only admin may create rate cards; denials are audited.
+    for token in ["viewer-token", "operator-token"] {
+        let (status, _, _) = call(
+            &f.router,
+            "POST",
+            "/api/v1/billing/rates",
+            Some(token),
+            Some(new_card.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "token {token}");
+    }
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/rates",
+        Some("admin-token"),
+        Some(new_card.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["card"]["version"], 2);
+    assert_eq!(body["card"]["created_by"], "admin-1");
+    assert_eq!(body["card"]["billable_basis"], "downlink");
+
+    // A future card can be edited while it is still not effective.
+    let mut edited = new_card.clone();
+    edited["rate_id"] = json!("p2-promo-v2");
+    edited["consumer_points_per_mib"] = json!(21);
+    edited["effective_from_ts_ms"] = json!(4_102_444_800_000u64 + 1_000);
+    let (status, body, _) = call(
+        &f.router,
+        "PUT",
+        "/api/v1/billing/rates/2",
+        Some("admin-token"),
+        Some(edited.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["card"]["consumer_points_per_mib"], 21);
+    assert_eq!(body["card"]["version"], 2);
+    // Moving a scheduled card into the past is rejected as invalid.
+    let mut past = edited.clone();
+    past["effective_from_ts_ms"] = json!(5);
+    let (status, body, _) = call(
+        &f.router,
+        "PUT",
+        "/api/v1/billing/rates/2",
+        Some("admin-token"),
+        Some(past),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_pricing_request");
+    // Validation failure -> 400.
+    let mut bad = new_card.clone();
+    bad["consumer_points_per_mib"] = json!(0);
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/rates",
+        Some("admin-token"),
+        Some(bad),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_pricing_request");
+
+    // Pricing inputs: tiers and regions require admin; quality requires operator+.
+    let (status, _, _) = call(
+        &f.router,
+        "PUT",
+        &format!("/api/v1/billing/pricing/tiers/{CRED}"),
+        Some("operator-token"),
+        Some(json!({"tier": "vip"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body, _) = call(
+        &f.router,
+        "PUT",
+        &format!("/api/v1/billing/pricing/tiers/{CRED}"),
+        Some("admin-token"),
+        Some(json!({"tier": "vip"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tier"], "vip");
+    let (status, _, _) = call(
+        &f.router,
+        "PUT",
+        &format!("/api/v1/billing/pricing/regions/{EDGE}"),
+        Some("admin-token"),
+        Some(json!({"region": "jp"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let quality = json!({
+        "success_bps": 10_000,
+        "latency_ms": 100,
+        "relay_ratio_bps": 0,
+        "disconnect_bps": 0,
+    });
+    let (status, _, _) = call(
+        &f.router,
+        "PUT",
+        &format!("/api/v1/billing/pricing/quality/{EDGE}"),
+        Some("viewer-token"),
+        Some(json!({"quality": quality})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body, _) = call(
+        &f.router,
+        "PUT",
+        &format!("/api/v1/billing/pricing/quality/{EDGE}"),
+        Some("operator-token"),
+        Some(json!({"quality": quality})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["quality"]["success_bps"], 10_000);
+
+    // Delete the future card, then add one that is immediately effective.
+    let (status, body, _) = call(
+        &f.router,
+        "DELETE",
+        "/api/v1/billing/rates/2",
+        Some("admin-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], 2);
+    let active_card = json!({
+        "rate_id": "p2-live",
+        "effective_from_ts_ms": 1,
+        "consumer_points_per_mib": 12,
+        "provider_points_per_mib": 9,
+        "billable_basis": "total",
+        "consumer_tiers": {"vip": 16000},
+        "region_modifiers": {"jp": 13000},
+    });
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/rates",
+        Some("admin-token"),
+        Some(active_card.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["card"]["version"], 3);
+    // A card whose effective time is not after the last version conflicts.
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/rates",
+        Some("admin-token"),
+        Some(active_card.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "rate_conflict");
+    // Active cards are immutable: update and delete both fail with 409.
+    let (status, body, _) = call(
+        &f.router,
+        "PUT",
+        "/api/v1/billing/rates/3",
+        Some("admin-token"),
+        Some(active_card.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "rate_card_locked");
+    let (status, body, _) = call(
+        &f.router,
+        "DELETE",
+        "/api/v1/billing/rates/3",
+        Some("admin-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "rate_card_locked");
+
+    // The shared rate table prices new settlements with v3 plus the recorded
+    // tier (vip 16000), region (jp 13000) and quality (10000) inputs.
+    f.ledger.reserve("trace-priced", CRED, 100, 2_000).unwrap();
+    let settlement = f
+        .ledger
+        .finalize(&meow_billing::BillingEvent {
+            trace_id: "trace-priced".into(),
+            start_ts_ms: 2_000,
+            end_ts_ms: 2_001,
+            credential_hash: CRED.into(),
+            edge_id: EDGE.into(),
+            outcome: "established".into(),
+            bytes_out: 5 * MIB as u64,
+            bytes_in: 5 * MIB as u64,
+            billable_bytes: 10 * MIB as u64,
+        })
+        .unwrap()
+        .expect("billable");
+    assert_eq!(settlement.rate_version, 3);
+    assert_eq!(settlement.rate_id, "p2-live");
+    assert_eq!(settlement.consumer_coeff_bps, 16_000);
+    assert_eq!(settlement.provider_coeff_bps, 13_000);
+    // debit = floor(120 * 1.6) = 192; credit = floor(90 * 1.3) = 117.
+    assert_eq!(
+        (settlement.debit, settlement.credit, settlement.fee),
+        (192, 117, 75)
+    );
+    assert_eq!(settlement.debit, settlement.credit + settlement.fee);
+
+    let (status, body, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/rates",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["current"]["version"], 3);
+    assert_eq!(body["current"]["rate_id"], "p2-live");
+    assert_eq!(body["consumer_tiers"][CRED], "vip");
+    assert_eq!(body["edge_regions"][EDGE], "jp");
+    assert_eq!(body["quality"][EDGE]["success_bps"], 10_000);
+    let (_, _, metrics) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/metrics/prometheus",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert!(metrics.contains("meow_billing_rate_version 3"));
+    assert!(metrics.contains("rate_id=\"p2-live\""));
+
+    let log = f.audit.0.lock().unwrap();
+    assert!(log
+        .iter()
+        .any(|r| r.action == "billing.rate.create" && r.result == "ok" && r.actor == "admin-1"));
+    assert!(log
+        .iter()
+        .any(|r| r.action == "billing.rate.create" && r.result == "forbidden"));
+    assert!(log
+        .iter()
+        .any(|r| r.action == "billing.rate.update" && r.result == "ok"));
+    assert!(log
+        .iter()
+        .any(|r| r.action == "billing.rate.create" && r.result == "rate_conflict"));
+    assert!(log
+        .iter()
+        .any(|r| r.action == "billing.rate.delete" && r.result == "ok"));
+    assert!(log
+        .iter()
+        .any(|r| r.action == "billing.rate.delete" && r.result == "rate_card_locked"));
+    assert!(log
+        .iter()
+        .any(|r| r.action == "billing.pricing.tier.set" && r.result == "ok"));
+    assert!(log
+        .iter()
+        .any(|r| r.action == "billing.pricing.region.set" && r.result == "ok"));
+    assert!(log.iter().any(|r| r.action == "billing.pricing.quality.set"
+        && r.result == "ok"
+        && r.actor == "operator-1"));
 }

@@ -15,14 +15,15 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::ledger::Ledger;
 use crate::model::{BillingError, BillingEvent};
-use crate::pricing::{BILLABLE_OUTCOME, MIN_BILLABLE_BYTES, RATE_ID};
+use crate::pricing::{BILLABLE_OUTCOME, MIN_BILLABLE_BYTES};
+use crate::rates::{NewRateCard, PricingError, PricingSnapshot, ProviderQuality, RateCard};
 use crate::risk::{IdentityError, IdentityLink};
 
 /// Minimum role for a billing endpoint, ordered least → most privileged.
@@ -216,6 +217,59 @@ pub trait BillingRiskControl: Send + Sync {
     fn list(&self) -> Vec<IdentityLink>;
 }
 
+/// Error returned by the injected rate-table store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PricingControlError {
+    Invalid(String),
+    NotFound,
+    Locked,
+    Conflict(String),
+    Storage(String),
+}
+
+impl From<PricingError> for PricingControlError {
+    fn from(err: PricingError) -> Self {
+        match err {
+            PricingError::Invalid(msg) => Self::Invalid(msg),
+            PricingError::NotFound => Self::NotFound,
+            PricingError::Locked => Self::Locked,
+            PricingError::Conflict(msg) => Self::Conflict(msg),
+        }
+    }
+}
+
+/// Hook for the authoritative versioned rate table (P2-4). Production wires
+/// the durable `RateTable` shared with the ledger; mutations are persisted
+/// before returning and surface storage failures.
+pub trait BillingPricingControl: Send + Sync {
+    fn snapshot(&self) -> PricingSnapshot;
+    fn get(&self, version: u32) -> Option<RateCard>;
+    fn create(
+        &self,
+        request: &NewRateCard,
+        actor: &str,
+        ts_ms: u64,
+    ) -> Result<RateCard, PricingControlError>;
+    fn update(
+        &self,
+        version: u32,
+        request: &NewRateCard,
+        ts_ms: u64,
+    ) -> Result<RateCard, PricingControlError>;
+    fn delete(&self, version: u32, ts_ms: u64) -> Result<RateCard, PricingControlError>;
+    fn set_tier(
+        &self,
+        credential_hash: &str,
+        tier: Option<&str>,
+    ) -> Result<(), PricingControlError>;
+    fn set_region(&self, edge_id: &str, region: Option<&str>) -> Result<(), PricingControlError>;
+    fn set_quality(
+        &self,
+        edge_id: &str,
+        quality: Option<ProviderQuality>,
+    ) -> Result<(), PricingControlError>;
+}
+
 /// Shared state behind every billing handler.
 #[derive(Clone)]
 pub struct BillingApiState {
@@ -225,6 +279,7 @@ pub struct BillingApiState {
     pub audit_source: Arc<dyn AuditSource>,
     pub ownership: Arc<dyn BillingEdgeOwnership>,
     pub risk: Arc<dyn BillingRiskControl>,
+    pub pricing: Arc<dyn BillingPricingControl>,
 }
 
 #[derive(Debug)]
@@ -577,9 +632,18 @@ async fn get_prometheus_metrics(
         "Reserve/settlement attempts released or rejected by risk guardrails.",
         counters.risk_rejected,
     );
+    let rate_card = state.ledger.rate_table().current(now_ms());
     let _ = write!(
         out,
-        "# HELP meow_billing_rate_info P1 fixed rate metadata.\n# TYPE meow_billing_rate_info gauge\nmeow_billing_rate_info{{rate_id=\"{RATE_ID}\",min_billable_bytes=\"{MIN_BILLABLE_BYTES}\",billable_outcome=\"{BILLABLE_OUTCOME}\"}} 1\n"
+        "# HELP meow_billing_rate_info Active rate card metadata.\n# TYPE meow_billing_rate_info gauge\nmeow_billing_rate_info{{rate_id=\"{}\",rate_version=\"{}\",billable_basis=\"{}\",min_billable_bytes=\"{MIN_BILLABLE_BYTES}\",billable_outcome=\"{BILLABLE_OUTCOME}\"}} 1\n",
+        rate_card.rate_id,
+        rate_card.version,
+        rate_card.billable_basis.as_str(),
+    );
+    let _ = write!(
+        out,
+        "# HELP meow_billing_rate_version Active rate card version.\n# TYPE meow_billing_rate_version gauge\nmeow_billing_rate_version {}\n",
+        rate_card.version
     );
     Ok((
         StatusCode::OK,
@@ -883,6 +947,361 @@ async fn post_risk_identity_unlink(
     }
 }
 
+fn pricing_error(err: &PricingControlError) -> ApiError {
+    match err {
+        PricingControlError::Invalid(_) => {
+            ApiError(StatusCode::BAD_REQUEST, "invalid_pricing_request")
+        }
+        PricingControlError::NotFound => ApiError(StatusCode::NOT_FOUND, "rate_not_found"),
+        PricingControlError::Locked => ApiError(StatusCode::CONFLICT, "rate_card_locked"),
+        PricingControlError::Conflict(_) => ApiError(StatusCode::CONFLICT, "rate_conflict"),
+        PricingControlError::Storage(_) => {
+            ApiError(StatusCode::INTERNAL_SERVER_ERROR, "pricing_storage_error")
+        }
+    }
+}
+
+fn pricing_reason(err: &PricingControlError) -> Option<&str> {
+    match err {
+        PricingControlError::Invalid(msg)
+        | PricingControlError::Conflict(msg)
+        | PricingControlError::Storage(msg) => Some(msg),
+        PricingControlError::NotFound | PricingControlError::Locked => None,
+    }
+}
+
+fn audit_pricing_error(
+    state: &BillingApiState,
+    actor: &str,
+    action: &str,
+    target: &str,
+    err: &PricingControlError,
+    diff: Option<Value>,
+) -> ApiError {
+    let api_err = pricing_error(err);
+    if let Some(reason) = pricing_reason(err) {
+        tracing::warn!(action, error = reason, "billing pricing request rejected");
+    }
+    audit(state, actor, action, target, api_err.1, diff);
+    api_err
+}
+
+/// `GET /api/v1/billing/rates` — active rate card, every version and the
+/// current tier/region/quality assignments (viewer+).
+async fn get_rates(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Viewer)?;
+    let snapshot = state.pricing.snapshot();
+    let current = state.ledger.rate_table().current(now_ms());
+    Ok(Json(json!({
+        "current": current,
+        "cards": snapshot.cards,
+        "consumer_tiers": snapshot.consumer_tiers,
+        "edge_regions": snapshot.edge_regions,
+        "quality": snapshot.quality,
+    })))
+}
+
+/// `GET /api/v1/billing/rates/{version}` — one immutable rate card version.
+async fn get_rate(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(version): Path<u32>,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Viewer)?;
+    let card = state
+        .pricing
+        .get(version)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "rate_not_found"))?;
+    Ok(Json(json!({"card": card})))
+}
+
+/// `POST /api/v1/billing/rates` — add a new effective-dated rate version
+/// (admin only). The version number is assigned monotonically by the table.
+async fn post_rate_create(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Json(body): Json<NewRateCard>,
+) -> Result<Json<Value>, ApiError> {
+    let ts_ms = now_ms();
+    if let Err(e) = require(&actor, BillingRole::Admin) {
+        audit(&state, &actor.id, "billing.rate.create", "rates", e.1, None);
+        return Err(e);
+    }
+    match state.pricing.create(&body, &actor.id, ts_ms) {
+        Ok(card) => {
+            let target = format!("rate:{}", card.version);
+            audit(
+                &state,
+                &actor.id,
+                "billing.rate.create",
+                &target,
+                "ok",
+                Some(json!({
+                    "rate_id": card.rate_id,
+                    "version": card.version,
+                    "effective_from_ts_ms": card.effective_from_ts_ms,
+                    "consumer_points_per_mib": card.consumer_points_per_mib,
+                    "provider_points_per_mib": card.provider_points_per_mib,
+                    "billable_basis": card.billable_basis,
+                })),
+            );
+            Ok(Json(json!({"card": card})))
+        }
+        Err(err) => Err(audit_pricing_error(
+            &state,
+            &actor.id,
+            "billing.rate.create",
+            "rates",
+            &err,
+            Some(json!({
+                "rate_id": body.rate_id,
+                "effective_from_ts_ms": body.effective_from_ts_ms,
+            })),
+        )),
+    }
+}
+
+/// `PUT /api/v1/billing/rates/{version}` — edit a not-yet-effective rate card
+/// (admin only). Active/historical cards are immutable (409).
+async fn put_rate_update(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(version): Path<u32>,
+    Json(body): Json<NewRateCard>,
+) -> Result<Json<Value>, ApiError> {
+    let ts_ms = now_ms();
+    let target = format!("rate:{version}");
+    if let Err(e) = require(&actor, BillingRole::Admin) {
+        audit(&state, &actor.id, "billing.rate.update", &target, e.1, None);
+        return Err(e);
+    }
+    match state.pricing.update(version, &body, ts_ms) {
+        Ok(card) => {
+            audit(
+                &state,
+                &actor.id,
+                "billing.rate.update",
+                &target,
+                "ok",
+                Some(json!({
+                    "rate_id": card.rate_id,
+                    "effective_from_ts_ms": card.effective_from_ts_ms,
+                    "consumer_points_per_mib": card.consumer_points_per_mib,
+                    "provider_points_per_mib": card.provider_points_per_mib,
+                    "billable_basis": card.billable_basis,
+                })),
+            );
+            Ok(Json(json!({"card": card})))
+        }
+        Err(err) => Err(audit_pricing_error(
+            &state,
+            &actor.id,
+            "billing.rate.update",
+            &target,
+            &err,
+            Some(json!({
+                "rate_id": body.rate_id,
+                "effective_from_ts_ms": body.effective_from_ts_ms,
+            })),
+        )),
+    }
+}
+
+/// `DELETE /api/v1/billing/rates/{version}` — remove a not-yet-effective card
+/// (admin only). Version 1 and effective cards are immutable (409).
+async fn delete_rate(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(version): Path<u32>,
+) -> Result<Json<Value>, ApiError> {
+    let ts_ms = now_ms();
+    let target = format!("rate:{version}");
+    if let Err(e) = require(&actor, BillingRole::Admin) {
+        audit(&state, &actor.id, "billing.rate.delete", &target, e.1, None);
+        return Err(e);
+    }
+    match state.pricing.delete(version, ts_ms) {
+        Ok(card) => {
+            audit(
+                &state,
+                &actor.id,
+                "billing.rate.delete",
+                &target,
+                "ok",
+                Some(json!({
+                    "rate_id": card.rate_id,
+                    "effective_from_ts_ms": card.effective_from_ts_ms,
+                })),
+            );
+            Ok(Json(json!({"deleted": version, "card": card})))
+        }
+        Err(err) => Err(audit_pricing_error(
+            &state,
+            &actor.id,
+            "billing.rate.delete",
+            &target,
+            &err,
+            None,
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TierRequest {
+    tier: Option<String>,
+}
+
+/// `PUT /api/v1/billing/pricing/tiers/{credential_hash}` — assign (or clear)
+/// a consumer tier/plan for a credential hash (admin only).
+async fn put_pricing_tier(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(credential_hash): Path<String>,
+    Json(body): Json<TierRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let target = format!("credential:{credential_hash}");
+    if let Err(e) = require(&actor, BillingRole::Admin) {
+        audit(
+            &state,
+            &actor.id,
+            "billing.pricing.tier.set",
+            &target,
+            e.1,
+            None,
+        );
+        return Err(e);
+    }
+    match state
+        .pricing
+        .set_tier(&credential_hash, body.tier.as_deref())
+    {
+        Ok(()) => {
+            audit(
+                &state,
+                &actor.id,
+                "billing.pricing.tier.set",
+                &target,
+                "ok",
+                Some(json!({"tier": body.tier})),
+            );
+            Ok(Json(json!({
+                "credential_hash": credential_hash,
+                "tier": body.tier,
+            })))
+        }
+        Err(err) => Err(audit_pricing_error(
+            &state,
+            &actor.id,
+            "billing.pricing.tier.set",
+            &target,
+            &err,
+            Some(json!({"tier": body.tier})),
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegionRequest {
+    region: Option<String>,
+}
+
+/// `PUT /api/v1/billing/pricing/regions/{edge_id}` — assign (or clear) the
+/// region tag used by provider scarcity modifiers (admin only).
+async fn put_pricing_region(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(edge_id): Path<String>,
+    Json(body): Json<RegionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let target = format!("edge:{edge_id}");
+    if let Err(e) = require(&actor, BillingRole::Admin) {
+        audit(
+            &state,
+            &actor.id,
+            "billing.pricing.region.set",
+            &target,
+            e.1,
+            None,
+        );
+        return Err(e);
+    }
+    match state.pricing.set_region(&edge_id, body.region.as_deref()) {
+        Ok(()) => {
+            audit(
+                &state,
+                &actor.id,
+                "billing.pricing.region.set",
+                &target,
+                "ok",
+                Some(json!({"region": body.region})),
+            );
+            Ok(Json(json!({"edge_id": edge_id, "region": body.region})))
+        }
+        Err(err) => Err(audit_pricing_error(
+            &state,
+            &actor.id,
+            "billing.pricing.region.set",
+            &target,
+            &err,
+            Some(json!({"region": body.region})),
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QualityRequest {
+    quality: Option<ProviderQuality>,
+}
+
+/// `PUT /api/v1/billing/pricing/quality/{edge_id}` — publish the latest
+/// quality snapshot for an edge (operator+: OBS feeds this periodically).
+async fn put_pricing_quality(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(edge_id): Path<String>,
+    Json(body): Json<QualityRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let target = format!("edge:{edge_id}");
+    if let Err(e) = require(&actor, BillingRole::Operator) {
+        audit(
+            &state,
+            &actor.id,
+            "billing.pricing.quality.set",
+            &target,
+            e.1,
+            None,
+        );
+        return Err(e);
+    }
+    match state.pricing.set_quality(&edge_id, body.quality) {
+        Ok(()) => {
+            audit(
+                &state,
+                &actor.id,
+                "billing.pricing.quality.set",
+                &target,
+                "ok",
+                Some(json!({"quality": body.quality})),
+            );
+            Ok(Json(json!({"edge_id": edge_id, "quality": body.quality})))
+        }
+        Err(err) => Err(audit_pricing_error(
+            &state,
+            &actor.id,
+            "billing.pricing.quality.set",
+            &target,
+            &err,
+            Some(json!({"quality": body.quality})),
+        )),
+    }
+}
+
 /// Build the billing router. Mount with `Router::merge` on the control plane;
 /// the Bearer middleware only wraps billing routes.
 pub fn billing_router(state: BillingApiState) -> Router {
@@ -915,6 +1334,26 @@ pub fn billing_router(state: BillingApiState) -> Router {
             post(post_risk_identity_unlink),
         )
         .route("/api/v1/billing/risk/policy", get(get_risk_policy))
+        .route(
+            "/api/v1/billing/rates",
+            get(get_rates).post(post_rate_create),
+        )
+        .route(
+            "/api/v1/billing/rates/{version}",
+            get(get_rate).put(put_rate_update).delete(delete_rate),
+        )
+        .route(
+            "/api/v1/billing/pricing/tiers/{credential_hash}",
+            put(put_pricing_tier),
+        )
+        .route(
+            "/api/v1/billing/pricing/regions/{edge_id}",
+            put(put_pricing_region),
+        )
+        .route(
+            "/api/v1/billing/pricing/quality/{edge_id}",
+            put(put_pricing_quality),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
