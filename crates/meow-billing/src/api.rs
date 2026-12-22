@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::ledger::Ledger;
-use crate::model::BillingError;
+use crate::model::{BillingError, BillingEvent};
 use crate::pricing::{BILLABLE_OUTCOME, MIN_BILLABLE_BYTES, RATE_ID};
 
 /// Minimum role for a billing endpoint, ordered least → most privileged.
@@ -479,6 +479,160 @@ pub fn billing_router(state: BillingApiState) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
+        ))
+        .with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// P2-1: internal ingest surface for gateway processes that own no ledger.
+//
+// In-process gateways write the WAL through `BillingSink` directly. Gateways
+// deployed separately from the controller settle over these endpoints using a
+// dedicated ingest token, separate from the SEC-03 RBAC token store. The
+// router is only mounted when that token is configured (fail-closed).
+// ---------------------------------------------------------------------------
+
+/// Hook for authenticating gateway ingest callers. A dedicated token is used
+/// instead of the control-plane RBAC roles so a gateway token can never read
+/// accounts, reconcile, adjust or scrape metrics.
+pub trait BillingIngestAuth: Send + Sync {
+    fn authenticate(&self, token: &str) -> bool;
+}
+
+/// Shared state for the ingest router.
+#[derive(Clone)]
+pub struct BillingIngestState {
+    pub ledger: Arc<Ledger>,
+    pub auth: Arc<dyn BillingIngestAuth>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IngestReserveRequest {
+    trace_id: String,
+    credential_hash: String,
+    hold: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IngestReleaseRequest {
+    trace_id: String,
+}
+
+fn validate_trace_id(trace_id: &str) -> Result<(), ApiError> {
+    if trace_id.trim().is_empty()
+        || trace_id.len() > 128
+        || trace_id.chars().any(char::is_whitespace)
+    {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_trace_id"));
+    }
+    Ok(())
+}
+
+/// Only irreversible `cred_<hex>` identifiers may cross the wire; a caller
+/// accidentally sending a plaintext credential is rejected (I7).
+fn validate_credential_hash(hash: &str) -> Result<(), ApiError> {
+    let suffix = hash.strip_prefix("cred_").unwrap_or("");
+    if suffix.is_empty()
+        || suffix.len() > 64
+        || !suffix.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_credential_hash"));
+    }
+    Ok(())
+}
+
+/// Machine-readable error codes for gateway clients. Kept distinct from the
+/// human-readable messages of the RBAC surface.
+fn ingest_error(err: &BillingError) -> ApiError {
+    match err {
+        BillingError::InvalidAmount(_) => ApiError(StatusCode::BAD_REQUEST, "invalid_amount"),
+        BillingError::InsufficientPoints => ApiError(StatusCode::CONFLICT, "insufficient_points"),
+        BillingError::Suspended(_) => ApiError(StatusCode::CONFLICT, "account_suspended"),
+        BillingError::Duplicate(_) => ApiError(StatusCode::CONFLICT, "duplicate_billing_event"),
+        BillingError::MissingReservation(_) | BillingError::ReservationConflict(_) => {
+            ApiError(StatusCode::CONFLICT, "reservation_conflict")
+        }
+        BillingError::Invariant(_) => ApiError(StatusCode::BAD_REQUEST, "invariant_violation"),
+        _ => ApiError(StatusCode::INTERNAL_SERVER_ERROR, "ledger_error"),
+    }
+}
+
+async fn ingest_auth_middleware(
+    State(state): State<BillingIngestState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim);
+    match token {
+        Some(token) if !token.is_empty() && state.auth.authenticate(token) => next.run(req).await,
+        _ => ApiError(StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+    }
+}
+
+/// `POST /api/v1/billing/ingest/reserve` — pre-dial point authorization.
+async fn post_ingest_reserve(
+    State(state): State<BillingIngestState>,
+    Json(body): Json<IngestReserveRequest>,
+) -> Result<Json<Value>, ApiError> {
+    validate_trace_id(&body.trace_id)?;
+    validate_credential_hash(&body.credential_hash)?;
+    state
+        .ledger
+        .reserve(&body.trace_id, &body.credential_hash, body.hold, now_ms())
+        .map_err(|e| ingest_error(&e))?;
+    Ok(Json(json!({"reserved": true})))
+}
+
+/// `POST /api/v1/billing/ingest/finalize` — idempotent settlement by
+/// `trace_id`. A duplicate returns 200 with `settled: false` so at-least-once
+/// gateway retries drain cleanly.
+async fn post_ingest_finalize(
+    State(state): State<BillingIngestState>,
+    Json(event): Json<BillingEvent>,
+) -> Result<Json<Value>, ApiError> {
+    validate_trace_id(&event.trace_id)?;
+    validate_credential_hash(&event.credential_hash)?;
+    let settled = state
+        .ledger
+        .finalize(&event)
+        .map_err(|e| ingest_error(&e))?
+        .is_some();
+    Ok(Json(json!({"accepted": true, "settled": settled})))
+}
+
+/// `POST /api/v1/billing/ingest/release` — idempotent hold release.
+async fn post_ingest_release(
+    State(state): State<BillingIngestState>,
+    Json(body): Json<IngestReleaseRequest>,
+) -> Result<Json<Value>, ApiError> {
+    validate_trace_id(&body.trace_id)?;
+    let released = state
+        .ledger
+        .release(&body.trace_id, now_ms())
+        .map_err(|e| ingest_error(&e))?;
+    Ok(Json(json!({"released": released})))
+}
+
+/// Build the gateway ingest router. Not mounted by [`billing_router`]; the
+/// controller merges it only when `billing.ingest_token` is configured.
+pub fn billing_ingest_router(state: BillingIngestState) -> Router {
+    Router::new()
+        .route("/api/v1/billing/ingest/reserve", post(post_ingest_reserve))
+        .route(
+            "/api/v1/billing/ingest/finalize",
+            post(post_ingest_finalize),
+        )
+        .route("/api/v1/billing/ingest/release", post(post_ingest_release))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            ingest_auth_middleware,
         ))
         .with_state(state)
 }

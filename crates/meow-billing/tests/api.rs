@@ -7,10 +7,11 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use http_body_util::BodyExt;
 use meow_billing::api::{
-    billing_router, AuditSnapshot, AuditSource, BillingApiState, BillingAudit, BillingAuditRecord,
-    BillingAuth, BillingPrincipal, BillingRole, BillingRuntimeMetrics, StaticAuditSource,
+    billing_ingest_router, billing_router, AuditSnapshot, AuditSource, BillingApiState,
+    BillingAudit, BillingAuditRecord, BillingAuth, BillingIngestAuth, BillingIngestState,
+    BillingPrincipal, BillingRole, BillingRuntimeMetrics, StaticAuditSource,
 };
-use meow_billing::{consumer_account, Ledger, MemoryLedger, MIB};
+use meow_billing::{consumer_account, AccountStatus, Ledger, MemoryLedger, MIB};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -399,4 +400,173 @@ async fn read_endpoints_and_prometheus_are_viewer_accessible() {
     assert!(text.contains("meow_billing_dropped_events 3"));
     assert!(text.contains("meow_billing_sink_errors 2"));
     assert!(text.contains("rate_id=\"p1-flat\""));
+}
+
+struct TestIngestAuth;
+
+impl BillingIngestAuth for TestIngestAuth {
+    fn authenticate(&self, token: &str) -> bool {
+        token == "ingest-token"
+    }
+}
+
+#[tokio::test]
+async fn ingest_requires_dedicated_token_and_is_idempotent() {
+    let ledger = Arc::new(Ledger::with_store(Box::new(MemoryLedger::default())).unwrap());
+    ledger.link_edge(EDGE, OWNER);
+    ledger
+        .adjust(&consumer_account(CRED), 1000, "initial grant", 1)
+        .unwrap();
+    let router = billing_ingest_router(BillingIngestState {
+        ledger: Arc::clone(&ledger),
+        auth: Arc::new(TestIngestAuth),
+    });
+
+    // RBAC tokens and missing tokens are rejected: ingest has its own credential.
+    for token in [None, Some("viewer-token"), Some("wrong-token")] {
+        let (status, body, _) = call(
+            &router,
+            "POST",
+            "/api/v1/billing/ingest/reserve",
+            token,
+            Some(json!({"trace_id": "t-auth", "credential_hash": CRED, "hold": 160})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"], "unauthorized");
+    }
+
+    // Plaintext credentials are never accepted as hashes (I7).
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        "/api/v1/billing/ingest/reserve",
+        Some("ingest-token"),
+        Some(json!({"trace_id": "t-bad", "credential_hash": "tenant-secret", "hold": 160})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_credential_hash");
+
+    // reserve → finalize: a 2 MiB tunnel settles 20 debit = 14 credit + 6 fee.
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        "/api/v1/billing/ingest/reserve",
+        Some("ingest-token"),
+        Some(json!({"trace_id": "t-1", "credential_hash": CRED, "hold": 160})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["reserved"], true);
+    assert_eq!(ledger.account(&consumer_account(CRED)).unwrap().1.hold, 160);
+
+    let event = json!({
+        "trace_id": "t-1",
+        "start_ts_ms": 100,
+        "end_ts_ms": 200,
+        "credential_hash": CRED,
+        "edge_id": EDGE,
+        "outcome": "established",
+        "bytes_out": MIB as u64,
+        "bytes_in": MIB as u64,
+        "billable_bytes": 2 * MIB as u64,
+    });
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        "/api/v1/billing/ingest/finalize",
+        Some("ingest-token"),
+        Some(event.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["accepted"], true);
+    assert_eq!(body["settled"], true);
+
+    let (_, consumer) = ledger.account(&consumer_account(CRED)).unwrap();
+    assert_eq!(
+        (consumer.balance, consumer.hold, consumer.available),
+        (980, 0, 980)
+    );
+    let (_, provider) = ledger
+        .account(&meow_billing::provider_account(OWNER))
+        .unwrap();
+    assert_eq!(provider.balance, 14);
+    let entries_before = ledger.entries(&consumer_account(CRED), None, None).len();
+
+    // At-least-once retry is a no-op: 200, settled=false, no new entries.
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        "/api/v1/billing/ingest/finalize",
+        Some("ingest-token"),
+        Some(event),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["accepted"], true);
+    assert_eq!(body["settled"], false);
+    let (_, consumer) = ledger.account(&consumer_account(CRED)).unwrap();
+    assert_eq!(consumer.balance, 980);
+    assert_eq!(
+        ledger.entries(&consumer_account(CRED), None, None).len(),
+        entries_before
+    );
+
+    // release is idempotent as well.
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        "/api/v1/billing/ingest/release",
+        Some("ingest-token"),
+        Some(json!({"trace_id": "t-unknown"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["released"], false);
+    let (status, _, _) = call(
+        &router,
+        "POST",
+        "/api/v1/billing/ingest/reserve",
+        Some("ingest-token"),
+        Some(json!({"trace_id": "t-rel", "credential_hash": CRED, "hold": 50})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        "/api/v1/billing/ingest/release",
+        Some("ingest-token"),
+        Some(json!({"trace_id": "t-rel"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["released"], true);
+    assert_eq!(ledger.account(&consumer_account(CRED)).unwrap().1.hold, 0);
+
+    // Insufficient points and suspended accounts map to stable error codes.
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        "/api/v1/billing/ingest/reserve",
+        Some("ingest-token"),
+        Some(json!({"trace_id": "t-poor", "credential_hash": CRED, "hold": 5000})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "insufficient_points");
+
+    ledger.set_account_status("consumer:cred_deadbeef", AccountStatus::Suspended);
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        "/api/v1/billing/ingest/reserve",
+        Some("ingest-token"),
+        Some(json!({"trace_id": "t-susp", "credential_hash": "cred_deadbeef", "hold": 10})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "account_suspended");
 }
