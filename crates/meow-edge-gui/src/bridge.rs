@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::types::{LocalConfig, WalletInfo};
+use crate::prefs::{self, UiPrefs};
+use crate::types::{JoinTerms, LocalConfig, WalletInfo};
 
 /// How long a pause/resume command waits for the edge agent to acknowledge
 /// it in its status snapshot before reporting a failure.
@@ -38,6 +39,19 @@ pub trait Bridge: Send + Sync {
     /// running and start it.
     fn ensure_service(&self, cfg: &LocalConfig) -> Result<(), String>;
     fn revoke(&self, cfg: &LocalConfig) -> Result<(), String>;
+    /// Read clipboard text for the join screen's paste button.
+    fn read_clipboard(&self) -> Result<String, String>;
+    /// Fetch the consent versions the server would record for a join, so
+    /// the consent screen can show the real versions before agreeing.
+    fn fetch_join_terms(&self, controller_url: &str) -> Result<JoinTerms, String>;
+    /// Last chosen colour mode, if the user has picked one before.
+    fn load_dark_mode(&self) -> Option<bool> {
+        None
+    }
+    /// Persist the user's colour mode choice.
+    fn save_dark_mode(&self, dark: bool) {
+        let _ = dark;
+    }
 }
 
 /// Default edge configuration path (`~/.meow/edge.json`).
@@ -103,6 +117,8 @@ fn config_from_file(cfg: &meow_iroh::EdgeConfigFile) -> LocalConfig {
         subject_id: cfg.subject_id.clone(),
         wallet_token: cfg.wallet_token.clone(),
         gateway_id: cfg.gateway_id.clone(),
+        agreement_version: cfg.agreement_version.clone(),
+        terms_version: cfg.terms_version.clone(),
         consent_text: cfg.consent_text.clone(),
         tos_url: cfg.tos_url.clone(),
     }
@@ -287,6 +303,68 @@ impl Bridge for RealBridge {
         let _ = meow_iroh::uninstall_edge_service();
         let _ = std::fs::remove_file(edge_config_path());
         Ok(())
+    }
+
+    fn read_clipboard(&self) -> Result<String, String> {
+        crate::clipboard::read_text()
+    }
+
+    fn fetch_join_terms(&self, controller_url: &str) -> Result<JoinTerms, String> {
+        let url = format!(
+            "{}/api/v1/billing/join/terms",
+            controller_url.trim_end_matches('/')
+        );
+        let resp = http_client()?
+            .get(&url)
+            .send()
+            .map_err(|e| format!("无法连接积分服务：{e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("积分查询失败（HTTP {}）", resp.status().as_u16()));
+        }
+        resp.json::<JoinTerms>()
+            .map_err(|e| format!("积分响应解析失败：{e}"))
+    }
+
+    fn load_dark_mode(&self) -> Option<bool> {
+        prefs::load().map(|p| p.dark_mode)
+    }
+
+    fn save_dark_mode(&self, dark: bool) {
+        prefs::save(&UiPrefs { dark_mode: dark });
+    }
+}
+
+/// Open an https/http URL in the OS default browser.
+pub fn open_external(url: &str) -> Result<(), String> {
+    let url = url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("only http(s) links can be opened".into());
+    }
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    let status = command
+        .status()
+        .map_err(|e| format!("cannot open browser: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("browser launcher failed".into())
     }
 }
 

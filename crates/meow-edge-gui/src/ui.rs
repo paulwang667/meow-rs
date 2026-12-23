@@ -6,13 +6,12 @@ use std::time::Duration;
 use fenestra::prelude::*;
 
 use crate::bridge::{Bridge, RealBridge};
-use crate::types::{LocalConfig, Screen, WalletInfo};
+use crate::types::{JoinTerms, LocalConfig, Screen, WalletInfo};
 use crate::views;
 
 /// Default owner-consent declaration (matches the CLI default; the text is
 /// never logged or transmitted beyond the explicit join request).
 const DEFAULT_CONSENT: &str = "self-owned";
-const DEFAULT_CONTROLLER: &str = "https://controller.meow.local";
 /// Refresh cycles (~3s each) to wait for a freshly installed service to
 /// publish its first status snapshot before reporting "not running".
 const SERVICE_START_GRACE_TICKS: u8 = 3;
@@ -32,7 +31,12 @@ pub enum Busy {
 pub enum Msg {
     ControllerInput(String),
     InviteInput(String),
+    PasteInvite,
+    InvitePasted(Result<String, String>),
+    ClearInvite,
+    ToggleController,
     GoConsent,
+    TermsFetched(Result<JoinTerms, String>),
     GoJoin,
     AcceptAndJoin,
     Joined(Result<LocalConfig, String>),
@@ -52,6 +56,8 @@ pub enum Msg {
     CancelOptOut,
     ConfirmOptOut,
     OptOutDone(Result<(), String>),
+    OpenTos(String),
+    OpenTosDone(Result<(), String>),
 }
 
 pub struct Model {
@@ -59,6 +65,10 @@ pub struct Model {
     pub screen: Screen,
     pub dark_mode: bool,
     pub controller_url: String,
+    /// Whether the controller-address field is expanded on the join screen.
+    /// Most users paste a complete link, so the field stays tucked away
+    /// until a bare code needs a platform address or the user asks to edit.
+    pub show_controller: bool,
     pub invite: String,
     /// Positive, transient confirmation (e.g. cleared local config after
     /// opting out).
@@ -71,8 +81,8 @@ pub struct Model {
     /// Background-service failure; cleared once the service reports a live
     /// status or a retry succeeds.
     pub service_error: Option<String>,
-    /// Pause/resume/revoke failure; cleared on the next attempt or a
-    /// successful action.
+    /// Pause/resume/revoke/open-link failure; cleared on the next attempt or
+    /// a successful action.
     pub action_error: Option<String>,
     pub busy: Option<Busy>,
     /// True between a successful service launch and the first status
@@ -82,7 +92,17 @@ pub struct Model {
     pub confirm_opt_out: bool,
     pub config: Option<LocalConfig>,
     pub wallet: WalletInfo,
+    /// False until the first successful wallet fetch; numbers show `—`
+    /// rather than a misleading zero before then.
+    pub wallet_loaded: bool,
     pub edge_status: Option<meow_iroh::EdgeStatus>,
+    /// False until the first status poll resolves, so startup says
+    /// "checking…" instead of flashing a red "not running".
+    pub status_checked: bool,
+    /// Consent versions fetched from the platform before agreeing.
+    pub terms: Option<JoinTerms>,
+    pub terms_loading: bool,
+    pub terms_error: Option<String>,
 }
 
 impl Default for Model {
@@ -99,11 +119,13 @@ impl Model {
 
     /// Offline-injectable model for headless verification.
     pub fn with_bridge(bridge: Arc<dyn Bridge>) -> Self {
+        let dark_mode = bridge.load_dark_mode().unwrap_or(false);
         Self {
             bridge,
             screen: Screen::Join,
-            dark_mode: false,
-            controller_url: DEFAULT_CONTROLLER.into(),
+            dark_mode,
+            controller_url: String::new(),
+            show_controller: false,
             invite: String::new(),
             notice: None,
             join_error: None,
@@ -116,7 +138,12 @@ impl Model {
             confirm_opt_out: false,
             config: None,
             wallet: WalletInfo::default(),
+            wallet_loaded: false,
             edge_status: None,
+            status_checked: false,
+            terms: None,
+            terms_loading: false,
+            terms_error: None,
         }
     }
 
@@ -128,21 +155,6 @@ impl Model {
         }
     }
 
-    /// QR / shareable invite link shown on the join screen.
-    pub fn join_link(&self) -> Option<String> {
-        let text = self.invite.trim();
-        if let Some((base, code)) = split_invite_url(text) {
-            return Some(format!("{base}/join/{code}"));
-        }
-        if let Some(code) = normalize_bare_code(text) {
-            return Some(format!(
-                "{}/join/{code}",
-                self.controller_url.trim_end_matches('/')
-            ));
-        }
-        None
-    }
-
     fn spawn<T: Send + 'static>(
         &self,
         work: impl FnOnce(Arc<dyn Bridge>) -> T + Send + 'static,
@@ -150,6 +162,16 @@ impl Model {
     ) -> Cmd<Msg> {
         let bridge = Arc::clone(&self.bridge);
         Cmd::task(move || into_msg(work(bridge)))
+    }
+
+    fn apply_invite_input(&mut self, invite: String) {
+        self.invite = invite;
+        self.join_error = None;
+        self.notice = None;
+        if let Some((base, code)) = split_invite_url(&self.invite) {
+            self.invite = format!("{base}/join/{code}");
+            self.controller_url = base;
+        }
     }
 
     fn human_error(err: &str) -> String {
@@ -257,10 +279,23 @@ impl App for Model {
 
     fn update(&mut self, _: Msg) {}
 
+    fn init_cmd(&mut self) -> Cmd<Msg> {
+        if self.config.is_some() && matches!(self.screen, Screen::Main | Screen::Details) {
+            self.refresh_cmd()
+        } else {
+            Cmd::none()
+        }
+    }
+
     fn update_with(&mut self, msg: Msg) -> Cmd<Msg> {
         match msg {
             Msg::ToggleTheme => {
                 self.dark_mode = !self.dark_mode;
+                self.bridge.save_dark_mode(self.dark_mode);
+                Cmd::none()
+            }
+            Msg::ToggleController => {
+                self.show_controller = !self.show_controller;
                 Cmd::none()
             }
             Msg::ControllerInput(url) => {
@@ -269,12 +304,33 @@ impl App for Model {
                 Cmd::none()
             }
             Msg::InviteInput(invite) => {
-                self.invite = invite;
+                self.apply_invite_input(invite);
+                Cmd::none()
+            }
+            Msg::PasteInvite => {
+                if self.busy.is_some() {
+                    return Cmd::none();
+                }
+                self.join_error = None;
+                self.spawn(|bridge| bridge.read_clipboard(), Msg::InvitePasted)
+            }
+            Msg::InvitePasted(Ok(text)) => {
+                let text = text.trim().to_owned();
+                if text.is_empty() {
+                    self.join_error = Some("剪贴板里没有文字，请先复制邀请码或邀请链接。".into());
+                } else {
+                    self.apply_invite_input(text);
+                }
+                Cmd::none()
+            }
+            Msg::InvitePasted(Err(_)) => {
+                self.join_error = Some("无法读取剪贴板，请手动粘贴邀请码或邀请链接。".into());
+                Cmd::none()
+            }
+            Msg::ClearInvite => {
+                self.invite.clear();
                 self.join_error = None;
                 self.notice = None;
-                if let Some((base, _)) = split_invite_url(&self.invite) {
-                    self.controller_url = base;
-                }
                 Cmd::none()
             }
             Msg::GoConsent => {
@@ -291,24 +347,47 @@ impl App for Model {
                 if let Some((base, code)) = split_invite_url(&invite) {
                     self.controller_url = base.clone();
                     self.invite = format!("{base}/join/{code}");
-                    self.screen = Screen::Consent;
-                    return Cmd::none();
-                }
-                if let Some(code) = normalize_bare_code(&invite) {
+                } else if let Some(code) = normalize_bare_code(&invite) {
                     self.invite = code;
-                    let controller = self.controller_url.trim();
+                    let controller = self.controller_url.trim().to_owned();
                     if !(controller.starts_with("https://") || controller.starts_with("http://")) {
+                        self.show_controller = true;
                         self.join_error = Some(
                             "请先填写平台给你的服务平台地址（以 https:// 开头），或直接粘贴完整邀请链接。"
                                 .into(),
                         );
                         return Cmd::none();
                     }
-                    self.screen = Screen::Consent;
+                    self.controller_url = controller;
+                } else {
+                    self.join_error = Some(
+                        "邀请码格式不对：应是以 inv- 开头共 40 位的邀请码，或完整的邀请链接。"
+                            .into(),
+                    );
                     return Cmd::none();
                 }
-                self.join_error = Some(
-                    "邀请码格式不对：应是以 inv- 开头共 40 位的邀请码，或完整的邀请链接。".into(),
+                self.screen = Screen::Consent;
+                self.terms = None;
+                self.terms_error = None;
+                self.terms_loading = true;
+                let controller = self.controller_url.clone();
+                self.spawn(
+                    move |bridge| bridge.fetch_join_terms(&controller),
+                    Msg::TermsFetched,
+                )
+            }
+            Msg::TermsFetched(Ok(terms)) => {
+                self.terms = Some(terms);
+                self.terms_loading = false;
+                self.terms_error = None;
+                Cmd::none()
+            }
+            Msg::TermsFetched(Err(_)) => {
+                self.terms = None;
+                self.terms_loading = false;
+                self.terms_error = Some(
+                    "暂时取不到当前条款版本，入网成功后会在「贡献明细」里显示本次同意的版本。"
+                        .into(),
                 );
                 Cmd::none()
             }
@@ -318,6 +397,9 @@ impl App for Model {
                 }
                 self.join_error = None;
                 self.notice = None;
+                self.terms = None;
+                self.terms_error = None;
+                self.terms_loading = false;
                 self.screen = Screen::Join;
                 Cmd::none()
             }
@@ -343,8 +425,13 @@ impl App for Model {
                 self.wallet_error = None;
                 self.service_error = None;
                 self.action_error = None;
+                self.terms = None;
+                self.terms_error = None;
+                self.terms_loading = false;
                 self.wallet = WalletInfo::default();
+                self.wallet_loaded = false;
                 self.edge_status = None;
+                self.status_checked = false;
                 // The invite is already consumed: install/start the service
                 // as a separate step so a service failure never invites a
                 // second join attempt.
@@ -363,6 +450,7 @@ impl App for Model {
             Msg::Refresh => self.refresh_cmd(),
             Msg::WalletFetched(wallet) => {
                 self.wallet = wallet;
+                self.wallet_loaded = true;
                 self.wallet_error = None;
                 Cmd::none()
             }
@@ -371,6 +459,7 @@ impl App for Model {
                 Cmd::none()
             }
             Msg::StatusFetched(status) => {
+                self.status_checked = true;
                 if let Some(_live) = &status {
                     self.waiting_service = false;
                     self.service_wait_ticks = 0;
@@ -482,8 +571,14 @@ impl App for Model {
                 self.confirm_opt_out = false;
                 self.config = None;
                 self.wallet = WalletInfo::default();
+                self.wallet_loaded = false;
                 self.edge_status = None;
+                self.status_checked = false;
                 self.invite.clear();
+                self.show_controller = false;
+                self.terms = None;
+                self.terms_loading = false;
+                self.terms_error = None;
                 self.notice = Some("已退出并撤销授权，本机配置已清除。".into());
                 self.join_error = None;
                 self.wallet_error = None;
@@ -497,6 +592,19 @@ impl App for Model {
             Msg::OptOutDone(Err(err)) => {
                 self.busy = None;
                 self.action_error = Some(Self::human_error(&err));
+                Cmd::none()
+            }
+            Msg::OpenTos(url) => {
+                self.action_error = None;
+                self.spawn(
+                    move |_| crate::bridge::open_external(&url),
+                    Msg::OpenTosDone,
+                )
+            }
+            Msg::OpenTosDone(Ok(())) => Cmd::none(),
+            Msg::OpenTosDone(Err(_)) => {
+                self.action_error =
+                    Some("没能打开浏览器，请手动把条款链接复制到浏览器打开。".into());
                 Cmd::none()
             }
         }
@@ -513,14 +621,26 @@ impl App for Model {
     }
 
     fn theme(&self) -> Theme {
-        Theme::from_accent(
-            150.0,
-            if self.dark_mode {
-                Mode::Dark
-            } else {
-                Mode::Light
-            },
-        )
+        let mode = if self.dark_mode {
+            Mode::Dark
+        } else {
+            Mode::Light
+        };
+        let mut theme = Theme::from_accent(150.0, mode);
+        // Solid accent fills (primary buttons, switches) carry white labels:
+        // step 9 of the accent ramp is too light for 4.5:1, so shift the
+        // solid role one step deeper and keep hover/active at least as dark.
+        let solid = theme.accents.step(10);
+        let [r, g, b, a] = solid.components;
+        theme.accent = solid;
+        if mode == Mode::Light {
+            theme.accent_hover = theme.accents.step(11);
+            theme.accent_active = theme.accents.step(12);
+        } else {
+            theme.accent_hover = Color::new([r * 0.9, g * 0.9, b * 0.9, a]);
+            theme.accent_active = Color::new([r * 0.8, g * 0.8, b * 0.8, a]);
+        }
+        theme
     }
 
     fn view(&self) -> Element<Msg> {

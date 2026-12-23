@@ -6,13 +6,12 @@ use std::sync::{Arc, Mutex};
 use fenestra::prelude::*;
 use fenestra::shell::Harness;
 use meow_edge_gui::bridge::Bridge;
-use meow_edge_gui::types::{LocalConfig, WalletInfo};
+use meow_edge_gui::types::{JoinTerms, LocalConfig, Screen, WalletInfo};
 use meow_edge_gui::ui::{Busy, Model, Msg};
 
 const INVITE: &str = "inv-0123456789abcdef0123456789abcdef0123";
 const INVITE_URL: &str = "https://cp.example.com/join/inv-0123456789abcdef0123456789abcdef0123";
 
-#[derive(Default)]
 struct FakeBridge {
     config: Mutex<Option<LocalConfig>>,
     wallet: Mutex<WalletInfo>,
@@ -22,6 +21,29 @@ struct FakeBridge {
     join_error: Mutex<Option<String>>,
     service_calls: AtomicUsize,
     ensure_service_error: Mutex<Option<String>>,
+    clipboard: Mutex<Result<String, String>>,
+    terms_error: Mutex<Option<String>>,
+    terms_calls: AtomicUsize,
+    dark_pref: Mutex<Option<bool>>,
+}
+
+impl Default for FakeBridge {
+    fn default() -> Self {
+        Self {
+            config: Mutex::new(None),
+            wallet: Mutex::new(WalletInfo::default()),
+            status: Mutex::new(None),
+            commands: Mutex::new(Vec::new()),
+            revoked: AtomicBool::new(false),
+            join_error: Mutex::new(None),
+            service_calls: AtomicUsize::new(0),
+            ensure_service_error: Mutex::new(None),
+            clipboard: Mutex::new(Ok(String::new())),
+            terms_error: Mutex::new(None),
+            terms_calls: AtomicUsize::new(0),
+            dark_pref: Mutex::new(None),
+        }
+    }
 }
 
 impl FakeBridge {
@@ -43,8 +65,17 @@ fn sample_config() -> LocalConfig {
         subject_id: "subject-a".into(),
         wallet_token: "wlt-0123456789abcdef0123456789abcdef0123".into(),
         gateway_id: "b".repeat(64),
+        agreement_version: "residential-edge-v1".into(),
+        terms_version: "residential-use-v1".into(),
         consent_text: None,
         tos_url: None,
+    }
+}
+
+fn sample_terms() -> JoinTerms {
+    JoinTerms {
+        agreement_version: "residential-edge-v1".into(),
+        terms_version: "residential-use-v1".into(),
     }
 }
 
@@ -123,6 +154,26 @@ impl Bridge for FakeBridge {
         *self.config.lock().unwrap() = None;
         Ok(())
     }
+
+    fn read_clipboard(&self) -> Result<String, String> {
+        self.clipboard.lock().unwrap().clone()
+    }
+
+    fn fetch_join_terms(&self, _: &str) -> Result<JoinTerms, String> {
+        self.terms_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(err) = self.terms_error.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok(sample_terms())
+    }
+
+    fn load_dark_mode(&self) -> Option<bool> {
+        *self.dark_pref.lock().unwrap()
+    }
+
+    fn save_dark_mode(&self, dark: bool) {
+        *self.dark_pref.lock().unwrap() = Some(dark);
+    }
 }
 
 fn has(h: &Harness<Model>, needle: &str) -> bool {
@@ -134,20 +185,27 @@ fn joined_model(dark: bool) -> Model {
     model.dark_mode = dark;
     model.bootstrap();
     model.wallet = sample_wallet();
+    model.wallet_loaded = true;
     model.edge_status = Some(sample_status());
+    model.status_checked = true;
     model
+}
+
+fn fill_controller(h: &mut Harness<Model>) {
+    h.update(Msg::ToggleController);
+    h.update(Msg::ControllerInput("https://cp.example.com".into()));
 }
 
 fn harness(bridge: Arc<dyn Bridge>) -> Harness<Model> {
     Harness::new(
         Model::with_bridge(bridge),
         Theme::from_accent(150.0, Mode::Light),
-        (860, 620),
+        (860, 700),
     )
 }
 
-fn render_fixture(name: &str, app: Model, steps: &[Msg], theme: Theme) {
-    let mut h = Harness::new(app, theme, (860, 620));
+fn render_fixture_at(name: &str, app: Model, steps: &[Msg], theme: Theme, size: (u32, u32)) {
+    let mut h = Harness::new(app, theme, size);
     h.set_system_fonts(true);
     for msg in steps {
         h.update(msg.clone());
@@ -156,6 +214,10 @@ fn render_fixture(name: &str, app: Model, steps: &[Msg], theme: Theme) {
     image
         .save(std::env::temp_dir().join(name))
         .expect("save snapshot");
+}
+
+fn render_fixture(name: &str, app: Model, steps: &[Msg], theme: Theme) {
+    render_fixture_at(name, app, steps, theme, (860, 700));
 }
 
 fn live_nodes(h: &Harness<Model>) -> usize {
@@ -176,6 +238,7 @@ fn live_nodes(h: &Harness<Model>) -> usize {
 fn renders_all_screens_headlessly() {
     let light = Theme::from_accent(150.0, Mode::Light);
     let dark = Theme::from_accent(150.0, Mode::Dark);
+    let terms = sample_terms();
 
     render_fixture(
         "meow_edge_gui_join.png",
@@ -190,17 +253,34 @@ fn renders_all_screens_headlessly() {
         light.clone(),
     );
     render_fixture(
+        "meow_edge_gui_join_error.png",
+        Model::with_bridge(Arc::new(FakeBridge::default())),
+        &[
+            Msg::InviteInput(INVITE_URL.into()),
+            Msg::GoConsent,
+            Msg::TermsFetched(Ok(terms.clone())),
+            Msg::AcceptAndJoin,
+            Msg::Joined(Err("join rejected: invite_expired".into())),
+        ],
+        light.clone(),
+    );
+    render_fixture(
         "meow_edge_gui_consent.png",
         Model::with_bridge(Arc::new(FakeBridge::default())),
-        &[Msg::InviteInput(INVITE.into()), Msg::GoConsent],
+        &[
+            Msg::InviteInput(INVITE_URL.into()),
+            Msg::GoConsent,
+            Msg::TermsFetched(Ok(terms.clone())),
+        ],
         light.clone(),
     );
     render_fixture(
         "meow_edge_gui_consent_error.png",
         Model::with_bridge(Arc::new(FakeBridge::default())),
         &[
-            Msg::InviteInput(INVITE.into()),
+            Msg::InviteInput(INVITE_URL.into()),
             Msg::GoConsent,
+            Msg::TermsFetched(Ok(terms)),
             Msg::AcceptAndJoin,
             Msg::Joined(Err("join rejected: invite_expired".into())),
         ],
@@ -213,12 +293,46 @@ fn renders_all_screens_headlessly() {
         light.clone(),
     );
     render_fixture(
+        "meow_edge_gui_main_dark.png",
+        joined_model(true),
+        &[],
+        dark.clone(),
+    );
+    render_fixture(
+        "meow_edge_gui_main_loading.png",
+        {
+            let mut model = Model::with_bridge(Arc::new(FakeBridge::with_joined()));
+            model.bootstrap();
+            model
+        },
+        &[],
+        light.clone(),
+    );
+    render_fixture_at(
+        "meow_edge_gui_main_min.png",
+        joined_model(false),
+        &[],
+        light.clone(),
+        (680, 480),
+    );
+    render_fixture(
         "meow_edge_gui_details.png",
         joined_model(false),
         &[Msg::GoDetails],
         light.clone(),
     );
-    render_fixture("meow_edge_gui_main_dark.png", joined_model(true), &[], dark);
+    render_fixture(
+        "meow_edge_gui_details_dark.png",
+        joined_model(true),
+        &[Msg::GoDetails],
+        dark,
+    );
+    render_fixture(
+        "meow_edge_gui_modal.png",
+        joined_model(false),
+        &[Msg::OptOut],
+        light,
+    );
 }
 
 #[test]
@@ -230,8 +344,7 @@ fn join_consent_main_and_opt_out_flow() {
     assert!(h
         .query(&by::label_contains("把闲置网络变成站内积分"))
         .is_some());
-    h.update(Msg::ControllerInput("https://cp.example.com".into()));
-    h.update(Msg::InviteInput(INVITE.into()));
+    h.update(Msg::InviteInput(INVITE_URL.into()));
     assert!(has(&h, "下一步：阅读并同意"));
 
     h.update(Msg::GoConsent);
@@ -242,13 +355,20 @@ fn join_consent_main_and_opt_out_flow() {
     assert!(h
         .query(&by::label_contains("自己的节点不产生积分"))
         .is_some());
+    // The live consent versions are fetched before agreeing.
+    h.run_effects();
+    assert!(has(&h, "本次同意将记录的版本"));
+    assert!(has(&h, "residential-edge-v1"));
+    assert!(has(&h, "residential-use-v1"));
 
     h.update(Msg::AcceptAndJoin);
     assert!(h.run_effects() > 0);
     assert_eq!(bridge.service_calls.load(Ordering::SeqCst), 1);
-    assert!(has(&h, "今日贡献"));
-    assert!(has(&h, "累计积分"));
+    assert!(has(&h, "可用积分"));
     assert!(has(&h, "明日可用"));
+    assert!(has(&h, "今日贡献"));
+    assert!(has(&h, "86 分"));
+    assert!(has(&h, "40 分"));
     assert!(has(&h, "18 分"));
     assert!(has(&h, "运行中 · 正在贡献"));
     assert!(has(&h, "退出并撤销授权"));
@@ -263,6 +383,10 @@ fn join_consent_main_and_opt_out_flow() {
 
     h.update(Msg::GoDetails);
     assert!(has(&h, "203.0.113.7"));
+    assert!(has(&h, "本次转发（服务启动以来）"));
+    assert!(has(&h, "同意的协议版本"));
+    assert!(has(&h, "residential-edge-v1"));
+    assert!(!has(&h, "累计转发"));
     h.run_effects();
 
     // Opt-out is a two-step flow: opening the dialog has no side effect.
@@ -292,10 +416,35 @@ fn bootstrap_reads_existing_edge_config_and_shows_wallet() {
     let bridge = Arc::new(FakeBridge::with_joined());
     let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
     assert!(has(&h, "运行状态"));
+    // Before the first poll resolves, values say loading instead of zero.
+    assert!(has(&h, "正在检查后台服务…"));
+    assert!(has(&h, "正在读取积分…"));
+    assert!(!has(&h, "0 分"));
     h.update(Msg::Refresh);
     assert!(h.run_effects() > 0);
-    assert!(has(&h, "18 分"));
+    assert!(has(&h, "86 分"));
     assert!(has(&h, "40 分"));
+    assert!(!has(&h, "正在读取积分…"));
+}
+
+#[test]
+fn wallet_cards_prioritise_available_and_explain_the_numbers() {
+    let h = Harness::new(
+        joined_model(false),
+        Theme::from_accent(150.0, Mode::Light),
+        (860, 700),
+    );
+    assert!(has(&h, "可用积分"));
+    assert!(has(&h, "明日可用"));
+    assert!(has(&h, "今日贡献"));
+    // 累计 is secondary on the main page and lives on the details page.
+    assert!(!has(&h, "累计积分"));
+    assert!(has(
+        &h,
+        "可用 86 分 + 冻结中 40 分 = 账户余额 126 分；累计获得 126 分。"
+    ));
+    assert!(has(&h, "冻结中的积分约一天后自动转为可用"));
+    assert_eq!(h.get_all(&by::label("—")).len(), 0);
 }
 
 #[test]
@@ -303,8 +452,10 @@ fn join_errors_are_shown_in_plain_language() {
     let bridge = Arc::new(FakeBridge::default());
     *bridge.join_error.lock().unwrap() = Some("join rejected: invite_expired".into());
     let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
+    fill_controller(&mut h);
     h.update(Msg::InviteInput(INVITE.into()));
     h.update(Msg::GoConsent);
+    assert_eq!(h.app().screen, Screen::Consent);
     h.update(Msg::AcceptAndJoin);
     assert!(h.run_effects() > 0);
     assert!(h
@@ -335,35 +486,143 @@ fn invite_link_autofills_controller_and_normalises_codes() {
     assert!(h
         .query(&by::role(Semantics::TextInput { multiline: false }).name("邀请码或邀请链接"))
         .is_some());
+    // The platform address stays tucked away until the user asks for it.
+    assert!(h
+        .query(&by::role(Semantics::TextInput { multiline: false }).name("服务平台地址"))
+        .is_none());
+    h.update(Msg::ToggleController);
     assert!(h
         .query(&by::role(Semantics::TextInput { multiline: false }).name("服务平台地址"))
         .is_some());
     h.update(Msg::GoConsent);
-    assert_eq!(h.app().screen, meow_edge_gui::types::Screen::Consent);
+    assert_eq!(h.app().screen, Screen::Consent);
     assert_eq!(h.app().invite, INVITE_URL);
-    assert_eq!(h.app().join_link().as_deref(), Some(INVITE_URL));
+    assert_eq!(h.app().controller_url, "https://cp.example.com");
 
     // Bare uppercase code: normalised and paired with the controller field.
     let bridge = Arc::new(FakeBridge::default());
     let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
+    h.update(Msg::ToggleController);
     h.update(Msg::ControllerInput("https://cp.example.com".into()));
     h.update(Msg::InviteInput(format!(
         "  {}  ",
         INVITE.to_ascii_uppercase()
     )));
     h.update(Msg::GoConsent);
-    assert_eq!(h.app().screen, meow_edge_gui::types::Screen::Consent);
+    assert_eq!(h.app().screen, Screen::Consent);
     assert_eq!(h.app().invite, INVITE);
-    assert_eq!(h.app().join_link().as_deref(), Some(INVITE_URL));
+    assert_eq!(h.app().controller_url, "https://cp.example.com");
+
+    // A bare code without a controller opens the address field and explains.
+    let bridge = Arc::new(FakeBridge::default());
+    let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
+    h.update(Msg::InviteInput(INVITE.into()));
+    h.update(Msg::GoConsent);
+    assert_eq!(h.app().screen, Screen::Join);
+    assert!(h.app().show_controller);
+    assert!(has(&h, "请先填写平台给你的服务平台地址"));
+    assert_eq!(bridge.terms_calls.load(Ordering::SeqCst), 0);
+    h.update(Msg::ControllerInput("https://cp.example.com".into()));
+    h.update(Msg::GoConsent);
+    assert_eq!(h.app().screen, Screen::Consent);
 
     // Malformed input stays on Join with the error next to the fields.
     let bridge = Arc::new(FakeBridge::default());
     let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
     h.update(Msg::InviteInput("not-an-invite".into()));
     h.update(Msg::GoConsent);
-    assert_eq!(h.app().screen, meow_edge_gui::types::Screen::Join);
+    assert_eq!(h.app().screen, Screen::Join);
     assert!(has(&h, "邀请码格式不对"));
     assert!(h.app().join_error.is_some());
+    assert_eq!(bridge.terms_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn paste_clear_and_controller_toggle_work() {
+    let bridge = Arc::new(FakeBridge::default());
+    *bridge.clipboard.lock().unwrap() = Ok(format!(
+        "  https://cp.example.com/join/{}  \n",
+        INVITE.to_ascii_uppercase()
+    ));
+    let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
+
+    assert!(h.query(&by::role(Semantics::Button).name("粘贴")).is_some());
+    h.update(Msg::PasteInvite);
+    assert!(h.run_effects() > 0);
+    assert_eq!(h.app().invite, INVITE_URL);
+    assert_eq!(h.app().controller_url, "https://cp.example.com");
+    assert!(h.app().join_error.is_none());
+
+    h.update(Msg::ToggleController);
+    assert!(h
+        .query(&by::role(Semantics::TextInput { multiline: false }).name("服务平台地址"))
+        .is_some());
+    h.update(Msg::InviteInput("broken".into()));
+    h.update(Msg::GoConsent);
+    assert!(has(&h, "邀请码格式不对"));
+    h.update(Msg::ClearInvite);
+    assert!(h.app().invite.is_empty());
+    assert!(h.app().join_error.is_none());
+    assert!(!has(&h, "邀请码格式不对"));
+
+    // Empty or unreadable clipboard gives a plain-language explanation.
+    *bridge.clipboard.lock().unwrap() = Ok("   \n".into());
+    h.update(Msg::PasteInvite);
+    h.run_effects();
+    assert!(has(&h, "剪贴板里没有文字"));
+    *bridge.clipboard.lock().unwrap() = Err("no clipboard tool".into());
+    h.update(Msg::PasteInvite);
+    h.run_effects();
+    assert!(has(&h, "无法读取剪贴板"));
+    assert!(h.app().invite.is_empty());
+}
+
+#[test]
+fn consent_shows_live_terms_and_handles_lookup_failure() {
+    let bridge = Arc::new(FakeBridge::default());
+    let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
+    fill_controller(&mut h);
+    h.update(Msg::InviteInput(INVITE.into()));
+    h.update(Msg::GoConsent);
+    assert_eq!(h.app().screen, Screen::Consent);
+    assert_eq!(h.pending_effects(), 1);
+    assert!(has(&h, "正在获取当前条款版本…"));
+    assert!(h.run_effects() > 0);
+    assert_eq!(bridge.terms_calls.load(Ordering::SeqCst), 1);
+    assert!(has(&h, "本次同意将记录的版本"));
+    assert!(has(&h, "residential-edge-v1"));
+    assert!(has(&h, "residential-use-v1"));
+
+    let bridge = Arc::new(FakeBridge::default());
+    *bridge.terms_error.lock().unwrap() = Some("timeout".into());
+    let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
+    fill_controller(&mut h);
+    h.update(Msg::InviteInput(INVITE.into()));
+    h.update(Msg::GoConsent);
+    assert_eq!(h.app().screen, Screen::Consent);
+    assert!(h.run_effects() > 0);
+    assert!(has(&h, "暂时取不到当前条款版本"));
+    assert!(has(&h, "同意并开启"));
+    assert!(h.app().terms.is_none());
+}
+
+#[test]
+fn theme_choice_is_persisted_through_bridge() {
+    let bridge = Arc::new(FakeBridge::default());
+    let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
+    assert!(!h.app().dark_mode);
+    h.update(Msg::ToggleTheme);
+    assert!(h.app().dark_mode);
+    assert_eq!(*bridge.dark_pref.lock().unwrap(), Some(true));
+    let reopened = Model::with_bridge(Arc::clone(&bridge) as Arc<dyn Bridge>);
+    assert!(reopened.dark_mode);
+    assert_eq!(
+        reopened.theme().mode,
+        Mode::Dark,
+        "saved choice restores the dark theme on the next launch"
+    );
+    h.update(Msg::ToggleTheme);
+    assert_eq!(*bridge.dark_pref.lock().unwrap(), Some(false));
 }
 
 #[test]
@@ -371,8 +630,11 @@ fn duplicate_actions_are_ignored_while_busy() {
     // Join cannot be submitted twice while the first request is in flight.
     let bridge = Arc::new(FakeBridge::default());
     let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
+    fill_controller(&mut h);
     h.update(Msg::InviteInput(INVITE.into()));
     h.update(Msg::GoConsent);
+    assert_eq!(h.app().screen, Screen::Consent);
+    h.run_effects();
     h.update(Msg::AcceptAndJoin);
     assert_eq!(h.pending_effects(), 1);
     assert_eq!(h.app().busy, Some(Busy::Join));
@@ -433,8 +695,10 @@ fn service_failure_after_join_can_be_retried() {
     *bridge.status.lock().unwrap() = None;
     *bridge.ensure_service_error.lock().unwrap() = Some("launchctl failed".into());
     let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
+    fill_controller(&mut h);
     h.update(Msg::InviteInput(INVITE.into()));
     h.update(Msg::GoConsent);
+    assert_eq!(h.app().screen, Screen::Consent);
     h.update(Msg::AcceptAndJoin);
     assert!(h.run_effects() > 0);
 
@@ -462,6 +726,7 @@ fn main_without_service_disables_switch_and_offers_start() {
     let bridge = Arc::new(FakeBridge::with_joined());
     *bridge.status.lock().unwrap() = None;
     let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
+    h.run_effects();
     assert!(has(&h, "后台服务未启动"));
     assert!(has(&h, "启动服务"));
     let switches = h.get_all(&by::role(Semantics::Switch { on: false }));
@@ -485,7 +750,7 @@ fn layout_is_centred_pinned_to_bottom_and_equal_width() {
     let h = Harness::new(
         joined_model(false),
         Theme::from_accent(150.0, Mode::Light),
-        (860, 620),
+        (860, 700),
     );
 
     // Content column is capped at 720px and centred in the 860px window.
@@ -499,14 +764,14 @@ fn layout_is_centred_pinned_to_bottom_and_equal_width() {
         "footer width={}",
         footer.width()
     );
-    assert!((footer.y1 - 620.0).abs() < 0.6, "footer y1={}", footer.y1);
+    assert!((footer.y1 - 700.0).abs() < 0.6, "footer y1={}", footer.y1);
     let privacy = h.get(&by::label_contains("不访问你的局域网")).rect;
-    assert!(privacy.y0 > 540.0, "privacy y0={}", privacy.y0);
+    assert!(privacy.y0 > 620.0, "privacy y0={}", privacy.y0);
 
     // The three stat cards share the content width equally.
-    let first = h.get(&by::label("今日贡献")).rect.x0;
-    let second = h.get(&by::label("累计积分")).rect.x0;
-    let third = h.get(&by::label("明日可用")).rect.x0;
+    let first = h.get(&by::label("可用积分")).rect.x0;
+    let second = h.get(&by::label("明日可用")).rect.x0;
+    let third = h.get(&by::label("今日贡献")).rect.x0;
     let gap_a = second - first;
     let gap_b = third - second;
     assert!(gap_a > 200.0, "card step too small: {gap_a}");
@@ -531,7 +796,7 @@ fn layout_is_centred_pinned_to_bottom_and_equal_width() {
         "min footer y1={}",
         footer.y1
     );
-    let third = h.get(&by::label("明日可用")).rect.x0;
+    let third = h.get(&by::label("今日贡献")).rect.x0;
     // (632 - 2*16) / 3 = 200px cards: third card starts at 456, label at 480.
     assert!((third - 480.0).abs() < 2.0, "min third label x0={third}");
 }

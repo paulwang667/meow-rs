@@ -26,9 +26,22 @@ pub struct LocalConfig {
     pub wallet_token: String,
     pub gateway_id: String,
     #[serde(default)]
+    pub agreement_version: String,
+    #[serde(default)]
+    pub terms_version: String,
+    #[serde(default)]
     pub consent_text: Option<String>,
     #[serde(default)]
     pub tos_url: Option<String>,
+}
+
+/// Consent versions the server would record for a join, fetched before the
+/// user clicks agree (`GET /api/v1/billing/join/terms`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JoinTerms {
+    pub agreement_version: String,
+    pub terms_version: String,
 }
 
 /// Read-only wallet summary returned by `GET /api/v1/billing/wallet/summary`.
