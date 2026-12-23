@@ -425,6 +425,17 @@ fn renders_all_screens_headlessly() {
         &[Msg::GoDetails],
         light.clone(),
     );
+    render_fixture(
+        "meow_edge_gui_details_stopped.png",
+        {
+            let mut model = joined_model(false);
+            model.edge_status = None;
+            model.status_checked = true;
+            model
+        },
+        &[Msg::GoDetails],
+        light.clone(),
+    );
     let with_terms = joined_model_with(false, |cfg| {
         cfg.consent_text = Some("平台补充说明：本平台仅在站内结算贡献积分。".into());
         cfg.tos_url = Some("https://cp.example.com/terms".into());
@@ -458,6 +469,8 @@ fn join_consent_main_and_opt_out_flow() {
     assert!(h
         .query(&by::label_contains("把闲置网络变成站内积分"))
         .is_some());
+    // The empty-field helper explains both accepted forms up front.
+    assert!(has(&h, "粘贴完整链接会自动识别平台地址"));
     h.update(Msg::InviteInput(INVITE_URL.into()));
     assert!(has(&h, "下一步：阅读并同意"));
 
@@ -1083,6 +1096,35 @@ fn service_failure_after_join_can_be_retried() {
 }
 
 #[test]
+fn status_hints_explain_paused_and_connecting_states() {
+    let theme = Theme::from_accent(150.0, Mode::Light);
+
+    // Paused by the user: the switch is off and the status line says how to
+    // resume, so the quiet state never reads as missing data or a failure.
+    let mut paused = joined_model(false);
+    paused.edge_status.as_mut().unwrap().paused = true;
+    let h = Harness::new(paused, theme.clone(), (860, 700));
+    assert!(has(&h, "已暂停"));
+    assert!(has(&h, "打开右侧开关即可继续"));
+    let switches = h.get_all(&by::role(Semantics::Switch { on: false }));
+    assert_eq!(switches.len(), 1);
+    assert!(!switches[0].disabled);
+
+    // Running but not yet connected: the status line says it will refresh
+    // on its own rather than leaving the user to guess.
+    let mut connecting = joined_model(false);
+    connecting.edge_status.as_mut().unwrap().connected = false;
+    let h = Harness::new(connecting, theme.clone(), (860, 700));
+    assert!(has(&h, "运行中 · 正在连接"));
+    assert!(has(&h, "稍候会自动刷新"));
+
+    // A healthy connected edge shows no extra guidance.
+    let h = Harness::new(joined_model(false), theme, (860, 700));
+    assert!(!has(&h, "打开右侧开关即可继续"));
+    assert!(!has(&h, "稍候会自动刷新"));
+}
+
+#[test]
 fn main_without_service_disables_switch_and_offers_start() {
     let bridge = Arc::new(FakeBridge::with_joined());
     *bridge.status.lock().unwrap() = None;
@@ -1100,6 +1142,13 @@ fn main_without_service_disables_switch_and_offers_start() {
     h.update(Msg::TogglePause);
     assert_eq!(h.pending_effects(), 0);
     assert!(bridge.commands.lock().unwrap().is_empty());
+
+    // The details page carries the same state panel and recovery action.
+    h.update(Msg::GoDetails);
+    assert_eq!(h.get_all(&by::label("未运行")).len(), 2);
+    assert!(has(&h, "后台服务没有运行"));
+    assert!(has(&h, "启动服务"));
+    h.update(Msg::GoMain);
 
     h.update(Msg::EnsureService);
     assert!(h.run_effects() > 0);

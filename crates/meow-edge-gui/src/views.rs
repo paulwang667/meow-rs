@@ -251,7 +251,17 @@ fn join_view(m: &Model) -> Element<Msg> {
     if let Some(notice) = &m.notice {
         fields.push(success_banner(notice));
     }
-    fields.push(field("邀请码或邀请链接", invite_input));
+    // The empty-field hint stays put while typing (no layout jump) and tells
+    // a first-time user what both accepted forms do.
+    fields.push(
+        col().w_full().gap(SP1).children([
+            text("邀请码或邀请链接")
+                .size(TextSize::Sm)
+                .weight(Weight::Medium),
+            invite_input,
+            secondary_text("邀请码或完整邀请链接都可以；粘贴完整链接会自动识别平台地址。"),
+        ]),
+    );
     fields.push(
         row()
             .gap(SP2)
@@ -439,6 +449,20 @@ fn main_view(m: &Model) -> Element<Msg> {
     }
 
     let mut children: Vec<Element<Msg>> = vec![page_title("运行概览")];
+    // A paused or reconnecting edge explains itself next to the status line,
+    // so the quiet state never looks like missing data or a failure.
+    let status_hint = match live {
+        Some(s) if s.running && s.paused => Some("打开右侧开关即可继续"),
+        Some(s) if s.running && !s.connected => Some("稍候会自动刷新"),
+        _ => None,
+    };
+    let mut status_line: Vec<Element<Msg>> = vec![
+        badge_dot(st),
+        text(label).size(TextSize::Base).weight(Weight::Medium),
+    ];
+    if let Some(hint) = status_hint {
+        status_line.push(secondary_text(hint));
+    }
     children.push(
         row()
             .w_full()
@@ -450,10 +474,7 @@ fn main_view(m: &Model) -> Element<Msg> {
             .children([
                 col().live().gap(SP1).children([
                     secondary_text("运行状态"),
-                    row().gap(SP2).items_center().children([
-                        badge_dot(st),
-                        text(label).size(TextSize::Base).weight(Weight::Medium),
-                    ]),
+                    row().gap(SP2).items_center().children(status_line),
                 ]),
                 col().gap(SP1).items_end().children(switch_side),
             ]),
@@ -706,6 +727,11 @@ fn details_view(m: &Model) -> Element<Msg> {
         .unwrap_or("—");
 
     let mut children: Vec<Element<Msg>> = vec![page_title("贡献明细")];
+    // The details page carries the same service state panel, so a stopped
+    // service can be restarted here without going back to the overview.
+    if let Some(panel) = service_banner(m) {
+        children.push(panel);
+    }
     if let Some(err) = &m.wallet_error {
         children.push(wallet_error_banner(err));
     }
