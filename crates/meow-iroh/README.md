@@ -379,6 +379,19 @@ mature, risk/compliance rejections and ingest HTTP failures are on
 daily reports are described in `docs/runbooks/billing.md` and
 `docs/specs/meow-billing-p2-plan.md` §10.
 
+## One-step onboarding (P3, phase 1)
+
+`meow iroh-join <invite-url-or-code> --controller <https://cp...> --accept [--install-service]`
+generates a stable edge key (`~/.meow/edge.key`, 0600), calls the controller's
+public `POST /api/v1/billing/join` with the full EndpointId and observed egress
+IP, and writes `~/.meow/edge.json` (0600) containing the gateway bootstrap and
+a per-edge `report_token`. Then `meow iroh-edge --config ~/.meow/edge.json`
+runs with zero flags, and a dedicated OS thread reports egress IP changes to
+`POST /api/v1/billing/ingest/edges/{edge_id}/egress` every 300s using that
+scoped token. `--egress-probe-url` / `MEOW_IROH_EGRESS_PROBE_URL` overrides the
+plain-HTTP echo endpoint (default `http://api.ipify.org`). See
+`docs/specs/edge-onboarding-plan.md` (§7 specifies fenestra as the phase-2 native GUI framework) and `docs/runbooks/billing.md` §8.
+
 ## Tests
 
 ```bash

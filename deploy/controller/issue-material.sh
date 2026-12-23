@@ -74,6 +74,14 @@
 # rejections and ingest failures; gateway /api/iroh/metrics/prometheus exposes
 # spool backlog and ingest error counters. See docs/runbooks/billing.md.
 #
+# One-step onboarding (P3): admin issues a one-time invite with
+# POST /api/v1/billing/invites (high-entropy code returned once; only its
+# SHA-256 digest is stored in billing.invites_file, 0600). The end user runs
+# `meow iroh-join <invite-url-or-code> --accept [--install-service]`, which
+# generates a stable edge key, calls the public POST /api/v1/billing/join with
+# its EndpointId, and saves ~/.meow/edge.json (0600) plus a per-edge egress
+# report token. BillingRuntimeConfig.invites_file defaults to invites.json
+# next to ledger.wal. Revoke invites with POST .../invites/{code_hash}/revoke.
 # Requires: openssl (3.x), POSIX sh utilities.
 
 set -euo pipefail
@@ -102,7 +110,7 @@ while [[ $# -gt 0 ]]; do
     --force) FORCE=1; shift ;;
     --rotate-ca) ROTATE_CA=1; FORCE=1; shift ;;
     -h|--help)
-      sed -n '2,77p' "$0"
+      sed -n '2,85p' "$0"
       exit 0
       ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -269,6 +277,7 @@ cat > "$CTRL_JSON" <<EOF
     "identities_file": "$OUT_DIR/billing/identities.json",
     "rates_file": "$OUT_DIR/billing/rates.json",
     "authenticity_file": "$OUT_DIR/billing/authenticity.json",
+    "invites_file": "$OUT_DIR/billing/invites.json",
     "authenticity": {
       "require_verification": true,
       "terms_version": "residential-use-v1",

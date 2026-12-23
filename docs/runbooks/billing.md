@@ -19,7 +19,7 @@
 | `reconcile_interval_secs` | `300` | 周期对账：audit vs ledger 差异告警（P2-6） |
 | `report_interval_secs` | `3600` | 日结报表任务检查周期；每个 UTC 日只发布一次（P2-6） |
 | `ingest_token` | 必填才能启用 ingest | 专用网关 ingest Bearer token（`SecretRef`，与 RBAC 分离） |
-| `ownership_file` / `identities_file` / `rates_file` / `authenticity_file` | `wal_dir/*.json` | 归属、身份图谱、费率表、合规状态持久化（0600） |
+| `ownership_file` / `identities_file` / `rates_file` / `authenticity_file` / `invites_file` | `wal_dir/*.json` | 归属、身份图谱、费率表、合规状态、一次性邀请码持久化（0600；P3） |
 | `authenticity` | `require_verification: true` | 离线网络表 `network_table_file`、条款版本、目标域名黑名单 |
 | `risk` | 默认整数限额 | 信任冻结期 `trust_freeze_ms`（默认 24h）、日计分/预扣上限等 |
 
@@ -106,6 +106,18 @@
 ## 7. 数据保留与安全
 
 - 审计、合规历史和报表接口均不返回原始凭证、token 或完整出口 IP；日志禁止输出 secret。
-- 状态文件（`ownership.json`、`identities.json`、`rates.json`、`authenticity.json`）为 0600 原子重写；损坏或版本不符时启动 fail-closed，修复前不会带病对外服务。
+- 状态文件（`ownership.json`、`identities.json`、`rates.json`、`authenticity.json`、`invites.json`）为 0600 原子重写；损坏或版本不符时启动 fail-closed，修复前不会带病对外服务。
 - 报表与 top 列表含账号 id（`provider:{owner}` / `consumer:{credential_hash}`），仅供管控面 viewer+ 查看；对外分享前请脱敏。
 - 长期指标留存：由 Prometheus/VictoriaMetrics 抓取上述两个端点；本进程仅保留有界内存/累计计数。
+
+## 8. 一步到位入网（P3，阶段 1 后端闭环）
+
+设计见 `docs/specs/edge-onboarding-plan.md`。用户侧从「7 步手工」收敛为「扫码/邀请码 + 一条命令」，平台侧从 5 个手工 API 收敛为「签发一个邀请码」：
+
+1. **签发邀请码**（admin）：`POST /api/v1/billing/invites`，body 含 `owner_id`、`subject_id`、可选 `credential_hash`（把消费凭证与贡献 owner 绑到同一主体，保证 `same_subject` 自交易拦截）、`bootstrap: {gateway_id, relay_urls, consent_text, tos_url}`、`ttl_secs`（默认 3600）、`max_uses`（默认 1）。响应中的 `invite_code`（`inv-<36 hex>`）**只返回一次**；仅其 SHA-256 `code_hash` 落 `invites.json`（0600）。
+2. **端上入网**（公开路由，不需要 RBAC 或 ingest token）：用户运行 `meow iroh-join <invite-url-or-code> --controller <https://cp...> --accept [--install-service]`。CLI 生成 `~/.meow/edge.key`（0600）、调用 `POST /api/v1/billing/join` 提交完整 EndpointId 与自探测出口 IP，服务端自动完成 owner 协议绑定、当前版本条款接受、身份图谱主体绑定、出口 IP 首次合规分类，返回 bootstrap 与仅限该 edge 的 `report_token`（`rpt-...`）；CLI 写入 `~/.meow/edge.json`（0600）并可安装用户级后台服务。
+3. **日常运行**：`meow iroh-edge --config ~/.meow/edge.json` 零参数启动；edge 的专用 OS 线程按 300s 周期复用 `POST /api/v1/billing/ingest/edges/{edge_id}/egress` 自动上报出口 IP，使用 `report_token`（不能调用 reserve/finalize）；探测 URL 可由 `--egress-probe-url` / `MEOW_IROH_EGRESS_PROBE_URL` 覆盖。
+4. **撤销与审计**：`POST /api/v1/billing/invites/{code_hash}/revoke`（admin）立即失效；审计动作 `billing.invite.issue`、`billing.invite.revoke`、`billing.edge.join`（不含明文邀请码或原始出口 IP）；`GET /api/v1/billing/invites`（viewer）只列脱敏摘要。邀请码过期/撤销/次数耗尽/身份冲突均 fail-closed，幂等重连同一 edge 允许但会轮换 `report_token`。
+5. **双重身份口径**：同一用户可同时作为贡献者与消费者，用贡献积分消费**他人** edge；消费自己的 edge 命中 `risk:same_subject`，只释放预扣不计分（P2-3）。新贡献积分默认 24h pending，需在界面/说明中解释「明日可用」。
+
+阶段 2 桌面 GUI 采用 fenestra 纯 Rust 原生框架（`/Volumes/ext-data/projects/fenestra`，无 WebView），与后台服务解耦；详见 `docs/specs/edge-onboarding-plan.md` §7。

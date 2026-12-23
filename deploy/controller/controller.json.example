@@ -52,6 +52,7 @@
     "identities_file": "/var/lib/meow-controller/billing/identities.json",
     "rates_file": "/var/lib/meow-controller/billing/rates.json",
     "authenticity_file": "/var/lib/meow-controller/billing/authenticity.json",
+    "invites_file": "/var/lib/meow-controller/billing/invites.json",
     "authenticity": {
       "require_verification": true,
       "terms_version": "residential-use-v1",

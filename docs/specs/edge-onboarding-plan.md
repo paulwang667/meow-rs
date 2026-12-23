@@ -1,0 +1,120 @@
+# Spec: 端上用户一步到位入网与「一个账号、一个钱包、双重身份」模型
+
+Status: Active (2026-12-23)
+Scope: 在 P1/P2 站内积分闭环之上，把住宅 IP 提供方（端上用户）的接入方式从「运维式配置」升级为「安装即入网」，并明确同一用户同时作为流量贡献者与消费者的身份、钱包与反作弊规则。
+依赖：`meow-billing-p1.md`、`meow-billing-p2-plan.md`（P2-1～P2-6）、`residential-edge-pool.md`。
+
+## 1. 目标与原则
+
+P2 已把计费、归属授权、风控、定价、合规与运营报表补齐，但端上用户仍需自行获取 `meow` 二进制、生成并抄送 64 位 EndpointId、手填 6 个启动参数/环境变量、自配常驻服务，平台侧还要手工串联 allow-list、owner 绑定、条款接受、出口 IP 上报等 5 个 API。这不是普通家庭用户能接受的门槛。
+
+本计划的目标是把用户侧体验收敛为**三步、两分钟、零命令行**，同时**不降低任何合规与反作弊底线**：
+
+1. 用户从「运维」变成「装一个 App 的普通人」：不接触 EndpointId、token、relay、ASN、条款版本等术语。
+2. 显式同意、版本化条款、ISP/目标站 ToS、`StrictAcl`、住宅 IP 离线分类、脱敏审计、P2-3 风控与 P2-5 合规闸门全部保留；降的是操作复杂度，不是合规强度。
+3. 一个自然人可以同时是贡献者与消费者，但**自交易永远不计分**（P2-3 既有底线），积分始终仅站内闭环、不提现、不交易。
+
+## 2. 一步到位的用户旅程（目标体验）
+
+| 步骤 | 用户动作 | 系统自动完成 |
+|---|---|---|
+| 1. 安装 | 双击 Windows `.exe` / macOS `.dmg` / Linux `.deb`，下一步到完成；免管理员权限 | 安装用户级后台服务与原生 GUI 控制面板（fenestra，无 WebView） |
+| 2. 入网 | 扫描平台二维码（或输入 6 位/完整邀请码），阅读一页大白话用途与隐私说明，点一次「同意并开启」 | 凭一次性邀请码换取 bootstrap 配置；生成/保存 32 字节密钥；自动完成 owner 绑定、版本化条款接受、身份图谱主体绑定、出口 IP 首次上报与合规分类、网关准入登记 |
+| 3. 使用 | 打开控制面板查看「运行中 / 今日贡献 / 累计积分 / 明日可用」，随时暂停或「退出并撤销授权」；**关闭窗口不影响后台服务继续运行** | 自动优选 relay（`wss` 回退、自建优先）、断线自愈、出口 IP 周期上报、后台常驻与自动更新 |
+
+用户看到的世界只有：状态（运行中 / 暂停 / 异常一句人话）、三个数字、暂停/明细/退出三个操作，以及一行隐私说明「不访问你的局域网，不记录浏览内容，积分仅站内闭环」。异常（机房 IP、重复出口、条款升级）给人话提示与一键申诉入口，不暴露错误码。
+
+**GUI 与后台服务的解耦**：fenestra 当前不提供系统托盘（`tray-icon` 在其设计里处于 deferred 状态，原生菜单栏仅 macOS 附着），因此「常驻」由阶段 1 已落地的用户级后台服务承担，GUI 仅作为可随时打开/关闭的控制面板，通过仅监听 `127.0.0.1` 的带令牌状态接口与后台服务通信。这样 Windows/macOS/Linux 三平台体验一致，也不依赖托盘能力即可满足「关掉窗口继续贡献」。
+
+## 3. 「一个账号、一个钱包、双重身份」模型
+
+### 3.1 账户与主体
+
+账本天然按「一个自然人、两个角色账户」建模（P2-2/P2-3 既有实现）：
+
+| 角色 | 账户 | 记账方向 |
+|---|---|---|
+| 消费者 | `consumer:<credential_hash>` | `reserve` 预扣、`Capture` 扣减 |
+| 贡献者 | `provider:<owner_id>` | 按事件 `start_ts_ms` 的 edge 归属解析，`Credit` 入账 |
+
+`IdentityGraph` 把 `credential`、`owner`、`edge`、`device`、`egress_ip`、`credential_group` 映射到同一个 `subject_id`（1..=128 字符、无空白）；同一标识绑定到不同 subject 视为冲突并 fail-closed。一个用户可同时持有 `consumer:*` 与 `provider:*`，通过 `subject_id` 关联为同一主体。
+
+### 3.2 自交易不计分（不可降的底线）
+
+`Ledger::finalize` 调用 `IdentityGraph::same_subject(credential_hash, owner_id, edge_id)`（同时覆盖 `credential_hash == owner_id` 的旧规则），命中即走 `release_for_risk`，原因 `risk:same_subject`：只追加 `Reservation|Release`，不写 `Capture`/`Credit`/`PlatformFee`，不计入 `settled_events`，不产生任何可消费积分。
+
+因此：
+- **允许**：用自己贡献赚来的积分，消费**其他用户**的 edge；积分在同一站内闭环内从 `provider:<他人>` 流向 `consumer:<自己>`。
+- **禁止**：消费**自己**的 edge 给自己加分（包括通过设备、出口 IP、凭证组等任一关联标识识别出的同一主体）。高频与对偶循环检测使用 `consumer_entity`/`provider_entity`，绑定同一 `subject_id` 后也会自动归并到同一主体。
+
+### 3.3 入网时自动绑定身份（防刷关键）
+
+`same_subject` 只比对已连接的标识。若用户换了 consumer 凭证却未把它链到自己的 `subject_id`，就会被当作另一主体、绕过自交易拦截。因此入网编排必须自动、幂等地完成：
+
+- `subject_id ← owner:<owner_id>`
+- `subject_id ← edge:<endpoint_id>`
+- `subject_id ← credential:<credential_hash>`（当邀请码绑定了消费凭证时）
+- 若已有链接指向不同 subject，则整笔 join 失败（fail-closed），不部分写入。
+
+### 3.4 冻结期与钱包展示
+
+新账户/新 edge 的贡献积分默认进入 `pending`（默认 24h），`available = balance - hold - pending`；因此刚贡献的积分不能立刻消费。界面需区分「累计积分」「明日可用（待解冻）」「冻结中/预扣中」，让用户理解这是风控设计而非余额故障。自交易在界面上提示「自己的节点不产生积分」，不报错、不升级告警。
+
+### 3.5 统一钱包视图与消费侧入口（后续阶段）
+
+当前代码尚缺、由阶段 2/3 补齐：
+- **按主体的统一钱包视图**：合并同一 `subject_id` 下 `consumer:*` 与 `provider:*` 的余额、流水与日结报表（现有 `DailyReport` 仅分别列 `top_providers`/`top_consumers`）。
+- **消费侧自助入口**：贡献者用站内积分购买流量/套餐并获取带 targeting 的消费凭证（现有 Clash 用户名 targeting 由平台签发）。
+- **产品口径入协议**：同意页写明「可同时贡献与消费、自交易不计分、积分仅站内闭环不提现不交易」。
+
+## 4. 阶段划分与验收
+
+### 阶段 1：后端闭环 — 已完成（2026-12-23）
+
+目标：用户从「7 步手工」收敛为「扫码 + 一条命令」，平台侧从 5 个手工 API 收敛为「签发一个邀请码」。
+
+- 平台一次性邀请码：高熵随机码、仅存 SHA-256、TTL、使用次数上限、可撤销、绑定 `owner_id`/`subject_id`/可选 `credential_hash`/`edge_id` 与 bootstrap 配置（`gateway_id`、`relay_urls`）。
+- `POST /api/v1/billing/join`（公开，凭邀请码鉴权）：提交 `invite_code` + `endpoint_id` + 可选 `egress_ip`，原子编排 owner 绑定、版本化条款接受、身份图谱自动绑定、出口 IP 首次上报与合规分类，返回 bootstrap 与脱敏资格视图；幂等重入、冲突 fail-closed、全量脱敏审计。
+- 管理 API：`POST /api/v1/billing/invites`（admin 签发，明文码仅返回一次）、`GET /api/v1/billing/invites`（viewer 脱敏列表）、`POST /api/v1/billing/invites/{code_hash}/revoke`（admin 撤销）。
+- 持久化：controller 以 0700 目录/0600 文件、原子重写 + fsync 保存邀请码状态，重启后不丢失、撤销不复活。
+- edge：出口 IP 周期自动上报（复用 P2-5 `POST /api/v1/billing/ingest/edges/{edge_id}/egress`）、探测 URL 可配；`meow iroh-join <邀请码或 URL>` 生成密钥、调用 join、写入本地 `edge.json`（0600）并支持安装用户级后台服务。
+- 验收：邀请码签发→一条命令入网→自动 owner/条款/身份/出口合规落库→edge 出现于授权集→按账本正常结算且自交易不计分；过期/撤销/冲突/非法 id 全部拒绝且留审计；重启后邀请码状态与服务保持。
+- 落地记录（2026-12-23）：
+  - `meow-billing::onboarding`：`InviteStore`、`MemoryInviteStore`、`issue_invite`/`revoke_invite`/`complete_join`；`inv-<36 hex>` 高熵邀请码仅存 SHA-256（TTL、次数上限、可撤销、绑定 owner/subject/可选 credential_hash/edge_id 与 bootstrap），`rpt-<36 hex>` 每 edge 出口上报 token 仅存哈希且 join 时轮换；审计动作 `billing.invite.issue`、`billing.invite.revoke`、`billing.edge.join` 不含明文 secret 与原始 IP。
+  - API：`POST /api/v1/billing/join`（公开凭邀请码，合并于 `billing_join_router`，不挂 RBAC 或 ingest token）、`POST/GET /api/v1/billing/invites`、`POST /api/v1/billing/invites/{code_hash}/revoke`；`BillingIngestAuth::authorize_egress_report` 使 `report_token` 仅可用于该 edge 的 `POST .../ingest/edges/{edge_id}/egress`，不能调用 reserve/finalize。
+  - Controller：`billing.invites_file`（默认 `wal_dir/invites.json`）由 `ControllerInviteStore` 以 0700/0600 原子重写 + fsync 持久化，损坏/版本不符启动 fail-closed；`BillingRuntime.join_router` 在 `serve_state` 合并。
+  - edge：`meow-iroh::egress::spawn_egress_reporter` 专用 OS 线程按 300s 周期探测并上报出口 IP（支持 `--egress-probe-url`/`MEOW_IROH_EGRESS_PROBE_URL` 与 CA 证书）；`meow-iroh::onboarding` 提供 `parse_invite_arg`/`join_invite`/`EdgeConfigFile` 持久化（0600）；`meow` CLI 新增 `iroh-join <invite-url-or-code> --accept [--install-service]`（可安装用户级 systemd user / launchd / Windows 计划任务）与 `iroh-edge --config <edge.json>` 零参数启动。
+  - 测试：`meow-billing` `onboarding` 单测与 `tests/api.rs` 邀请码/公开 join/RBAC/撤销流程；`meow-iroh` 出口阻塞探测、配置校验与 `edge.json` 0600 单测；`meow-controller` `tests/e2e_onboarding.rs` 覆盖签发→公开 join→owner/条款/身份绑定→per-edge 出口上报鉴权边界→令牌轮换→撤销→重启持久化。
+
+### 阶段 2：桌面 GUI MVP（用户零命令行）
+
+GUI 采用 **fenestra**（`/Volumes/ext-data/projects/fenestra`）纯 Rust 原生框架：winit + wgpu + vello + parley + taffy，无 WebView、无 HTML/CSS、无 Node 运行时。一套 Rust 代码产出 Windows/macOS/Linux 三平台原生安装包：扫码/邀请码页、一页条款确认、主窗口（状态/贡献/积分/明日可用/暂停/明细/退出并撤销授权）与自动更新。用户不再接触终端；后台常驻由阶段 1 的用户级服务负责（见 §2 解耦说明与 §7）。
+
+### 阶段 3：运营完善
+
+自助页、申诉工单、条款升级重确认、按主体的统一钱包视图、消费侧自助下单与积分激励展示。
+
+## 5. 阶段 1 技术落点（已实现）
+
+- `crates/meow-billing/src/onboarding.rs`（新）：`InviteStore` trait、`Invite`、`InviteBootstrap`、`JoinResponse`、`issue_invite`/`revoke_invite`/`complete_join` 编排逻辑与内存实现；邀请码明文不落盘、不进日志与审计。
+- `crates/meow-billing/src/api.rs`：`POST /api/v1/billing/join`（公开，邀请码即凭证）、`POST/GET /api/v1/billing/invites`、`POST /api/v1/billing/invites/{code_hash}/revoke`；审计动作 `billing.invite.issue`、`billing.invite.revoke`、`billing.edge.join`，diff 仅含掩码 IP、subject 摘要与结果。
+- `crates/meow-controller/src/billing.rs`：durable `ControllerInviteStore`（`billing.invites_file`，默认 `wal_dir/invites.json`）与 `BillingApiState` 装配；配置样例与签发脚本同步。
+- `crates/meow-iroh/src/edge.rs`：出口 IP 周期自动上报与 `--egress-probe-url` / `MEOW_IROH_EGRESS_PROBE_URL`；`crates/meow-app/src/main.rs`：`iroh-join` 与用户级 edge 服务安装/状态/卸载子命令。
+- 测试：`meow-billing` 邀请码生命周期/幂等/冲突与 API 测试；`meow-iroh` 出口上报单测与集成测试；`meow-controller` e2e 覆盖签发→join→授权→结算→自交易拦截→重启持久化。
+
+## 6. 风险与边界
+
+- 邀请码是入网唯一入口，因此同时是授权与防刷边界：必须高熵、短 TTL、可撤销、限次，撤销后边缘立即失效（下次授权同步/结算时生效）。
+- 自动安装服务与自动更新必须具备签名/来源校验，避免把供应链风险随「一步到位」一起放大。
+- 降门槛不改变 `StrictAcl`、出口 IP 离线分类与审计最小化；`networks.json` 仍由运维按 ASN/BGP 数据维护。
+- GUI 与后台服务通过本机回环接口通信时必须带随机令牌且仅绑定 `127.0.0.1`，防止本机其他进程调用暂停/退出/撤销授权；安装包与自动更新包需签名校验。
+
+## 7. 阶段 2 GUI 技术落点（fenestra）
+
+框架选型：**fenestra 0.41.0**（MIT OR Apache-2.0，rust-version 1.88，edition 2024，`/Volumes/ext-data/projects/fenestra`）。以 `fenestra` facade crate 为单一入口（`pub use fenestra_core::*`、`fenestra_kit`、`fenestra_shell::WindowOptions`），本地联调可通过 `[patch.crates-io] fenestra = { path = "/Volumes/ext-data/projects/fenestra/fenestra" }` 指向该 checkout，发布构建使用 crates.io `fenestra = "0.41"`。
+
+- **工程结构**：新增 `crates/meow-edge-gui`（`meow-edge-gui` 二进制，或由 `meow-app` 的 `gui` feature 拉起），只依赖 `fenestra`、`meow-iroh::onboarding` 与轻量 HTTP 客户端；不引入 Tauri/WebView/Node。
+- **应用模型**：Elm 式 `App` trait（`update`/`view`，`update_with -> Cmd<Msg>`、`init_cmd`、`subscriptions`、`windows`）。`Cmd::task` 在后台线程调用 `meow iroh-join`、读取 `~/.meow/edge.json` 与查询本地回环状态接口并通过 `Proxy<Msg>` 回传；`Sub::every` 周期轮询状态（运行中/暂停/异常、今日贡献、累计积分、明日可用）；`App::windows` 管理主窗口与明细/申诉次级窗口。主题由 `Theme` 从单一强调色生成，深浅色切换一次完成。
+- **控件映射**：`otp_input`（6 位邀请码）、`qrcode` 生成像素后经 `image_rgba8`/`image_from_data` 绘制扫码入网二维码、`stat_card`/`status`/`badge_dot` 呈现状态与三个数字、`switch`/`button`/`card`/`toast`/`data_table` 承载暂停/明细/退出并撤销授权，`WindowOptions::icon` 设置 RGBA8 窗口图标；`fenestra/1` JSON 描述格式可用于快速迭代页面草图（`fenestra render` / `fenestra preview`）。
+- **服务解耦与平台边界**：常驻由阶段 1 用户级服务（systemd user / launchd / Windows 计划任务）独立承担，GUI 关闭不影响服务；GUI 只经 `127.0.0.1` 带令牌接口读写状态，不直接持有 edge 密钥。fenestra 的 `App::menu()` 仅 macOS 通过 muda 附着、托盘图标处于 deferred 状态，故阶段 2 不依赖托盘或原生菜单栏；若后续产品确需托盘，可作为独立 `tray-icon` 增强叠加，不改 GUI 的 `App` 状态机。
+- **验证能力**：利用 `fenestra-shell` 的无头渲染（`render_element`/`render_app`、`Harness` + `SyntheticEvent`、`by::role(..).name(..)` 语义查询与无障碍树断言）在 CI 无显示器的环境下验证入网页、条款页、主窗口与交互消息，并做 golden PNG 比对；中文/CJK 字形与完整玻璃效果需在真实窗口确认（无头路径仅嵌入拉丁字体、固定 reduced motion）。
