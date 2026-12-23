@@ -20,6 +20,7 @@ pub mod billing;
 pub mod breaker;
 pub mod compliance;
 pub mod conn;
+pub mod control;
 pub mod edge;
 pub mod egress;
 pub mod gateway;
@@ -47,6 +48,9 @@ pub use compliance::{
     set_blocked_domains, ConsentGate,
 };
 pub use conn::IrohStreamConn;
+pub use control::{
+    default_control_dir, read_status, send_command, ControlCommand, EdgeControl, EdgeStatus,
+};
 pub use edge::{endpoint_id_from_key, EdgeConfig, EdgeConfig as EdgeAgentConfig};
 pub use egress::{
     EgressProbe, EgressReportConfig, EgressReporterGuard, HttpEgressProbe, StaticEgressProbe,

@@ -205,6 +205,7 @@ libc = "0.2"
 log = "0.4"
 dhat = { workspace = true, optional = true }
 same-file = { workspace = true }
+serde_json = { workspace = true }
 
 # mimalloc semantics (see main.rs for the matching code gate):
 # - musl targets: non-optional dep, allocator is ALWAYS on — the retained-page

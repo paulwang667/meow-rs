@@ -33,6 +33,9 @@ pub struct EdgeConfigFile {
     pub controller_url: String,
     pub edge_id: String,
     pub report_token: String,
+    /// Read-only wallet token for the desktop GUI (rotated on rejoin).
+    #[serde(default)]
+    pub wallet_token: String,
     pub owner_id: String,
     pub subject_id: String,
     pub agreement_version: String,
@@ -254,6 +257,7 @@ mod tests {
             controller_url: "https://cp.example.com".into(),
             edge_id: "b".repeat(64),
             report_token: "rpt-1234".into(),
+            wallet_token: "wlt-1234".into(),
             owner_id: "owner-a".into(),
             subject_id: "subject-a".into(),
             agreement_version: "residential-edge-v1".into(),
@@ -268,6 +272,7 @@ mod tests {
         let loaded = load_edge_config_file(&path).unwrap();
         assert_eq!(loaded.edge_id, "b".repeat(64));
         assert_eq!(loaded.report_token, "rpt-1234");
+        assert_eq!(loaded.wallet_token, "wlt-1234");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;

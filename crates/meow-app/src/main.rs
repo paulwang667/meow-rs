@@ -226,6 +226,12 @@ enum Command {
         #[arg(long = "install-service")]
         install_service: bool,
     },
+    /// Inspect or send a local command to a running edge agent (P3 phase 2).
+    #[cfg(feature = "iroh")]
+    IrohEdgeControl {
+        /// `status`, `pause`, `resume`, or `stop`.
+        action: String,
+    },
     /// Hash a plaintext password into an `argon2id$...` credential for the
     /// top-level `authentication:` config. The plaintext is never written to
     /// disk or logged; a fresh random salt is used each run.
@@ -1193,6 +1199,12 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
                 || std::env::var("MEOW_IROH_ACCEPTS_TOS")
                     .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             edge.compliance_required = true;
+            if let Some(file) = &file_cfg {
+                edge.control = Some(
+                    meow_iroh::EdgeControl::new(&file.edge_id, &file.owner_id, None)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?,
+                );
+            }
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
@@ -1280,6 +1292,10 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
                     .as_str()
                     .unwrap_or_default()
                     .to_owned(),
+                wallet_token: joined["wallet_token"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
                 owner_id: joined["owner_id"].as_str().unwrap_or_default().to_owned(),
                 subject_id: joined["subject_id"].as_str().unwrap_or_default().to_owned(),
                 agreement_version: joined["agreement_version"]
@@ -1323,6 +1339,28 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
             println!("{id}");
             Ok(())
         }
+        #[cfg(feature = "iroh")]
+        Command::IrohEdgeControl { action } => match action.as_str() {
+            "status" => {
+                let status = meow_iroh::read_status()
+                    .ok_or_else(|| anyhow::anyhow!("no edge status snapshot found"))?;
+                println!("{}", serde_json::to_string_pretty(&status)?);
+                Ok(())
+            }
+            "pause" | "resume" | "stop" => {
+                let cmd = match action.as_str() {
+                    "pause" => meow_iroh::ControlCommand::Pause,
+                    "resume" => meow_iroh::ControlCommand::Resume,
+                    _ => meow_iroh::ControlCommand::Stop,
+                };
+                meow_iroh::send_command(cmd).map_err(|e| anyhow::anyhow!("{e}"))?;
+                println!("edge command queued: {action}");
+                Ok(())
+            }
+            _ => Err(anyhow::anyhow!(
+                "unknown edge control action: {action} (expected status|pause|resume|stop)"
+            )),
+        },
         Command::Uninstall => uninstall_service(),
         Command::Status => service_status(),
         #[cfg(target_os = "windows")]

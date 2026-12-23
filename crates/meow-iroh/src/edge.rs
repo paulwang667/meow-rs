@@ -22,6 +22,7 @@ use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
 use crate::acl;
+use crate::control::{spawn_control_loop, EdgeControl, EdgeControlGuard};
 use crate::egress::{
     spawn_egress_reporter, EgressProbe, EgressReportConfig, EgressReporterGuard, HttpEgressProbe,
     DEFAULT_EGRESS_URL,
@@ -54,6 +55,8 @@ pub struct EdgeConfig {
     pub owner_consent: Option<String>,
     pub accepts_tos: bool,
     pub compliance_required: bool,
+    /// P3 phase 2: optional local status/command IPC for the desktop GUI.
+    pub control: Option<Arc<EdgeControl>>,
     /// Reconnect backoff bounds.
     pub reconnect_min: Duration,
     pub reconnect_max: Duration,
@@ -72,6 +75,7 @@ impl EdgeConfig {
             owner_consent: None,
             accepts_tos: false,
             compliance_required: false,
+            control: None,
             reconnect_min: Duration::from_secs(1),
             reconnect_max: Duration::from_secs(30),
         }
@@ -164,38 +168,76 @@ pub async fn run(config: EdgeConfig) -> Result<()> {
         .egress_probe_url
         .as_ref()
         .map(|u| Arc::new(HttpEgressProbe::new(u.clone())) as Arc<dyn EgressProbe>);
+    let _control_guard: Option<EdgeControlGuard> = config
+        .control
+        .as_ref()
+        .map(|c| spawn_control_loop(Arc::clone(c)));
+    let control = config.control.clone();
 
     let mut backoff = config.reconnect_min;
     loop {
-        match endpoint.connect(config.gateway_id, wire::ALPN).await {
-            Ok(conn) => {
-                info!(peer = %config.gateway_id.fmt_short(), "iroh edge connected to gateway");
-                backoff = config.reconnect_min;
-                // Report identity + egress on a fresh control stream before
-                // serving data. Probe failures are non-fatal: HELLO carries an
-                // empty egress and the gateway keeps the edge usable.
-                send_hello(&conn, probe.as_deref(), config.token.as_deref()).await;
-                // OBS-03: periodic egress re-probe on this connection. The
-                // task opens fresh control streams and exits when the conn
-                // closes or is aborted on reconnect.
-                let reprober = match (config.egress_reprobe_interval, probe.as_ref()) {
-                    (Some(interval), Some(p)) => {
-                        Some(spawn_egress_reprober(conn.clone(), Arc::clone(p), interval))
+        if control.as_ref().is_some_and(|c| c.is_stopped()) {
+            break;
+        }
+        tokio::select! {
+            _ = wait_stop(control.as_ref()) => break,
+            res = endpoint.connect(config.gateway_id, wire::ALPN) => {
+                match res {
+                    Ok(conn) => {
+                        info!(peer = %config.gateway_id.fmt_short(), "iroh edge connected to gateway");
+                        backoff = config.reconnect_min;
+                        if let Some(c) = &control {
+                            c.set_connected(true);
+                        }
+                        // Report identity + egress on a fresh control stream before
+                        // serving data. Probe failures are non-fatal: HELLO carries an
+                        // empty egress and the gateway keeps the edge usable.
+                        send_hello(&conn, probe.as_deref(), config.token.as_deref(), control.as_deref()).await;
+                        // OBS-03: periodic egress re-probe on this connection. The
+                        // task opens fresh control streams and exits when the conn
+                        // closes or is aborted on reconnect.
+                        let reprober = match (config.egress_reprobe_interval, probe.as_ref()) {
+                            (Some(interval), Some(p)) => {
+                                Some(spawn_egress_reprober(conn.clone(), Arc::clone(p), interval))
+                            }
+                            _ => None,
+                        };
+                        serve_connection(&conn, Arc::new(StrictAcl), control.clone()).await;
+                        if let Some(handle) = reprober {
+                            handle.abort();
+                        }
+                        if let Some(c) = &control {
+                            c.set_connected(false);
+                        }
+                        warn!(peer = %config.gateway_id.fmt_short(), "iroh edge connection lost, reconnecting");
                     }
-                    _ => None,
-                };
-                serve_connection(&conn, Arc::new(StrictAcl)).await;
-                if let Some(handle) = reprober {
-                    handle.abort();
+                    Err(e) => {
+                        warn!(peer = %config.gateway_id.fmt_short(), err = %e, "iroh edge dial failed");
+                    }
                 }
-                warn!(peer = %config.gateway_id.fmt_short(), "iroh edge connection lost, reconnecting");
-            }
-            Err(e) => {
-                warn!(peer = %config.gateway_id.fmt_short(), err = %e, "iroh edge dial failed");
             }
         }
-        tokio::time::sleep(backoff).await;
+        tokio::select! {
+            _ = wait_stop(control.as_ref()) => break,
+            _ = tokio::time::sleep(backoff) => {}
+        }
         backoff = (backoff * 2).min(config.reconnect_max);
+    }
+    Ok(())
+}
+
+/// Resolve only when the local control panel asks the edge to stop.
+async fn wait_stop(control: Option<&Arc<EdgeControl>>) {
+    match control {
+        Some(c) => {
+            let mut rx = c.stop_receiver();
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+        None => std::future::pending::<()>().await,
     }
 }
 
@@ -206,6 +248,7 @@ async fn send_hello(
     conn: &iroh::endpoint::Connection,
     probe: Option<&dyn EgressProbe>,
     token: Option<&str>,
+    control: Option<&EdgeControl>,
 ) {
     let egress_ip = match probe {
         Some(p) => p.probe().await.unwrap_or_default(),
@@ -220,6 +263,13 @@ async fn send_hello(
             .to_owned(),
         token: token.unwrap_or_default().to_owned(),
     };
+    if let Some(c) = control {
+        c.set_egress_ip(if egress_ip.is_empty() {
+            None
+        } else {
+            Some(egress_ip.clone())
+        });
+    }
     match conn.open_uni().await {
         Ok(mut send) => {
             if let Err(e) = wire::write_hello(&mut send, &hello).await {
@@ -342,8 +392,8 @@ pub async fn connect_and_serve_with_token(
         .connect(gateway_addr, wire::ALPN)
         .await
         .map_err(|e| MeowError::Proxy(format!("iroh edge connect failed: {e}")))?;
-    send_hello(&conn, None, Some(token)).await;
-    serve_connection(&conn, policy).await;
+    send_hello(&conn, None, Some(token), None).await;
+    serve_connection(&conn, policy, None).await;
     Ok(())
 }
 
@@ -358,15 +408,26 @@ async fn serve_once(
         .await
         .map_err(|e| MeowError::Proxy(format!("iroh edge connect failed: {e}")))?;
     if let Some(p) = probe {
-        send_hello(&conn, Some(p), None).await;
+        send_hello(&conn, Some(p), None, None).await;
     }
-    serve_connection(&conn, policy).await;
+    serve_connection(&conn, policy, None).await;
     Ok(())
 }
 
 /// Serve one long-lived gateway connection: accept data streams until closed.
-async fn serve_connection(conn: &iroh::endpoint::Connection, policy: Arc<dyn AclPolicy>) {
+async fn serve_connection(
+    conn: &iroh::endpoint::Connection,
+    policy: Arc<dyn AclPolicy>,
+    control: Option<Arc<EdgeControl>>,
+) {
     loop {
+        if control
+            .as_ref()
+            .is_some_and(|c| c.is_paused() || c.is_stopped())
+        {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        }
         let (send, recv) = match conn.accept_bi().await {
             Ok(stream) => stream,
             Err(e) => {
@@ -376,8 +437,9 @@ async fn serve_connection(conn: &iroh::endpoint::Connection, policy: Arc<dyn Acl
         };
         let conn_id = conn.remote_id();
         let policy = Arc::clone(&policy);
+        let control = control.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_stream(send, recv, policy.as_ref()).await {
+            if let Err(e) = handle_stream(send, recv, policy.as_ref(), control.as_deref()).await {
                 debug!(peer = %conn_id.fmt_short(), "iroh edge stream error: {e}");
             }
         });
@@ -389,6 +451,7 @@ async fn handle_stream(
     mut send: iroh::endpoint::SendStream,
     mut recv: iroh::endpoint::RecvStream,
     policy: &dyn AclPolicy,
+    control: Option<&EdgeControl>,
 ) -> Result<()> {
     let open = match wire::read_open(&mut recv).await {
         Ok(o) => o,
@@ -410,7 +473,7 @@ async fn handle_stream(
                 .map_err(edge_wire_err)?;
             // Full-duplex copy with half-close: each direction finishes
             // independently, so a client that sends FIN still reads the reply.
-            copy_bidirectional(&mut recv, &mut send, &mut upstream).await?;
+            copy_bidirectional(&mut recv, &mut send, &mut upstream, control).await?;
             Ok(())
         }
         Err(reply) => {
@@ -474,6 +537,7 @@ async fn copy_bidirectional(
     client_recv: &mut iroh::endpoint::RecvStream,
     client_send: &mut iroh::endpoint::SendStream,
     upstream: &mut TcpStream,
+    control: Option<&EdgeControl>,
 ) -> Result<()> {
     let (mut up_read, mut up_write) = tokio::io::split(upstream);
 
@@ -481,8 +545,11 @@ async fn copy_bidirectional(
     let s2c = tokio::io::copy(&mut up_read, client_send);
 
     let (c2s, s2c) = tokio::join!(c2s, s2c);
-    c2s.map_err(|e| MeowError::Proxy(format!("iroh edge c2s copy: {e}")))?;
-    s2c.map_err(|e| MeowError::Proxy(format!("iroh edge s2c copy: {e}")))?;
+    let c2s = c2s.map_err(|e| MeowError::Proxy(format!("iroh edge c2s copy: {e}")))?;
+    let s2c = s2c.map_err(|e| MeowError::Proxy(format!("iroh edge s2c copy: {e}")))?;
+    if let Some(c) = control {
+        c.add_bytes(c2s.saturating_add(s2c));
+    }
 
     // Propagate the client's FIN to the upstream socket (half-close).
     let _ = up_write.shutdown().await;
