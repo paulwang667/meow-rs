@@ -5,7 +5,7 @@
 //! injects a channel-backed `BillingSink` into the linked `meow-iroh` data
 //! plane, and sweeps expired reservations. Billing stays off by default.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -14,18 +14,19 @@ use std::time::Duration;
 
 use axum::Router;
 use meow_billing::api::{
-    billing_ingest_router, billing_router, AuditSnapshot, AuditSource, AuthenticityControlError,
-    BillingApiState, BillingAudit, BillingAuditRecord, BillingAuth, BillingEdgeAuthenticity,
-    BillingEdgeOwnership, BillingIngestAuth, BillingIngestState, BillingPricingControl,
-    BillingPrincipal, BillingRiskControl, BillingRole, BillingRuntimeMetrics, EdgeOwnerError,
-    EdgeOwnershipChange, EdgeOwnershipView, PricingControlError, RiskControlError,
+    billing_ingest_router, billing_join_router, billing_router, AuditSnapshot, AuditSource,
+    AuthenticityControlError, BillingApiState, BillingAudit, BillingAuditRecord, BillingAuth,
+    BillingEdgeAuthenticity, BillingEdgeOwnership, BillingIngestAuth, BillingIngestState,
+    BillingPricingControl, BillingPrincipal, BillingRiskControl, BillingRole,
+    BillingRuntimeMetrics, EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView,
+    PricingControlError, RiskControlError,
 };
 use meow_billing::{
-    utc_date, utc_day, AuthenticityError, AuthenticityPolicy, AuthenticitySnapshot,
-    EdgeAuthenticityStore, EdgeEligibilityView, EligibilityEvent, EligibilityStatus, IdentityGraph,
-    IdentityLink, IdentitySnapshot, IpClassifier, Ledger, NetworkDirectory, NewRateCard,
-    PricingSnapshot, ProviderQuality, RateCard, RateTable, TermsAcceptance, BILLABLE_OUTCOME,
-    MIN_BILLABLE_BYTES,
+    hash_invite_code, utc_date, utc_day, AuthenticityError, AuthenticityPolicy,
+    AuthenticitySnapshot, EdgeAuthenticityStore, EdgeEligibilityView, EligibilityEvent,
+    EligibilityStatus, IdentityGraph, IdentityLink, IdentitySnapshot, Invite, InviteStore,
+    IpClassifier, Ledger, NetworkDirectory, NewRateCard, PricingSnapshot, ProviderQuality,
+    RateCard, RateTable, TermsAcceptance, BILLABLE_OUTCOME, MIN_BILLABLE_BYTES,
 };
 use meow_common::BillingSink;
 use meow_control_plane::actuator::{EndpointResolver, HttpAuditFetcher};
@@ -39,6 +40,7 @@ use meow_control_plane::rbac::{AuthStore, Principal, Role};
 use meow_control_plane::registry::InstanceRegistry;
 use meow_control_plane::server::AppState;
 use meow_iroh::ChannelBillingSink;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -62,11 +64,20 @@ impl BillingAuth for ControllerBillingAuth {
 /// Dedicated gateway ingest authentication. Backed by its own `AuthStore`
 /// containing only the ingest token, so ingest callers can never read or
 /// mutate the RBAC surface and RBAC tokens can never call ingest (P2-1).
-pub struct ControllerBillingIngestAuth(pub Arc<AuthStore>);
+pub struct ControllerBillingIngestAuth {
+    pub auth: Arc<AuthStore>,
+    pub invites: Option<Arc<dyn InviteStore>>,
+}
 
 impl BillingIngestAuth for ControllerBillingIngestAuth {
     fn authenticate(&self, token: &str) -> bool {
-        self.0.authenticate(token).is_some()
+        self.auth.authenticate(token).is_some()
+    }
+
+    fn authorize_egress_report(&self, token: &str, edge_id: &str) -> bool {
+        self.invites
+            .as_ref()
+            .is_some_and(|store| store.verify_report_token(&hash_invite_code(token), edge_id))
     }
 }
 
@@ -874,6 +885,157 @@ impl BillingEdgeAuthenticity for ControllerAuthenticityControl {
     }
 }
 
+/// Snapshot for the durable one-time invite store (P3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InviteSnapshot {
+    version: u32,
+    invites: Vec<Invite>,
+}
+
+const INVITE_SNAPSHOT_VERSION: u32 = 1;
+
+/// Durable invite store: 0700 directory, 0600 file, temp + fsync + rename +
+/// parent directory fsync. Corrupt snapshots fail closed at startup.
+pub struct ControllerInviteStore {
+    path: PathBuf,
+    inner: std::sync::RwLock<HashMap<String, Invite>>,
+    persist_lock: Mutex<()>,
+}
+
+impl ControllerInviteStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            inner: std::sync::RwLock::new(HashMap::new()),
+            persist_lock: Mutex::new(()),
+        }
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, Invite>> {
+        self.inner.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn load_from_disk(&self) -> Result<bool, String> {
+        let bytes = match fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(format!(
+                    "cannot read invites file {}: {e}",
+                    self.path.display()
+                ))
+            }
+        };
+        let snapshot: InviteSnapshot = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("invalid invites file {}: {e}", self.path.display()))?;
+        if snapshot.version != INVITE_SNAPSHOT_VERSION {
+            return Err(format!(
+                "unsupported invites snapshot version {}",
+                snapshot.version
+            ));
+        }
+        let mut map = HashMap::new();
+        for invite in snapshot.invites {
+            if !invite.code_hash.bytes().all(|b| b.is_ascii_hexdigit())
+                || invite.code_hash.len() != 64
+                || map.insert(invite.code_hash.clone(), invite).is_some()
+            {
+                return Err("invalid invites snapshot: duplicate or malformed code hash".into());
+            }
+        }
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = map;
+        Ok(true)
+    }
+
+    fn persist(&self, map: &HashMap<String, Invite>) -> Result<(), String> {
+        let mut invites: Vec<_> = map.values().cloned().collect();
+        invites.sort_by(|a, b| a.code_hash.cmp(&b.code_hash));
+        let snapshot = InviteSnapshot {
+            version: INVITE_SNAPSHOT_VERSION,
+            invites,
+        };
+        let body = serde_json::to_vec_pretty(&snapshot)
+            .map_err(|e| format!("invites serialization failed: {e}"))?;
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create invites directory: {e}"))?;
+            restrict_mode(parent, 0o700);
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        let mut options = OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
+            .map_err(|e| format!("invites file open failed: {e}"))?;
+        file.write_all(&body)
+            .map_err(|e| format!("invites write failed: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("invites fsync failed: {e}"))?;
+        drop(file);
+        fs::rename(&tmp, &self.path).map_err(|e| format!("invites rename failed: {e}"))?;
+        restrict_mode(&self.path, 0o600);
+        if let Some(dir) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(d) = fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    }
+
+    fn mutate<T>(
+        &self,
+        f: impl FnOnce(&mut HashMap<String, Invite>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut next = self.read().clone();
+        let value = f(&mut next)?;
+        self.persist(&next)?;
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = next;
+        Ok(value)
+    }
+}
+
+impl InviteStore for ControllerInviteStore {
+    fn insert(&self, invite: Invite) -> Result<(), String> {
+        self.mutate(|map| {
+            if map.contains_key(&invite.code_hash) {
+                return Err("duplicate invite code hash".into());
+            }
+            map.insert(invite.code_hash.clone(), invite);
+            Ok(())
+        })
+    }
+
+    fn get(&self, code_hash: &str) -> Option<Invite> {
+        self.read().get(code_hash).cloned()
+    }
+
+    fn update(&self, invite: Invite) -> Result<(), String> {
+        self.mutate(|map| {
+            if !map.contains_key(&invite.code_hash) {
+                return Err("invite not found".into());
+            }
+            map.insert(invite.code_hash.clone(), invite);
+            Ok(())
+        })
+    }
+
+    fn list(&self) -> Vec<Invite> {
+        let mut out: Vec<_> = self.read().values().cloned().collect();
+        out.sort_by(|a, b| a.code_hash.cmp(&b.code_hash));
+        out
+    }
+}
+
 fn load_network_directory(
     cfg: &crate::config::AuthenticityConfig,
 ) -> Result<Arc<dyn IpClassifier>, String> {
@@ -903,6 +1065,8 @@ fn restrict_mode(path: &Path, mode: u32) {
 pub struct BillingRuntime {
     pub ledger: Arc<Ledger>,
     pub router: Router,
+    /// Public invite-code join router (P3, no RBAC or ingest token required).
+    pub join_router: Router,
     /// Optional gateway ingest router (`billing.ingest_token` configured).
     pub ingest_router: Option<Router>,
     pub queue_capacity: usize,
@@ -1051,6 +1215,12 @@ pub fn build(
     let risk_api: Arc<dyn BillingRiskControl> = Arc::clone(&risk_control) as _;
     let pricing_api: Arc<dyn BillingPricingControl> = Arc::clone(&pricing_control) as _;
     let authenticity_api: Arc<dyn BillingEdgeAuthenticity> = Arc::clone(&authenticity_control) as _;
+    // P3: durable one-time invites for one-step edge onboarding.
+    let invites = Arc::new(ControllerInviteStore::new(cfg.invites_path()));
+    invites
+        .load_from_disk()
+        .map_err(|e| format!("billing invites load failed: {e}"))?;
+    let invites_api: Arc<dyn InviteStore> = Arc::clone(&invites) as _;
     let audit_api: Arc<dyn BillingAudit> =
         Arc::new(ControllerBillingAudit(Arc::clone(&state.audit)));
     let audit_source: Arc<dyn AuditSource> = Arc::new(KernelAuditSource { fetcher });
@@ -1063,6 +1233,7 @@ pub fn build(
         risk: Arc::clone(&risk_api),
         pricing: Arc::clone(&pricing_api),
         authenticity: Arc::clone(&authenticity_api),
+        invites: Arc::clone(&invites_api),
     };
     // P2-1: gateway ingest is mounted only with a dedicated token. The token
     // lives in its own AuthStore so it is disjoint from RBAC principals.
@@ -1084,7 +1255,10 @@ pub fn build(
             tracing::info!("billing gateway ingest enabled");
             Some(billing_ingest_router(BillingIngestState {
                 ledger: Arc::clone(&ledger),
-                auth: Arc::new(ControllerBillingIngestAuth(Arc::new(ingest_auth))),
+                auth: Arc::new(ControllerBillingIngestAuth {
+                    auth: Arc::new(ingest_auth),
+                    invites: Some(Arc::clone(&invites_api)),
+                }),
                 ownership: Arc::clone(&ownership_api),
                 authenticity: Arc::clone(&authenticity_api),
                 audit: Arc::clone(&audit_api),
@@ -1097,11 +1271,13 @@ pub fn build(
         identities = %cfg.identities_path().display(),
         rates = %cfg.rates_path().display(),
         authenticity = %cfg.authenticity_path().display(),
-        "billing ledger, risk controls, rate table and authenticity store ready"
+        invites = %cfg.invites_path().display(),
+        "billing ledger, risk controls, rate table, authenticity store and invites ready"
     );
     Ok(Some(BillingRuntime {
         ledger,
-        router: billing_router(api_state),
+        router: billing_router(api_state.clone()),
+        join_router: billing_join_router(api_state),
         ingest_router,
         queue_capacity: cfg.queue(),
         sweep_interval: cfg.sweep(),

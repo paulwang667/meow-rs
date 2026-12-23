@@ -82,6 +82,7 @@ fn config(
             identities_file: None,
             rates_file: None,
             authenticity_file: None,
+            invites_file: None,
             authenticity: meow_controller::config::AuthenticityConfig {
                 require_verification: false,
                 ..Default::default()

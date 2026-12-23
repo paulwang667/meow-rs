@@ -198,6 +198,7 @@ async fn serve_state(
     let mut router = build_router(state.clone());
     if let Some(runtime) = billing {
         router = router.merge(runtime.router.clone());
+        router = router.merge(runtime.join_router.clone());
         if let Some(ingest) = &runtime.ingest_router {
             router = router.merge(ingest.clone());
         }

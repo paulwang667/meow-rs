@@ -302,6 +302,10 @@ pub struct BillingRuntimeConfig {
     /// `authenticity.json` next to `ledger.wal` (0700 dir, 0600 file).
     #[serde(default)]
     pub authenticity_file: Option<PathBuf>,
+    /// P3 durable one-time onboarding invites. Defaults to `invites.json` next
+    /// to `ledger.wal` (0700 dir, 0600 file).
+    #[serde(default)]
+    pub invites_file: Option<PathBuf>,
     /// Legacy static bootstrap owners. Seeded into the registry only when an
     /// edge has no persisted ownership record; runtime bind/revoke wins.
     #[serde(default)]
@@ -351,6 +355,15 @@ impl BillingRuntimeConfig {
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("billing"))
                 .join("authenticity.json")
+        })
+    }
+
+    pub fn invites_path(&self) -> PathBuf {
+        self.invites_file.clone().unwrap_or_else(|| {
+            self.wal_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("billing"))
+                .join("invites.json")
         })
     }
 

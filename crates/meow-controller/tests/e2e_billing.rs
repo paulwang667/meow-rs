@@ -154,6 +154,7 @@ fn enabled_billing(dir: &Path) -> BillingRuntimeConfig {
         identities_file: None,
         rates_file: None,
         authenticity_file: None,
+        invites_file: None,
         authenticity: meow_controller::config::AuthenticityConfig {
             require_verification: false,
             ..Default::default()
@@ -611,6 +612,7 @@ async fn ingest_route_requires_configured_token_and_rejects_empty_secret() {
         identities_file: None,
         rates_file: None,
         authenticity_file: None,
+        invites_file: None,
         authenticity: meow_controller::config::AuthenticityConfig {
             require_verification: false,
             ..Default::default()
