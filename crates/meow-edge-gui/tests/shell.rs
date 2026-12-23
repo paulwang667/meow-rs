@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use fenestra::prelude::*;
 use fenestra::shell::Harness;
@@ -188,6 +189,7 @@ fn joined_model(dark: bool) -> Model {
     model.wallet_loaded = true;
     model.edge_status = Some(sample_status());
     model.status_checked = true;
+    model.update_age_secs = Some(0);
     model
 }
 
@@ -425,6 +427,44 @@ fn bootstrap_reads_existing_edge_config_and_shows_wallet() {
     assert!(has(&h, "86 分"));
     assert!(has(&h, "40 分"));
     assert!(!has(&h, "正在读取积分…"));
+}
+
+#[test]
+fn top_bar_shows_relative_update_time_instead_of_a_refresh_button() {
+    let mut h = Harness::new(
+        joined_model(false),
+        Theme::from_accent(150.0, Mode::Light),
+        (860, 700),
+    );
+    assert!(has(&h, "更新于 0 秒前"));
+    assert!(!has(&h, "刷新"));
+    h.update(Msg::Tick);
+    h.update(Msg::Tick);
+    assert!(has(&h, "更新于 2 秒前"));
+    // A completed poll resets the freshness clock; failures count as an
+    // attempt too so the label never claims stale data is current.
+    h.update(Msg::WalletFailed("timeout".into()));
+    assert!(has(&h, "更新于 0 秒前"));
+    h.update(Msg::Tick);
+    h.update(Msg::StatusFetched(Some(sample_status())));
+    assert!(has(&h, "更新于 0 秒前"));
+
+    // The clock and the 3s poll both run on Main/Details only.
+    let subs = h.app().subscriptions();
+    let periods: Vec<Duration> = subs.iter().map(|s| s.period()).collect();
+    assert_eq!(
+        periods,
+        vec![Duration::from_secs(3), Duration::from_secs(1)]
+    );
+    h.update(Msg::GoJoin);
+    assert!(h.app().subscriptions().is_empty());
+
+    // Before the first refresh resolves the top bar says it is updating.
+    let mut loading = Model::with_bridge(Arc::new(FakeBridge::with_joined()));
+    loading.bootstrap();
+    let h = Harness::new(loading, Theme::from_accent(150.0, Mode::Light), (860, 700));
+    assert!(has(&h, "正在更新…"));
+    assert!(!has(&h, "更新于"));
 }
 
 #[test]

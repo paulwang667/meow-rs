@@ -76,11 +76,8 @@ fn top_bar(m: &Model) -> Element<Msg> {
                     .variant(ButtonVariant::Ghost)
                     .on_click(Msg::ToggleTheme)
                     .into(),
-                if m.screen == Screen::Main || m.screen == Screen::Details {
-                    button("刷新")
-                        .variant(ButtonVariant::Ghost)
-                        .on_click(Msg::Refresh)
-                        .into()
+                if matches!(m.screen, Screen::Main | Screen::Details) {
+                    secondary_text(&update_age_label(m))
                 } else {
                     div()
                 },
@@ -707,6 +704,15 @@ fn secondary_text(body: &str) -> Element<Msg> {
         .size(TextSize::Sm)
         .weight(Weight::Medium)
         .themed(|t, s| s.color(secondary(t)))
+}
+
+/// Relative freshness of the numbers on screen, driven by the 1s clock tick
+/// and reset whenever a status/wallet fetch resolves.
+fn update_age_label(m: &Model) -> String {
+    match m.update_age_secs {
+        Some(age) => format!("更新于 {age} 秒前"),
+        None => "正在更新…".into(),
+    }
 }
 
 fn status_line(label: &str, st: Status) -> Element<Msg> {

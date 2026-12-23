@@ -41,6 +41,9 @@ pub enum Msg {
     AcceptAndJoin,
     Joined(Result<LocalConfig, String>),
     Refresh,
+    /// One-second clock tick so the top bar can show how fresh the
+    /// data on screen is ("更新于 x 秒前").
+    Tick,
     WalletFetched(WalletInfo),
     WalletFailed(String),
     StatusFetched(Option<meow_iroh::EdgeStatus>),
@@ -103,6 +106,9 @@ pub struct Model {
     pub terms: Option<JoinTerms>,
     pub terms_loading: bool,
     pub terms_error: Option<String>,
+    /// Seconds since the last completed status/wallet refresh; `None` before
+    /// the first refresh resolves (the top bar then says "正在更新…").
+    pub update_age_secs: Option<u32>,
 }
 
 impl Default for Model {
@@ -144,6 +150,7 @@ impl Model {
             terms: None,
             terms_loading: false,
             terms_error: None,
+            update_age_secs: None,
         }
     }
 
@@ -432,6 +439,7 @@ impl App for Model {
                 self.wallet_loaded = false;
                 self.edge_status = None;
                 self.status_checked = false;
+                self.update_age_secs = None;
                 // The invite is already consumed: install/start the service
                 // as a separate step so a service failure never invites a
                 // second join attempt.
@@ -448,14 +456,22 @@ impl App for Model {
                 Cmd::none()
             }
             Msg::Refresh => self.refresh_cmd(),
+            Msg::Tick => {
+                if let Some(age) = self.update_age_secs.as_mut() {
+                    *age = age.saturating_add(1);
+                }
+                Cmd::none()
+            }
             Msg::WalletFetched(wallet) => {
                 self.wallet = wallet;
                 self.wallet_loaded = true;
                 self.wallet_error = None;
+                self.update_age_secs = Some(0);
                 Cmd::none()
             }
             Msg::WalletFailed(err) => {
                 self.wallet_error = Some(Self::human_error(&err));
+                self.update_age_secs = Some(0);
                 Cmd::none()
             }
             Msg::StatusFetched(status) => {
@@ -471,6 +487,7 @@ impl App for Model {
                     }
                 }
                 self.edge_status = status;
+                self.update_age_secs = Some(0);
                 Cmd::none()
             }
             Msg::TogglePause => {
@@ -586,6 +603,7 @@ impl App for Model {
                 self.action_error = None;
                 self.waiting_service = false;
                 self.service_wait_ticks = 0;
+                self.update_age_secs = None;
                 self.screen = Screen::Join;
                 Cmd::none()
             }
@@ -612,9 +630,10 @@ impl App for Model {
 
     fn subscriptions(&self) -> Vec<Sub<Msg>> {
         if matches!(self.screen, Screen::Main | Screen::Details) {
-            vec![Sub::every("refresh", Duration::from_secs(3), || {
-                Msg::Refresh
-            })]
+            vec![
+                Sub::every("refresh", Duration::from_secs(3), || Msg::Refresh),
+                Sub::every("clock", Duration::from_secs(1), || Msg::Tick),
+            ]
         } else {
             Vec::new()
         }
