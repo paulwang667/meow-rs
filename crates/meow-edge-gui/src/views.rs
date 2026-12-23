@@ -144,6 +144,15 @@ fn is_controller_error(m: &Model) -> bool {
         .is_some_and(|e| e.contains("服务平台地址"))
 }
 
+/// The invite field is only marked invalid when the error is about the
+/// invite itself. Clipboard failures belong to the paste action and service
+/// failures are not field errors, so neither paints the input red.
+fn is_invite_field_error(m: &Model) -> bool {
+    m.join_error
+        .as_deref()
+        .is_some_and(|e| e.contains("邀请") && !e.contains("服务平台地址") && !e.contains("剪贴板"))
+}
+
 /// Width of an inline adornment slot: a square the field's height, so the
 /// glyph or icon button sits on the text's optical centre.
 const ADORN_SLOT: f32 = 36.0;
@@ -202,7 +211,7 @@ fn input_with_adornments(
 
 fn join_view(m: &Model) -> Element<Msg> {
     let controller_bad = is_controller_error(m);
-    let invite_bad = m.join_error.is_some() && !controller_bad;
+    let invite_bad = is_invite_field_error(m);
 
     // The clear affordance appears only once there is something to clear,
     // so an empty field stays quiet and keeps its full text width.
@@ -392,6 +401,8 @@ fn terms_readiness(m: &Model) -> Element<Msg> {
             ]);
     }
     if let Some(err) = &m.terms_error {
+        // The failed lookup stays retryable in place; once it succeeds the
+        // row swaps to the exact versions that will be recorded.
         return row().w_full().live().gap(SP2).items_start().children([
             row()
                 .h(20.0)
@@ -399,6 +410,13 @@ fn terms_readiness(m: &Model) -> Element<Msg> {
                 .shrink0()
                 .children([icons::tint(icons::triangle_alert::<Msg>(), secondary_ink)]),
             secondary_text(err).grow(),
+            Element::from(
+                icon_action(icons::refresh_cw::<Msg>(), "重新获取")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ControlSize::Sm)
+                    .disabled(m.busy.is_some())
+                    .on_click(Msg::RetryTerms),
+            ),
         ]);
     }
     div()
@@ -449,27 +467,54 @@ fn main_view(m: &Model) -> Element<Msg> {
     // reserve their exact line height with shimmering skeletons and announce
     // the wait once for the whole row rather than once per card.
     let wallet_loading = !loaded && m.wallet_error.is_none();
+    let wallet_unreadable = !loaded && m.wallet_error.is_some();
     let value = |amount: i64| loaded.then_some(amount);
+    // Zero values say what is missing instead of restating the card label,
+    // and a wallet that failed before its first read says so rather than
+    // hinting that the unavailable number is already usable.
+    let hints = if wallet_unreadable {
+        ("暂时读取不到", "暂时读取不到", "暂时读取不到")
+    } else if loaded {
+        (
+            if m.wallet.available == 0 {
+                "还没有可用积分"
+            } else {
+                "现在就能用"
+            },
+            if m.wallet.pending == 0 {
+                "暂无冻结积分"
+            } else {
+                "冻结中"
+            },
+            if m.wallet.today_contributed == 0 {
+                "今天还没有贡献"
+            } else {
+                "今日新获得"
+            },
+        )
+    } else {
+        ("现在就能用", "冻结中", "今日新获得")
+    };
     let cards = row().w_full().gap(CARD_GAP).children([
         metric_card(
             "可用积分",
             value(m.wallet.available),
             wallet_loading,
-            "现在就能用",
+            hints.0,
             true,
         ),
         metric_card(
             "明日可用",
             value(m.wallet.pending),
             wallet_loading,
-            "冻结中",
+            hints.1,
             false,
         ),
         metric_card(
             "今日贡献",
             value(m.wallet.today_contributed),
             wallet_loading,
-            "今日新获得",
+            hints.2,
             false,
         ),
     ]);
@@ -482,7 +527,7 @@ fn main_view(m: &Model) -> Element<Msg> {
         children.push(note);
     }
     if let Some(err) = &m.wallet_error {
-        children.push(error_banner(err));
+        children.push(wallet_error_banner(err));
     }
 
     children.push(
@@ -585,19 +630,31 @@ fn wallet_note(m: &Model) -> Option<Element<Msg>> {
         );
     }
     let wallet = &m.wallet;
-    let mut parts = vec![
-        format!("可用 {} 分", wallet.available.max(0)),
-        format!("冻结中 {} 分", wallet.pending.max(0)),
-    ];
-    if wallet.hold > 0 {
-        parts.push(format!("暂扣中 {} 分", wallet.hold));
+    let available = wallet.available.max(0);
+    let pending = wallet.pending.max(0);
+    let hold = wallet.hold.max(0);
+    let balance = wallet.balance.max(0);
+    let total_earned = wallet.total_earned.max(0);
+    if available == 0 && pending == 0 && hold == 0 && balance == 0 && total_earned == 0 {
+        return Some(secondary_text(
+            "还没有积分入账。有人通过你的网络转发流量后，积分会出现在这里；新赚积分约一天解冻后可用。",
+        ));
     }
-    Some(secondary_text(&format!(
-        "{} = 账户余额 {} 分；累计获得 {} 分。冻结中的积分约一天后自动转为可用。",
-        parts.join(" + "),
-        wallet.balance.max(0),
-        wallet.total_earned.max(0)
-    )))
+    let mut parts = vec![format!("可用 {available} 分")];
+    if pending > 0 {
+        parts.push(format!("冻结中 {pending} 分"));
+    }
+    if hold > 0 {
+        parts.push(format!("暂扣中 {hold} 分"));
+    }
+    let mut note = format!(
+        "{} = 账户余额 {balance} 分；累计获得 {total_earned} 分。",
+        parts.join(" + ")
+    );
+    if pending > 0 {
+        note.push_str("冻结中的积分约一天后自动转为可用。");
+    }
+    Some(secondary_text(&note))
 }
 
 /// A details value that may still be loading.
@@ -612,14 +669,19 @@ fn details_view(m: &Model) -> Element<Msg> {
     let status_loading = !m.status_checked;
     let egress = match st {
         Some(s) => DetailValue::Text(s.egress_ip.clone().unwrap_or_else(|| "等待上报".into())),
-        None if m.waiting_service => DetailValue::Text("正在启动".into()),
+        None if m.waiting_service || m.busy == Some(Busy::Service) => {
+            DetailValue::Text("正在启动".into())
+        }
         None if status_loading => DetailValue::Loading,
-        None => DetailValue::Text("—".into()),
+        None => DetailValue::Text("未运行".into()),
     };
     let traffic = match st {
         Some(s) => DetailValue::Text(format!("{:.1} MiB", s.bytes_relayed as f64 / 1_048_576.0)),
+        None if m.waiting_service || m.busy == Some(Busy::Service) => {
+            DetailValue::Text("正在启动".into())
+        }
         None if status_loading => DetailValue::Loading,
-        None => DetailValue::Text("—".into()),
+        None => DetailValue::Text("未运行".into()),
     };
     let score = |value: i64| -> DetailValue {
         if m.wallet_loaded {
@@ -645,7 +707,7 @@ fn details_view(m: &Model) -> Element<Msg> {
 
     let mut children: Vec<Element<Msg>> = vec![page_title("贡献明细")];
     if let Some(err) = &m.wallet_error {
-        children.push(error_banner(err));
+        children.push(wallet_error_banner(err));
     }
     children.push(section(
         "积分与流量",
@@ -726,12 +788,83 @@ fn section(title: &str, rows: Vec<Element<Msg>>) -> Element<Msg> {
     ])
 }
 
-/// Status line plus guidance when the per-user service is absent, starting,
-/// or stopped. `None` when the edge is live (or before the first poll).
+/// How a state panel is tinted: accent for in-progress guidance, danger for
+/// a stopped service that needs the user's attention.
+#[derive(Clone, Copy)]
+enum PanelTone {
+    Accent,
+    Danger,
+}
+
+/// A compact state panel: tinted surface, a leading icon tile, a semibold
+/// state line, plain-language guidance and an optional recovery action.
+/// Used when the ordinary content cannot be shown or acted on yet.
+fn state_panel(
+    tone: PanelTone,
+    icon: Element<Msg>,
+    title: &str,
+    body: &str,
+    action: Option<Element<Msg>>,
+) -> Element<Msg> {
+    let tile = row()
+        .w(STATE_ICON_TILE)
+        .h(STATE_ICON_TILE)
+        .items_center()
+        .justify_center()
+        .shrink0()
+        .themed(move |t, s| {
+            let fill = match tone {
+                PanelTone::Accent => blend(t.accent, t.accent_bg, 0.14),
+                PanelTone::Danger => blend(t.danger.text, t.danger.bg, 0.14),
+            };
+            s.rounded(t.radius.md).bg(fill)
+        })
+        .children([icon]);
+    let mut children = vec![
+        tile,
+        col().grow().gap(2.0).children([
+            text(title.to_owned())
+                .size(TextSize::Sm)
+                .weight(Weight::Semibold)
+                .themed(|t, s| s.color(t.text)),
+            secondary_text(body),
+        ]),
+    ];
+    if let Some(action) = action {
+        children.push(action);
+    }
+    row()
+        .w_full()
+        .live()
+        .gap(SP3)
+        .items_center()
+        .rounded(CONTROL_RADIUS)
+        .px(SP4)
+        .py(SP3)
+        .themed(move |t, s| match tone {
+            PanelTone::Accent => s.bg(t.accent_bg).border(1.0, t.accent_border),
+            PanelTone::Danger => s.bg(t.danger.bg).border(1.0, t.danger.border),
+        })
+        .children(children)
+}
+
+/// Status panel when the per-user service is absent, starting, or stopped.
+/// `None` when the edge is live (or before the first poll).
 fn service_banner(m: &Model) -> Option<Element<Msg>> {
     let status = m.edge_status.as_ref();
     if status.is_none() && (m.waiting_service || m.busy == Some(Busy::Service)) {
-        return Some(info_banner("后台服务正在启动，稍候会自动刷新。"));
+        let icon = if m.busy == Some(Busy::Service) {
+            spinner().w(icons::ICON_SM).h(icons::ICON_SM)
+        } else {
+            icons::tint(icons::info::<Msg>(), |t| t.accent_text)
+        };
+        return Some(state_panel(
+            PanelTone::Accent,
+            icon,
+            "后台服务正在启动",
+            "稍候会自动刷新。",
+            None,
+        ));
     }
     if status.is_none() && !m.status_checked {
         return None;
@@ -743,39 +876,33 @@ fn service_banner(m: &Model) -> Option<Element<Msg>> {
     if !needs_service {
         return None;
     }
-    let message = if let Some(err) = &m.service_error {
-        err.clone()
+    let (title, body) = if let Some(err) = &m.service_error {
+        ("后台服务没有启动成功", err.as_str())
     } else if status.is_some() {
-        "后台服务已停止，这台设备暂时不会获得积分。".into()
+        (
+            "后台服务已停止",
+            "这台设备暂时不会获得积分；启动后可继续贡献。",
+        )
     } else {
-        "后台服务没有运行，这台设备暂时不会获得积分。".into()
+        (
+            "后台服务没有运行",
+            "这台设备暂时不会获得积分；启动后会自动刷新状态。",
+        )
     };
-    Some(
-        row()
-            .w_full()
-            .live()
-            .gap(SP2)
-            .items_center()
-            .rounded(CONTROL_RADIUS)
-            .px(SP3)
-            .py(SP2)
-            .themed(|t, s| s.bg(t.danger.bg).border(1.0, t.danger.border))
-            .children([
-                icons::tint(icons::triangle_alert::<Msg>(), |t| t.danger.text),
-                text(message)
-                    .size(TextSize::Sm)
-                    .weight(Weight::Medium)
-                    .themed(|t, s| s.color(t.text))
-                    .grow(),
-                Element::<Msg>::from(
-                    icon_action(icons::refresh_cw::<Msg>(), "启动服务")
-                        .variant(ButtonVariant::Secondary)
-                        .loading(m.busy == Some(Busy::Service))
-                        .disabled(m.busy.is_some() && m.busy != Some(Busy::Service))
-                        .on_click(Msg::EnsureService),
-                ),
-            ]),
-    )
+    let starting = m.busy == Some(Busy::Service);
+    Some(state_panel(
+        PanelTone::Danger,
+        icons::tint(icons::triangle_alert::<Msg>(), |t| t.danger.text),
+        title,
+        body,
+        Some(Element::from(
+            icon_action(icons::refresh_cw::<Msg>(), "启动服务")
+                .variant(ButtonVariant::Secondary)
+                .loading(starting)
+                .disabled(m.busy.is_some() && !starting)
+                .on_click(Msg::EnsureService),
+        )),
+    ))
 }
 
 fn opt_out_modal(m: &Model) -> Option<Element<Msg>> {
@@ -829,6 +956,36 @@ fn opt_out_modal(m: &Model) -> Option<Element<Msg>> {
 }
 
 fn error_banner(message: &str) -> Element<Msg> {
+    error_banner_with(message, None)
+}
+
+/// A wallet read failure with its own quiet retry shortcut. The background
+/// poll keeps retrying every few seconds, so this is a convenience rather
+/// than the only way back.
+fn wallet_error_banner(message: &str) -> Element<Msg> {
+    error_banner_with(
+        message,
+        Some(Element::from(
+            icon_action(icons::refresh_cw::<Msg>(), "重试读取积分")
+                .variant(ButtonVariant::Ghost)
+                .size(ControlSize::Sm)
+                .on_click(Msg::Refresh),
+        )),
+    )
+}
+
+fn error_banner_with(message: &str, action: Option<Element<Msg>>) -> Element<Msg> {
+    let mut children = vec![
+        icons::tint(icons::triangle_alert::<Msg>(), |t| t.danger.text),
+        text(message.to_owned())
+            .size(TextSize::Sm)
+            .weight(Weight::Medium)
+            .themed(|t, s| s.color(t.text))
+            .grow(),
+    ];
+    if let Some(action) = action {
+        children.push(action);
+    }
     row()
         .w_full()
         .live()
@@ -838,14 +995,7 @@ fn error_banner(message: &str) -> Element<Msg> {
         .px(SP3)
         .py(SP2)
         .themed(|t, s| s.bg(t.danger.bg).border(1.0, t.danger.border))
-        .children([
-            icons::tint(icons::triangle_alert::<Msg>(), |t| t.danger.text),
-            text(message.to_owned())
-                .size(TextSize::Sm)
-                .weight(Weight::Medium)
-                .themed(|t, s| s.color(t.text))
-                .grow(),
-        ])
+        .children(children)
 }
 
 fn success_banner(message: &str) -> Element<Msg> {
@@ -860,26 +1010,6 @@ fn success_banner(message: &str) -> Element<Msg> {
         .themed(|t, s| s.bg(t.success.bg).border(1.0, t.success.border))
         .children([
             icons::tint(icons::check::<Msg>(), |t| t.success.text),
-            text(message.to_owned())
-                .size(TextSize::Sm)
-                .weight(Weight::Medium)
-                .themed(|t, s| s.color(t.text))
-                .grow(),
-        ])
-}
-
-fn info_banner(message: &str) -> Element<Msg> {
-    row()
-        .w_full()
-        .live()
-        .gap(SP2)
-        .items_center()
-        .rounded(CONTROL_RADIUS)
-        .px(SP3)
-        .py(SP2)
-        .themed(|t, s| s.bg(t.accent_bg).border(1.0, t.accent_border))
-        .children([
-            icons::tint(icons::info::<Msg>(), |t| t.accent_text),
             text(message.to_owned())
                 .size(TextSize::Sm)
                 .weight(Weight::Medium)

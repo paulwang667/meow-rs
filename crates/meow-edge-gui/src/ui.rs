@@ -37,6 +37,8 @@ pub enum Msg {
     ToggleController,
     GoConsent,
     TermsFetched(Result<JoinTerms, String>),
+    /// Retry the consent-screen terms lookup after it failed.
+    RetryTerms,
     GoJoin,
     AcceptAndJoin,
     Joined(Result<LocalConfig, String>),
@@ -210,7 +212,7 @@ impl Model {
         if err.contains("后台服务程序") || err.contains("MEOW_EDGE_BIN") {
             "找不到后台服务程序（meow），请重新安装完整程序包。".into()
         } else {
-            "后台服务没有启动成功，请点「启动服务」重试；仍不行请重新安装程序包。".into()
+            "请点「启动服务」重试；仍不行请重新安装程序包。".into()
         }
     }
 
@@ -397,6 +399,18 @@ impl App for Model {
                         .into(),
                 );
                 Cmd::none()
+            }
+            Msg::RetryTerms => {
+                if self.terms_loading || self.busy.is_some() {
+                    return Cmd::none();
+                }
+                self.terms_error = None;
+                self.terms_loading = true;
+                let controller = self.controller_url.clone();
+                self.spawn(
+                    move |bridge| bridge.fetch_join_terms(&controller),
+                    Msg::TermsFetched,
+                )
             }
             Msg::GoJoin => {
                 if self.busy.is_some() {

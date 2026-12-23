@@ -54,6 +54,9 @@ pub const TERMS_SKELETON_W: f32 = 260.0;
 /// Short upward drift paired with the fade when a screen first appears.
 pub const PAGE_ENTER_RISE: f32 = 4.0;
 
+/// Square icon tile leading a state panel (service starting/stopped).
+pub const STATE_ICON_TILE: f32 = 32.0;
+
 /// Secondary ink: the muted ramp step falls below APCA floors in dark mode
 /// and barely clears them in light mode, so dark mode uses the body ink and
 /// every secondary label is set in a medium weight.

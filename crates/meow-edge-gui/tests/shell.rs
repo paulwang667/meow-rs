@@ -316,6 +316,16 @@ fn renders_all_screens_headlessly() {
         light.clone(),
     );
     render_fixture(
+        "meow_edge_gui_consent_terms_error.png",
+        Model::with_bridge(Arc::new(FakeBridge::default())),
+        &[
+            Msg::InviteInput(INVITE_URL.into()),
+            Msg::GoConsent,
+            Msg::TermsFetched(Err("timeout".into())),
+        ],
+        light.clone(),
+    );
+    render_fixture(
         "meow_edge_gui_main.png",
         joined_model(false),
         &[],
@@ -324,6 +334,50 @@ fn renders_all_screens_headlessly() {
     render_fixture(
         "meow_edge_gui_main_dark.png",
         joined_model(true),
+        &[],
+        dark.clone(),
+    );
+    render_fixture(
+        "meow_edge_gui_main_empty.png",
+        {
+            let mut model = joined_model(false);
+            model.wallet = WalletInfo::default();
+            model
+        },
+        &[],
+        light.clone(),
+    );
+    render_fixture(
+        "meow_edge_gui_main_wallet_error.png",
+        {
+            let mut model = joined_model(false);
+            model.wallet = WalletInfo::default();
+            model.wallet_loaded = false;
+            model.wallet_error = Some("暂时连不上积分服务，稍后会自动重试。".into());
+            model
+        },
+        &[],
+        light.clone(),
+    );
+    render_fixture(
+        "meow_edge_gui_main_service_stopped.png",
+        {
+            let mut model = joined_model(false);
+            model.edge_status = None;
+            model.status_checked = true;
+            model
+        },
+        &[],
+        light.clone(),
+    );
+    render_fixture(
+        "meow_edge_gui_main_service_stopped_dark.png",
+        {
+            let mut model = joined_model(true);
+            model.edge_status = None;
+            model.status_checked = true;
+            model
+        },
         &[],
         dark.clone(),
     );
@@ -575,6 +629,74 @@ fn wallet_cards_prioritise_available_and_explain_the_numbers() {
 }
 
 #[test]
+fn empty_and_unreadable_wallet_states_explain_what_is_missing() {
+    let theme = Theme::from_accent(150.0, Mode::Light);
+
+    // A brand-new wallet names the zero state instead of repeating the card
+    // labels, and explains how points will arrive rather than printing a
+    // 0 = 0 arithmetic line.
+    let mut fresh = joined_model(false);
+    fresh.wallet = WalletInfo::default();
+    let h = Harness::new(fresh, theme.clone(), (860, 700));
+    assert!(has(&h, "还没有可用积分"));
+    assert!(has(&h, "暂无冻结积分"));
+    assert!(has(&h, "今天还没有贡献"));
+    assert!(has(&h, "还没有积分入账"));
+    assert!(!has(&h, "冻结中的积分约一天后自动转为可用"));
+    assert!(!has(&h, "账户余额 0 分"));
+
+    // An empty pending bucket drops out of the equation instead of showing
+    // "+ 冻结中 0 分", and nothing is said about freezing when none is.
+    let mut partial = joined_model(false);
+    partial.wallet.pending = 0;
+    partial.wallet.balance = 86;
+    let h = Harness::new(partial, theme.clone(), (860, 700));
+    assert!(has(&h, "可用 86 分 = 账户余额 86 分；累计获得 126 分。"));
+    assert!(!has(&h, "+ 冻结中 0 分"));
+    assert!(!has(&h, "冻结中的积分约一天后自动转为可用"));
+
+    // Before the first wallet read succeeds, cards say the value is
+    // unreadable instead of hinting it is ready to use, and the error
+    // banner offers an immediate retry.
+    let mut unreadable = joined_model(false);
+    unreadable.wallet = WalletInfo::default();
+    unreadable.wallet_loaded = false;
+    unreadable.wallet_error = Some("暂时连不上积分服务，稍后会自动重试。".into());
+    let mut h = Harness::new(unreadable, theme.clone(), (860, 700));
+    assert_eq!(h.get_all(&by::label("暂时读取不到")).len(), 3);
+    assert!(!has(&h, "现在就能用"));
+    assert_eq!(h.get_all(&by::label("—")).len(), 3);
+    let retry = h
+        .query(&by::role(Semantics::Button).name("重试读取积分"))
+        .expect("retry button on the wallet error");
+    assert!(!retry.disabled);
+    h.update(Msg::Refresh);
+    assert!(h.pending_effects() > 0);
+    h.run_effects();
+    assert!(!has(&h, "暂时读取不到"));
+    assert!(!has(&h, "重试读取积分"));
+    assert!(has(&h, "86 分"));
+
+    // A details page whose service is not running names that state instead
+    // of leaving bare dashes for egress and traffic; a starting service says
+    // it is starting.
+    let mut stopped = joined_model(false);
+    stopped.edge_status = None;
+    stopped.status_checked = true;
+    let mut h = Harness::new(stopped, theme.clone(), (860, 700));
+    h.update(Msg::GoDetails);
+    assert_eq!(h.get_all(&by::label("未运行")).len(), 2);
+
+    let mut starting = joined_model(false);
+    starting.edge_status = None;
+    starting.status_checked = true;
+    starting.waiting_service = true;
+    let mut h = Harness::new(starting, theme, (860, 700));
+    h.update(Msg::GoDetails);
+    assert_eq!(h.get_all(&by::label("正在启动")).len(), 2);
+}
+
+#[test]
 fn join_errors_are_shown_in_plain_language() {
     let bridge = Arc::new(FakeBridge::default());
     *bridge.join_error.lock().unwrap() = Some("join rejected: invite_expired".into());
@@ -692,15 +814,20 @@ fn paste_clear_and_controller_toggle_work() {
     assert!(h.app().join_error.is_none());
     assert!(!has(&h, "邀请码格式不对"));
 
-    // Empty or unreadable clipboard gives a plain-language explanation.
+    // Empty or unreadable clipboard gives a plain-language explanation and
+    // never paints the invite field red: the paste action failed, not the
+    // text in the field.
+    let invite_query = by::role(Semantics::TextInput { multiline: false }).name("邀请码或邀请链接");
     *bridge.clipboard.lock().unwrap() = Ok("   \n".into());
     h.update(Msg::PasteInvite);
     h.run_effects();
     assert!(has(&h, "剪贴板里没有文字"));
+    assert!(!h.query(&invite_query).expect("invite input").invalid);
     *bridge.clipboard.lock().unwrap() = Err("no clipboard tool".into());
     h.update(Msg::PasteInvite);
     h.run_effects();
     assert!(has(&h, "无法读取剪贴板"));
+    assert!(!h.query(&invite_query).expect("invite input").invalid);
     assert!(h.app().invite.is_empty());
 }
 
@@ -809,6 +936,37 @@ fn consent_shows_live_terms_and_handles_lookup_failure() {
 }
 
 #[test]
+fn failed_terms_lookup_can_be_retried_in_place() {
+    let bridge = Arc::new(FakeBridge::default());
+    *bridge.terms_error.lock().unwrap() = Some("timeout".into());
+    let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
+    fill_controller(&mut h);
+    h.update(Msg::InviteInput(INVITE.into()));
+    h.update(Msg::GoConsent);
+    h.run_effects();
+    assert!(has(&h, "暂时取不到当前条款版本"));
+    let retry = h
+        .query(&by::role(Semantics::Button).name("重新获取"))
+        .expect("retry action beside the terms failure");
+    assert!(!retry.disabled);
+    assert_eq!(bridge.terms_calls.load(Ordering::SeqCst), 1);
+
+    // Retrying swaps the failure for the loading skeleton, ignores a second
+    // click while the lookup is in flight, and lands on the versions.
+    *bridge.terms_error.lock().unwrap() = None;
+    h.update(Msg::RetryTerms);
+    h.update(Msg::RetryTerms);
+    assert_eq!(h.pending_effects(), 1);
+    assert!(has(&h, "正在获取当前条款版本…"));
+    assert!(!has(&h, "暂时取不到当前条款版本"));
+    assert!(h.run_effects() > 0);
+    assert_eq!(bridge.terms_calls.load(Ordering::SeqCst), 2);
+    assert!(has(&h, "本次同意将记录的版本"));
+    assert!(has(&h, "residential-edge-v1"));
+    assert!(!has(&h, "重新获取"));
+}
+
+#[test]
 fn theme_choice_is_persisted_through_bridge() {
     let bridge = Arc::new(FakeBridge::default());
     let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
@@ -909,6 +1067,7 @@ fn service_failure_after_join_can_be_retried() {
     assert!(h.app().config.is_some());
     assert!(has(&h, "运行状态"));
     assert!(has(&h, "后台服务没有启动成功"));
+    assert!(has(&h, "请点「启动服务」重试；仍不行请重新安装程序包。"));
     assert!(h.app().service_error.is_some());
     assert!(has(&h, "启动服务"));
 
@@ -930,6 +1089,8 @@ fn main_without_service_disables_switch_and_offers_start() {
     let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
     h.run_effects();
     assert!(has(&h, "后台服务未启动"));
+    assert!(has(&h, "后台服务没有运行"));
+    assert!(has(&h, "这台设备暂时不会获得积分"));
     assert!(has(&h, "启动服务"));
     let switches = h.get_all(&by::role(Semantics::Switch { on: false }));
     assert_eq!(switches.len(), 1);
