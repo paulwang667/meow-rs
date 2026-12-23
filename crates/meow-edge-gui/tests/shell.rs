@@ -468,6 +468,35 @@ fn top_bar_shows_relative_update_time_instead_of_a_refresh_button() {
 }
 
 #[test]
+fn main_layout_balances_whitespace_and_never_clips_when_scrolled() {
+    let theme = Theme::from_accent(150.0, Mode::Light);
+    let h = Harness::new(joined_model(false), theme.clone(), (860, 700));
+    let top = h.get(&by::id("top-bar")).rect;
+    let footer = h.get(&by::id("footer")).rect;
+    let title = h.get(&by::label("运行概览")).rect;
+    let details = h.get(&by::role(Semantics::Button).name("查看明细")).rect;
+    let top_gap = title.y0 - top.y1;
+    let bottom_gap = footer.y0 - details.y1;
+    assert!(top_gap > 60.0, "top gap too tight: {top_gap}");
+    assert!(
+        (top_gap - bottom_gap).abs() < 20.0,
+        "unbalanced: top={top_gap} bottom={bottom_gap}"
+    );
+
+    // At the minimum window size the title stays below the top bar instead
+    // of being pushed behind it by the centring wrapper.
+    let h = Harness::new(joined_model(false), theme, (680, 480));
+    let top = h.get(&by::id("top-bar")).rect;
+    let title = h.get(&by::label("运行概览")).rect;
+    assert!(
+        title.y0 >= top.y1 + 12.0,
+        "title clipped at min size: y0={} top y1={}",
+        title.y0,
+        top.y1
+    );
+}
+
+#[test]
 fn wallet_cards_prioritise_available_and_explain_the_numbers() {
     let h = Harness::new(
         joined_model(false),
@@ -837,6 +866,6 @@ fn layout_is_centred_pinned_to_bottom_and_equal_width() {
         footer.y1
     );
     let third = h.get(&by::label("今日贡献")).rect.x0;
-    // (632 - 2*16) / 3 = 200px cards: third card starts at 456, label at 480.
-    assert!((third - 480.0).abs() < 2.0, "min third label x0={third}");
+    // (632 - 2*16) / 3 = 200px cards: third card starts at 456, label at 476.
+    assert!((third - 476.0).abs() < 2.0, "min third label x0={third}");
 }

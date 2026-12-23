@@ -6,13 +6,12 @@
 
 use fenestra::prelude::*;
 
+use crate::design::*;
 use crate::types::Screen;
 use crate::ui::{Busy, Model, Msg};
 
 const PRIVACY_LINE: &str =
     "不访问你的局域网，不记录浏览内容；积分仅站内闭环，不提现不交易，随时可停。";
-/// Centred reading width of the panel body.
-const CONTENT_MAX_W: f32 = 720.0;
 
 pub fn view(m: &Model) -> Element<Msg> {
     let body = match m.screen {
@@ -20,6 +19,21 @@ pub fn view(m: &Model) -> Element<Msg> {
         Screen::Consent => consent_view(m),
         Screen::Main => main_view(m),
         Screen::Details => details_view(m),
+    };
+    // The sparse main screen is centred vertically when it fits, while the
+    // min-height wrapper still lets it scroll from the top at small sizes.
+    let content = if m.screen == Screen::Details {
+        // The dense details page always starts at the top and scrolls.
+        col().w_full().py(PAGE_PAD_Y).children([body])
+    } else {
+        // Two zero-basis spacers split any spare height evenly and collapse
+        // to zero when the body is taller than the viewport, so short screens
+        // are centred without ever clipping their top when scrolled.
+        col()
+            .w_full()
+            .min_h(Length::Pct(100.0))
+            .py(PAGE_PAD_Y)
+            .children([spacer(), body, spacer()])
     };
     let mut root = col()
         .w_full()
@@ -33,15 +47,14 @@ pub fn view(m: &Model) -> Element<Msg> {
                 .grow()
                 .justify_center()
                 .overflow_hidden()
-                .px(SP6)
+                .px(PAGE_GUTTER)
                 .children([col()
                     .id("content-scroll")
                     .w_full()
-                    .max_w(CONTENT_MAX_W)
+                    .max_w(PAGE_MAX_W)
                     .h_full()
                     .scroll_y()
-                    .py(SP5)
-                    .children([body])]),
+                    .children([content])]),
             footer(m),
         ]);
     if let Some(dialog) = opt_out_modal(m) {
@@ -167,10 +180,8 @@ fn join_view(m: &Model) -> Element<Msg> {
         )]),
     );
 
-    col().w_full().max_w(CONTENT_MAX_W).gap(SP5).children([
-        text("把闲置网络变成站内积分")
-            .size(TextSize::Xl)
-            .weight(Weight::Semibold),
+    col().w_full().max_w(PAGE_MAX_W).gap(SP5).children([
+        page_title("把闲置网络变成站内积分"),
         secondary_text(
             "三步完成：填入邀请码 → 看一页说明 → 点一次同意。之后全自动运行，不用管它。",
         ),
@@ -182,10 +193,8 @@ fn consent_view(m: &Model) -> Element<Msg> {
     let joining = m.busy == Some(Busy::Join);
     let blocked = m.busy.is_some();
     let mut children: Vec<Element<Msg>> = vec![
-        text("开始之前，用一分钟了解")
-            .size(TextSize::Xl)
-            .weight(Weight::Semibold),
-        card().w_full().p(SP5).gap(SP3).children([
+        page_title("开始之前，用一分钟了解"),
+        panel::<Msg>(CARD_PAD, SP3).w_full().children([
             bullet("共享内容：仅在你同意后，用家庭宽带帮其他用户中转流量，按贡献获得站内积分。"),
             bullet("边界：不访问你的局域网、不读取浏览记录、不占用管理员权限；只转发公网目标。"),
             bullet(
@@ -222,11 +231,7 @@ fn consent_view(m: &Model) -> Element<Msg> {
             ),
         ]),
     );
-    col()
-        .w_full()
-        .max_w(CONTENT_MAX_W)
-        .gap(SP4)
-        .children(children)
+    col().w_full().max_w(PAGE_MAX_W).gap(SP4).children(children)
 }
 
 /// Shows the exact agreement/terms versions the server would record, fetched
@@ -270,48 +275,48 @@ fn main_view(m: &Model) -> Element<Msg> {
     let running = live.is_some_and(|s| s.running);
     let paused = live.is_some_and(|s| s.paused);
     let switch_disabled = m.busy.is_some() || !running;
-    let mut children: Vec<Element<Msg>> = Vec::new();
 
-    let mut switch_cell: Vec<Element<Msg>> = Vec::new();
+    let mut switch_side: Vec<Element<Msg>> = vec![switch(running && !paused)
+        .label("贡献开关")
+        .disabled(switch_disabled)
+        .on_toggle(Msg::TogglePause)
+        .into()];
     if m.busy == Some(Busy::Toggle) {
-        switch_cell.push(secondary_text("正在切换…"));
+        switch_side.push(secondary_text("正在切换…"));
     }
-    switch_cell.push(
-        switch(running && !paused)
-            .label("贡献开关")
-            .disabled(switch_disabled)
-            .on_toggle(Msg::TogglePause)
-            .into(),
-    );
 
+    let mut children: Vec<Element<Msg>> = vec![page_title("运行概览")];
     children.push(
-        row().w_full().items_center().justify_between().children([
-            col()
-                .live()
-                .gap(SP1)
-                .children([secondary_text("运行状态"), status_line(label, st)]),
-            row().gap(SP3).items_center().children(switch_cell),
-        ]),
+        row()
+            .w_full()
+            .surface(Surface::Card)
+            .p(CARD_PAD)
+            .justify_between()
+            .items_center()
+            .gap(SP4)
+            .children([
+                col().live().gap(SP1).children([
+                    secondary_text("运行状态"),
+                    row().gap(SP2).items_center().children([
+                        badge_dot(st),
+                        text(label).size(TextSize::Base).weight(Weight::Medium),
+                    ]),
+                ]),
+                col().gap(SP1).items_end().children(switch_side),
+            ]),
     );
-
     if let Some(banner) = service_banner(m) {
         children.push(banner);
     }
 
     let loaded = m.wallet_loaded;
-    let score = |value: i64| -> String {
-        if loaded {
-            format!("{} 分", value.max(0))
-        } else {
-            "—".into()
-        }
-    };
-    children.push(row().w_full().gap(SP4).children([
-        metric_card("可用积分", score(m.wallet.available), "现在就能用", true),
-        metric_card("明日可用", score(m.wallet.pending), "冻结中", false),
+    let value = |amount: i64| loaded.then_some(amount);
+    children.push(row().w_full().gap(CARD_GAP).children([
+        metric_card("可用积分", value(m.wallet.available), "现在就能用", true),
+        metric_card("明日可用", value(m.wallet.pending), "冻结中", false),
         metric_card(
             "今日贡献",
-            score(m.wallet.today_contributed),
+            value(m.wallet.today_contributed),
             "今日新获得",
             false,
         ),
@@ -324,20 +329,25 @@ fn main_view(m: &Model) -> Element<Msg> {
     }
 
     children.push(
-        row().gap(SP3).children([
-            Element::<Msg>::from(
-                button("查看明细")
-                    .variant(ButtonVariant::Secondary)
-                    .disabled(m.busy.is_some())
-                    .on_click(Msg::GoDetails),
-            ),
-            Element::<Msg>::from(
-                button("退出并撤销授权")
-                    .variant(ButtonVariant::Ghost)
-                    .disabled(m.busy.is_some())
-                    .on_click(Msg::OptOut),
-            ),
-        ]),
+        row()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap(SP3)
+            .children([
+                Element::<Msg>::from(
+                    button("查看明细")
+                        .variant(ButtonVariant::Secondary)
+                        .disabled(m.busy.is_some())
+                        .on_click(Msg::GoDetails),
+                ),
+                Element::<Msg>::from(
+                    button("退出并撤销授权")
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(m.busy.is_some())
+                        .on_click(Msg::OptOut),
+                ),
+            ]),
     );
     if !m.confirm_opt_out {
         if let Some(err) = &m.action_error {
@@ -347,25 +357,37 @@ fn main_view(m: &Model) -> Element<Msg> {
 
     col()
         .w_full()
-        .max_w(CONTENT_MAX_W)
-        .gap(SP5)
+        .max_w(PAGE_MAX_W)
+        .gap(STACK_GAP)
         .children(children)
 }
 
-/// One of the three headline numbers: muted label, large value, short hint.
-fn metric_card(label: &str, value: String, hint: &str, primary: bool) -> Element<Msg> {
-    let value_text = text(value)
-        .size(TextSize::Xl2)
-        .weight(Weight::Semibold)
-        .tabular();
-    let value_text = if primary {
-        value_text.themed(|t, s| s.color(t.accent_text))
-    } else {
-        value_text
+/// One of the three headline numbers: muted label, large tabular value with
+/// a smaller unit, and a short hint.
+fn metric_card(label: &str, value: Option<i64>, hint: &str, primary: bool) -> Element<Msg> {
+    let value_el: Element<Msg> = match value {
+        Some(amount) => {
+            let headline = rich_text([
+                span(amount.max(0).to_string())
+                    .size_px(NUMBER_PX)
+                    .weight(Weight::Semibold),
+                span(" 分").size_px(UNIT_PX).weight(Weight::Medium),
+            ])
+            .tabular();
+            if primary {
+                headline.themed(|t, s| s.color(t.accent_text))
+            } else {
+                headline.themed(|t, s| s.color(t.text))
+            }
+        }
+        None => text("—")
+            .size(TextSize::Xl3)
+            .weight(Weight::Medium)
+            .themed(|t, s| s.color(secondary(t))),
     };
-    card().grow().w(0.0).gap(SP1).children([
+    panel::<Msg>(CARD_PAD, SP1).grow().w(0.0).children([
         secondary_text(label),
-        value_text,
+        value_el,
         secondary_text(hint),
     ])
 }
@@ -426,8 +448,7 @@ fn details_view(m: &Model) -> Element<Msg> {
         .filter(|v| !v.is_empty())
         .unwrap_or("—");
 
-    let mut children: Vec<Element<Msg>> =
-        vec![text("贡献明细").size(TextSize::Xl).weight(Weight::Semibold)];
+    let mut children: Vec<Element<Msg>> = vec![page_title("贡献明细")];
     if let Some(err) = &m.wallet_error {
         children.push(error_banner(err));
     }
@@ -497,11 +518,7 @@ fn details_view(m: &Model) -> Element<Msg> {
             children.push(error_banner(err));
         }
     }
-    col()
-        .w_full()
-        .max_w(CONTENT_MAX_W)
-        .gap(SP3)
-        .children(children)
+    col().w_full().max_w(PAGE_MAX_W).gap(SP3).children(children)
 }
 
 fn section(title: &str, rows: Vec<Element<Msg>>) -> Element<Msg> {
@@ -509,7 +526,7 @@ fn section(title: &str, rows: Vec<Element<Msg>>) -> Element<Msg> {
         text(title.to_owned())
             .size(TextSize::Sm)
             .weight(Weight::Semibold),
-        card().w_full().p(SP4).gap(SP2).children(rows),
+        panel::<Msg>(LIST_CARD_PAD, SP2).w_full().children(rows),
     ])
 }
 
@@ -543,7 +560,7 @@ fn service_banner(m: &Model) -> Option<Element<Msg>> {
             .live()
             .gap(SP2)
             .items_center()
-            .rounded(10.0)
+            .rounded(CONTROL_RADIUS)
             .px(SP3)
             .py(SP2)
             .themed(|t, s| s.bg(t.danger.bg).border(1.0, t.danger.border))
@@ -620,7 +637,7 @@ fn error_banner(message: &str) -> Element<Msg> {
         .live()
         .gap(SP2)
         .items_center()
-        .rounded(10.0)
+        .rounded(CONTROL_RADIUS)
         .px(SP3)
         .py(SP2)
         .themed(|t, s| s.bg(t.danger.bg).border(1.0, t.danger.border))
@@ -640,7 +657,7 @@ fn success_banner(message: &str) -> Element<Msg> {
         .live()
         .gap(SP2)
         .items_center()
-        .rounded(10.0)
+        .rounded(CONTROL_RADIUS)
         .px(SP3)
         .py(SP2)
         .themed(|t, s| s.bg(t.success.bg).border(1.0, t.success.border))
@@ -660,7 +677,7 @@ fn info_banner(message: &str) -> Element<Msg> {
         .live()
         .gap(SP2)
         .items_center()
-        .rounded(10.0)
+        .rounded(CONTROL_RADIUS)
         .px(SP3)
         .py(SP2)
         .themed(|t, s| s.bg(t.accent_bg).border(1.0, t.accent_border))
@@ -715,16 +732,6 @@ fn update_age_label(m: &Model) -> String {
     }
 }
 
-fn status_line(label: &str, st: Status) -> Element<Msg> {
-    row().gap(SP2).items_center().children([
-        badge_dot(st),
-        text(label.to_owned())
-            .size(TextSize::Sm)
-            .weight(Weight::Medium)
-            .themed(|t, s| s.color(secondary(t))),
-    ])
-}
-
 fn field(label: &str, control: Element<Msg>) -> Element<Msg> {
     col().w_full().gap(SP1).children([
         text(label.to_owned())
@@ -749,6 +756,9 @@ fn detail_row(label: &str, value: String) -> Element<Msg> {
         .gap(SP4)
         .children([
             secondary_text(label),
-            text(value).size(TextSize::Sm).weight(Weight::Semibold),
+            text(value)
+                .size(TextSize::Sm)
+                .weight(Weight::Semibold)
+                .tabular(),
         ])
 }

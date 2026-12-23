@@ -659,7 +659,7 @@ impl App for Model {
             theme.accent_hover = Color::new([r * 0.9, g * 0.9, b * 0.9, a]);
             theme.accent_active = Color::new([r * 0.8, g * 0.8, b * 0.8, a]);
         }
-        theme
+        crate::design::refined_theme(theme)
     }
 
     fn view(&self) -> Element<Msg> {
