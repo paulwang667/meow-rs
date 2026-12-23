@@ -29,6 +29,7 @@ pub mod onboarding;
 pub mod pool;
 pub mod relay;
 pub mod remote_billing;
+pub mod service;
 pub mod sticky;
 pub mod targeting;
 pub mod wire;
@@ -74,6 +75,10 @@ pub use relay::{parse_relay_urls, relay_mode, relay_urls_from_env, RELAY_URLS_EN
 pub use remote_billing::{
     global_stats as remote_billing_stats, install_from_env as install_remote_billing_from_env,
     RemoteBillingConfig, RemoteBillingSink, RemoteBillingStats,
+};
+pub use service::{
+    install_edge_service, uninstall_edge_service, EDGE_SERVICE_LABEL, EDGE_SERVICE_TASK,
+    EDGE_SERVICE_UNIT,
 };
 pub use sticky::{StickyBindingInfo, StickyStore};
 pub use targeting::{parse_username, EdgeTags, Targeting};

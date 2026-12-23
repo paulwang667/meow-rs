@@ -1641,97 +1641,16 @@ fn meow_home() -> std::path::PathBuf {
 }
 
 /// Install a user-level background service for `meow iroh-edge --config ...`
-/// (no administrator privileges required).
+/// (no administrator privileges required). The shared implementation lives
+/// in `meow-iroh::service` so the desktop control panel installs the same
+/// unit / launchd agent / scheduled task.
 #[cfg(feature = "iroh")]
 fn install_edge_service(config_path: &std::path::Path) -> Result<()> {
     let exe = std::env::current_exe()?.canonicalize().unwrap_or_else(|_| {
         std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("meow"))
     });
-    let exe_s = exe.to_string_lossy();
-    let cfg_s = config_path.to_string_lossy();
-    #[cfg(target_os = "linux")]
-    {
-        let dir = std::env::var_os("XDG_CONFIG_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
-            })
-            .unwrap_or_else(|| std::path::PathBuf::from(".config"))
-            .join("systemd/user");
-        std::fs::create_dir_all(&dir)?;
-        let unit = dir.join("meow-edge.service");
-        let content = format!(
-            "[Unit]\nDescription=meow residential edge\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart=\"{exe_s}\" iroh-edge --config \"{cfg_s}\"\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n"
-        );
-        std::fs::write(&unit, content)?;
-        let reload = std::process::Command::new("systemctl")
-            .args(["--user", "daemon-reload"])
-            .status();
-        let enabled = std::process::Command::new("systemctl")
-            .args(["--user", "enable", "--now", "meow-edge.service"])
-            .status();
-        if !reload.map(|s| s.success()).unwrap_or(false)
-            || !enabled.map(|s| s.success()).unwrap_or(false)
-        {
-            return Err(anyhow::anyhow!(
-                "unit written to {} but systemctl --user failed; run: systemctl --user enable --now meow-edge.service",
-                unit.display()
-            ));
-        }
-        println!("Background service enabled (meow-edge.service)");
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let dir = meow_home().join("..").join("Library/LaunchAgents");
-        std::fs::create_dir_all(&dir)?;
-        let plist = dir.join("io.github.meow-rs.edge.plist");
-        let content = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>io.github.meow-rs.edge</string>\n<key>ProgramArguments</key><array><string>{exe_s}</string><string>iroh-edge</string><string>--config</string><string>{cfg_s}</string></array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n</dict></plist>\n"
-        );
-        std::fs::write(&plist, content)?;
-        let _ = std::process::Command::new("launchctl")
-            .args(["unload", &plist.to_string_lossy()])
-            .status();
-        let loaded = std::process::Command::new("launchctl")
-            .args(["load", "-w", &plist.to_string_lossy()])
-            .status();
-        if !loaded.is_ok_and(|s| s.success()) {
-            return Err(anyhow::anyhow!(
-                "agent written to {} but launchctl failed; run: launchctl load -w {}",
-                plist.display(),
-                plist.display()
-            ));
-        }
-        println!("Background service enabled (io.github.meow-rs.edge)");
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let task = format!("\"{exe_s}\" iroh-edge --config \"{cfg_s}\"");
-        let status = std::process::Command::new("schtasks")
-            .args([
-                "/Create",
-                "/SC",
-                "ONLOGON",
-                "/TN",
-                "meow-edge",
-                "/TR",
-                &task,
-                "/F",
-            ])
-            .status();
-        if !status.map(|s| s.success()).unwrap_or(false) {
-            return Err(anyhow::anyhow!("schtasks /Create failed for meow-edge"));
-        }
-        println!("Background service enabled (meow-edge scheduled task)");
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        let _ = (exe_s, cfg_s);
-        println!(
-            "Service installation is not supported on this OS; run: meow iroh-edge --config {}",
-            config_path.display()
-        );
-    }
+    meow_iroh::install_edge_service(&exe, config_path).map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!("Background service enabled (meow-edge)");
     Ok(())
 }
 
