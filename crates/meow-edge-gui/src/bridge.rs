@@ -11,18 +11,32 @@ use serde_json::{json, Value};
 
 use crate::types::{LocalConfig, WalletInfo};
 
+/// How long a pause/resume command waits for the edge agent to acknowledge
+/// it in its status snapshot before reporting a failure.
+const CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+const CONTROL_ACK_POLL: Duration = Duration::from_millis(100);
+
 /// Injectable bridge so headless UI tests can drive the full flow offline.
 pub trait Bridge: Send + Sync {
     fn load_config(&self) -> Option<LocalConfig>;
     fn fetch_wallet(&self, cfg: &LocalConfig) -> Result<WalletInfo, String>;
     fn read_status(&self) -> Option<meow_iroh::EdgeStatus>;
+    /// Send a control command; pause/resume wait for the status snapshot to
+    /// reflect the change so the UI does not snap back for one poll cycle.
     fn send_command(&self, cmd: meow_iroh::ControlCommand) -> Result<(), String>;
+    /// Exchange the invite for edge credentials and persist `edge.json`.
+    /// Installing the background service is a separate step
+    /// ([`Bridge::ensure_service`]) so a service failure does not fail an
+    /// already-completed join or make the user retry a one-time invite.
     fn join(
         &self,
         invite: &str,
         controller: &str,
         owner_consent: &str,
     ) -> Result<LocalConfig, String>;
+    /// Install/refresh the per-user service that keeps `meow iroh-edge`
+    /// running and start it.
+    fn ensure_service(&self, cfg: &LocalConfig) -> Result<(), String>;
     fn revoke(&self, cfg: &LocalConfig) -> Result<(), String>;
 }
 
@@ -33,6 +47,45 @@ pub fn edge_config_path() -> PathBuf {
 
 fn edge_key_path() -> PathBuf {
     meow_iroh::default_control_dir().join("edge.key")
+}
+
+fn edge_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "meow.exe"
+    } else {
+        "meow"
+    }
+}
+
+/// Locate the `meow` binary that implements `iroh-edge`.
+///
+/// Order: `MEOW_EDGE_BIN` override, a sibling of this GUI executable (the
+/// layout of a packaged app), then `PATH`.
+pub fn resolve_edge_binary() -> Result<PathBuf, String> {
+    if let Some(explicit) = std::env::var_os("MEOW_EDGE_BIN") {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err("MEOW_EDGE_BIN 指向的文件不存在。".into());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(edge_binary_name());
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join(edge_binary_name());
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err("找不到后台服务程序 meow，请重新安装完整的程序包。".into())
 }
 
 fn http_client() -> Result<reqwest::blocking::Client, String> {
@@ -55,7 +108,8 @@ fn config_from_file(cfg: &meow_iroh::EdgeConfigFile) -> LocalConfig {
     }
 }
 
-/// Production bridge: local 0600 files + controller HTTPS APIs.
+/// Production bridge: local 0600 files + controller HTTPS APIs + user-level
+/// service installation.
 pub struct RealBridge;
 
 impl RealBridge {
@@ -74,6 +128,24 @@ impl RealBridge {
             .to_owned();
         ip.parse::<std::net::IpAddr>().ok()?;
         Some(ip)
+    }
+
+    fn wait_for_pause(want_paused: bool) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + CONTROL_ACK_TIMEOUT;
+        loop {
+            if let Some(status) = meow_iroh::read_status() {
+                if !status.running {
+                    return Err("后台服务没有在运行，请先点「启动服务」。".into());
+                }
+                if status.paused == want_paused {
+                    return Ok(());
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("后台服务没有响应切换，请稍后重试。".into());
+            }
+            std::thread::sleep(CONTROL_ACK_POLL);
+        }
     }
 }
 
@@ -105,7 +177,16 @@ impl Bridge for RealBridge {
     }
 
     fn send_command(&self, cmd: meow_iroh::ControlCommand) -> Result<(), String> {
-        meow_iroh::send_command(cmd).map(|_| ())
+        let want_paused = match cmd {
+            meow_iroh::ControlCommand::Pause => Some(true),
+            meow_iroh::ControlCommand::Resume => Some(false),
+            meow_iroh::ControlCommand::Stop => None,
+        };
+        meow_iroh::send_command(cmd).map(|_| ())?;
+        match want_paused {
+            Some(want) => Self::wait_for_pause(want),
+            None => Ok(()),
+        }
     }
 
     fn join(
@@ -114,7 +195,13 @@ impl Bridge for RealBridge {
         controller: &str,
         owner_consent: &str,
     ) -> Result<LocalConfig, String> {
-        let (controller_url, invite_code) = meow_iroh::parse_invite_arg(invite, Some(controller))?;
+        let invite = invite.trim();
+        // A complete invite URL names its own controller; never let a stale
+        // controller field turn a valid link into a mismatch error.
+        let is_url = invite.starts_with("https://") || invite.starts_with("http://");
+        let controller_override = if is_url { None } else { Some(controller) };
+        let (controller_url, invite_code) =
+            meow_iroh::parse_invite_arg(invite, controller_override)?;
         let key_path = edge_key_path();
         let endpoint_id = meow_iroh::endpoint_id_from_key(&key_path)
             .map_err(|e| e.to_string())?
@@ -177,6 +264,11 @@ impl Bridge for RealBridge {
         Ok(local)
     }
 
+    fn ensure_service(&self, _cfg: &LocalConfig) -> Result<(), String> {
+        let exe = resolve_edge_binary()?;
+        meow_iroh::install_edge_service(&exe, &edge_config_path())
+    }
+
     fn revoke(&self, cfg: &LocalConfig) -> Result<(), String> {
         let url = format!(
             "{}/api/v1/billing/wallet/revoke",
@@ -192,6 +284,7 @@ impl Bridge for RealBridge {
             return Err(format!("撤销授权被拒绝（HTTP {}）", resp.status().as_u16()));
         }
         let _ = meow_iroh::send_command(meow_iroh::ControlCommand::Stop);
+        let _ = meow_iroh::uninstall_edge_service();
         let _ = std::fs::remove_file(edge_config_path());
         Ok(())
     }
