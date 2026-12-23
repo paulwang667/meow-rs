@@ -7,6 +7,7 @@
 use fenestra::prelude::*;
 
 use crate::design::*;
+use crate::icons;
 use crate::types::Screen;
 use crate::ui::{Busy, Model, Msg};
 
@@ -64,9 +65,10 @@ pub fn view(m: &Model) -> Element<Msg> {
 }
 
 fn top_bar(m: &Model) -> Element<Msg> {
-    let indicator = match m.screen {
-        Screen::Main | Screen::Details => status_of(m).1,
-        Screen::Join | Screen::Consent => Status::Accent,
+    let (toggle_icon, toggle_label) = if m.dark_mode {
+        (icons::sun::<Msg>(), "切换浅色模式")
+    } else {
+        (icons::moon::<Msg>(), "切换深色模式")
     };
     row()
         .id("top-bar")
@@ -79,16 +81,29 @@ fn top_bar(m: &Model) -> Element<Msg> {
         .themed(|t, s| s.bg(t.surface).border_bottom(1.0, t.border_subtle))
         .children([
             row().gap(SP2).items_center().children([
-                badge_dot(indicator),
+                row()
+                    .w(28.0)
+                    .h(28.0)
+                    .items_center()
+                    .justify_center()
+                    .shrink0()
+                    .themed(|t, s| {
+                        s.rounded(t.radius.sm)
+                            .bg(t.accent_bg)
+                            .border(1.0, t.accent_border)
+                    })
+                    .children([icons::tint(icons::share_2::<Msg>(), |t| t.accent_text)]),
                 text("喵节点 · 闲置网络贡献")
                     .size(TextSize::Sm)
                     .weight(Weight::Semibold),
             ]),
             row().gap(SP2).items_center().children([
-                button(if m.dark_mode { "浅色" } else { "深色" })
-                    .variant(ButtonVariant::Ghost)
-                    .on_click(Msg::ToggleTheme)
-                    .into(),
+                Element::<Msg>::from(
+                    icon_button(toggle_icon)
+                        .size(ControlSize::Sm)
+                        .label(toggle_label)
+                        .on_click(Msg::ToggleTheme),
+                ),
                 if matches!(m.screen, Screen::Main | Screen::Details) {
                     secondary_text(&update_age_label(m))
                 } else {
@@ -100,31 +115,122 @@ fn top_bar(m: &Model) -> Element<Msg> {
 
 fn footer(m: &Model) -> Element<Msg> {
     let _ = m;
-    col()
+    row()
         .id("footer")
         .w_full()
         .px(SP5)
         .py(SP3)
+        .gap(SP2)
+        .items_center()
         .shrink0()
         .themed(|t, s| s.bg(t.surface).border_top(1.0, t.border_subtle))
-        .children([secondary_text(PRIVACY_LINE)])
+        .children([
+            icons::tint(icons::lock::<Msg>(), secondary_ink),
+            secondary_text(PRIVACY_LINE),
+        ])
+}
+
+/// Errors that belong to the platform-address field rather than the invite
+/// field: the address is only marked invalid when the message points at it.
+fn is_controller_error(m: &Model) -> bool {
+    m.join_error
+        .as_deref()
+        .is_some_and(|e| e.contains("服务平台地址"))
+}
+
+/// Width of an inline adornment slot: a square the field's height, so the
+/// glyph or icon button sits on the text's optical centre.
+const ADORN_SLOT: f32 = 36.0;
+
+/// The quiet chain-link glyph leading an invite/address field.
+fn input_affix() -> Element<Msg> {
+    icons::tint(icons::link::<Msg>(), secondary_ink)
+}
+
+/// A labeled input with optional leading/trailing adornments. The kit's
+/// `prefix`/`suffix` builders move the label onto the wrapper, which leaves
+/// the input itself nameless; layering the slots here keeps the accessible
+/// name on the `TextInput` role.
+fn input_with_adornments(
+    input: Element<Msg>,
+    label: &str,
+    leading: Option<Element<Msg>>,
+    trailing: Option<Element<Msg>>,
+) -> Element<Msg> {
+    let mut input = input.w_full().label(label);
+    if leading.is_some() {
+        input = input.pl(ADORN_SLOT);
+    }
+    if trailing.is_some() {
+        input = input.pr(ADORN_SLOT);
+    }
+    let mut layers = vec![input];
+    if let Some(icon) = leading {
+        layers.push(
+            row()
+                .absolute()
+                .left(0.0)
+                .top(0.0)
+                .bottom(0.0)
+                .w(ADORN_SLOT)
+                .items_center()
+                .justify_center()
+                .children([icon]),
+        );
+    }
+    if let Some(control) = trailing {
+        layers.push(
+            row()
+                .absolute()
+                .right(0.0)
+                .top(0.0)
+                .bottom(0.0)
+                .w(ADORN_SLOT)
+                .items_center()
+                .justify_center()
+                .children([control]),
+        );
+    }
+    stack().w_full().shrink0().children(layers)
 }
 
 fn join_view(m: &Model) -> Element<Msg> {
-    let invite_input: Element<Msg> = Element::from(
-        text_input(m.invite.clone())
-            .placeholder("粘贴邀请码或完整邀请链接")
-            .on_input(Msg::InviteInput),
-    )
-    .w_full()
-    .label("邀请码或邀请链接");
-    let controller_input: Element<Msg> = Element::from(
-        text_input(m.controller_url.clone())
-            .placeholder("https://...")
-            .on_input(Msg::ControllerInput),
-    )
-    .w_full()
-    .label("服务平台地址");
+    let controller_bad = is_controller_error(m);
+    let invite_bad = m.join_error.is_some() && !controller_bad;
+
+    // The clear affordance appears only once there is something to clear,
+    // so an empty field stays quiet and keeps its full text width.
+    let clear_invite = (!m.invite.is_empty()).then(|| {
+        Element::<Msg>::from(
+            icon_button(icons::x::<Msg>())
+                .size(ControlSize::Sm)
+                .label("清空邀请码")
+                .disabled(m.busy.is_some())
+                .on_click(Msg::ClearInvite),
+        )
+    });
+    let invite_input = input_with_adornments(
+        Element::from(
+            text_input(m.invite.clone())
+                .placeholder("粘贴邀请码或完整邀请链接")
+                .invalid(invite_bad)
+                .on_input(Msg::InviteInput),
+        ),
+        "邀请码或邀请链接",
+        Some(input_affix()),
+        clear_invite,
+    );
+    let controller_input = input_with_adornments(
+        Element::from(
+            text_input(m.controller_url.clone())
+                .placeholder("https://...")
+                .invalid(controller_bad)
+                .on_input(Msg::ControllerInput),
+        ),
+        "服务平台地址",
+        Some(input_affix()),
+        None,
+    );
 
     let mut fields: Vec<Element<Msg>> = Vec::new();
     if let Some(notice) = &m.notice {
@@ -132,26 +238,21 @@ fn join_view(m: &Model) -> Element<Msg> {
     }
     fields.push(field("邀请码或邀请链接", invite_input));
     fields.push(
-        row().gap(SP2).items_center().children([
-            Element::<Msg>::from(
-                button("粘贴")
+        row()
+            .gap(SP2)
+            .items_center()
+            .children([Element::<Msg>::from(
+                icon_action(icons::copy::<Msg>(), "粘贴")
                     .variant(ButtonVariant::Secondary)
                     .disabled(m.busy.is_some())
                     .on_click(Msg::PasteInvite),
-            ),
-            Element::<Msg>::from(
-                button("清空")
-                    .variant(ButtonVariant::Ghost)
-                    .disabled(m.busy.is_some() || m.invite.is_empty())
-                    .on_click(Msg::ClearInvite),
-            ),
-        ]),
+            )]),
     );
     if m.show_controller {
         fields.push(field("服务平台地址", controller_input));
         fields.push(
             row().children([Element::<Msg>::from(
-                button("收起平台地址")
+                icon_action(icons::chevron_up::<Msg>(), "收起平台地址")
                     .variant(ButtonVariant::Ghost)
                     .on_click(Msg::ToggleController),
             )]),
@@ -161,7 +262,7 @@ fn join_view(m: &Model) -> Element<Msg> {
             row().w_full().gap(SP3).items_center().children([
                 secondary_text(&format!("服务平台：{}", m.controller_url.trim())).grow(),
                 Element::<Msg>::from(
-                    button("修改")
+                    icon_action(icons::pencil::<Msg>(), "修改")
                         .variant(ButtonVariant::Ghost)
                         .on_click(Msg::ToggleController),
                 ),
@@ -173,7 +274,7 @@ fn join_view(m: &Model) -> Element<Msg> {
     }
     fields.push(
         row().gap(SP3).children([Element::<Msg>::from(
-            button("下一步：阅读并同意")
+            icon_action(icons::arrow_right::<Msg>(), "下一步：阅读并同意")
                 .size(ControlSize::Lg)
                 .disabled(m.busy.is_some())
                 .on_click(Msg::GoConsent),
@@ -195,13 +296,17 @@ fn consent_view(m: &Model) -> Element<Msg> {
     let mut children: Vec<Element<Msg>> = vec![
         page_title("开始之前，用一分钟了解"),
         panel::<Msg>(CARD_PAD, SP3).w_full().children([
-            bullet("共享内容：仅在你同意后，用家庭宽带帮其他用户中转流量，按贡献获得站内积分。"),
-            bullet("边界：不访问你的局域网、不读取浏览记录、不占用管理员权限；只转发公网目标。"),
-            bullet(
+            check_bullet(
+                "共享内容：仅在你同意后，用家庭宽带帮其他用户中转流量，按贡献获得站内积分。",
+            ),
+            check_bullet(
+                "边界：不访问你的局域网、不读取浏览记录、不占用管理员权限；只转发公网目标。",
+            ),
+            check_bullet(
                 "双重身份：你既可以贡献积分，也可以用积分访问别人的节点；自己的节点不产生积分。",
             ),
-            bullet("积分口径：新赚积分需约一天解冻后可用；积分仅站内闭环，不提现、不交易。"),
-            bullet("控制权：随时暂停，或点「退出并撤销授权」立即停止并清除本机配置。"),
+            check_bullet("积分口径：新赚积分需约一天解冻后可用；积分仅站内闭环，不提现、不交易。"),
+            check_bullet("控制权：随时暂停，或点「退出并撤销授权」立即停止并清除本机配置。"),
         ]),
         terms_readiness(m),
     ];
@@ -210,21 +315,21 @@ fn consent_view(m: &Model) -> Element<Msg> {
     }
     if joining {
         children.push(row().live().gap(SP2).items_center().children([
-            badge_dot(Status::Accent),
+            spinner().w(icons::ICON_SM).h(icons::ICON_SM),
             secondary_text("正在入网，请稍候…"),
         ]));
     }
     children.push(
         row().gap(SP3).items_center().children([
             Element::<Msg>::from(
-                button("同意并开启")
+                icon_action(icons::check::<Msg>(), "同意并开启")
                     .size(ControlSize::Lg)
                     .loading(joining)
                     .disabled(blocked)
                     .on_click(Msg::AcceptAndJoin),
             ),
             Element::<Msg>::from(
-                button("返回")
+                icon_action(icons::arrow_left::<Msg>(), "返回")
                     .variant(ButtonVariant::Secondary)
                     .disabled(blocked)
                     .on_click(Msg::GoJoin),
@@ -240,7 +345,11 @@ fn consent_view(m: &Model) -> Element<Msg> {
 fn terms_readiness(m: &Model) -> Element<Msg> {
     if let Some(terms) = &m.terms {
         return row().w_full().live().gap(SP2).items_start().children([
-            badge_dot(Status::Accent),
+            row()
+                .h(20.0)
+                .items_center()
+                .shrink0()
+                .children([icons::tint(icons::file::<Msg>(), |t| t.accent_text)]),
             col().gap(2.0).children([
                 text("本次同意将记录的版本")
                     .size(TextSize::Sm)
@@ -254,17 +363,19 @@ fn terms_readiness(m: &Model) -> Element<Msg> {
     }
     if m.terms_loading {
         return row().w_full().live().gap(SP2).items_center().children([
-            badge_dot(Status::Accent),
+            spinner().w(icons::ICON_XS).h(icons::ICON_XS),
             secondary_text("正在获取当前条款版本…"),
         ]);
     }
     if let Some(err) = &m.terms_error {
-        return row()
-            .w_full()
-            .live()
-            .gap(SP2)
-            .items_start()
-            .children([badge_dot(Status::Warning), secondary_text(err).grow()]);
+        return row().w_full().live().gap(SP2).items_start().children([
+            row()
+                .h(20.0)
+                .items_center()
+                .shrink0()
+                .children([icons::tint(icons::triangle_alert::<Msg>(), secondary_ink)]),
+            secondary_text(err).grow(),
+        ]);
     }
     div()
 }
@@ -336,13 +447,13 @@ fn main_view(m: &Model) -> Element<Msg> {
             .gap(SP3)
             .children([
                 Element::<Msg>::from(
-                    button("查看明细")
+                    icon_action(icons::file::<Msg>(), "查看明细")
                         .variant(ButtonVariant::Secondary)
                         .disabled(m.busy.is_some())
                         .on_click(Msg::GoDetails),
                 ),
                 Element::<Msg>::from(
-                    button("退出并撤销授权")
+                    icon_action(icons::log_out::<Msg>(), "退出并撤销授权")
                         .variant(ButtonVariant::Ghost)
                         .disabled(m.busy.is_some())
                         .on_click(Msg::OptOut),
@@ -363,7 +474,7 @@ fn main_view(m: &Model) -> Element<Msg> {
 }
 
 /// One of the three headline numbers: muted label, large tabular value with
-/// a smaller unit, and a short hint.
+/// a smaller unit, and a short hint. The primary card carries the accent.
 fn metric_card(label: &str, value: Option<i64>, hint: &str, primary: bool) -> Element<Msg> {
     let value_el: Element<Msg> = match value {
         Some(amount) => {
@@ -383,13 +494,16 @@ fn metric_card(label: &str, value: Option<i64>, hint: &str, primary: bool) -> El
         None => text("—")
             .size(TextSize::Xl3)
             .weight(Weight::Medium)
-            .themed(|t, s| s.color(secondary(t))),
+            .themed(|t, s| s.color(secondary_ink(t))),
     };
-    panel::<Msg>(CARD_PAD, SP1).grow().w(0.0).children([
-        secondary_text(label),
-        value_el,
-        secondary_text(hint),
-    ])
+    let card = if primary {
+        accent_panel::<Msg>(CARD_PAD, SP1)
+    } else {
+        panel::<Msg>(CARD_PAD, SP1)
+    };
+    card.grow()
+        .w(0.0)
+        .children([secondary_text(label), value_el, secondary_text(hint)])
 }
 
 /// Plain-language explanation of how the numbers fit together, or a loading
@@ -493,6 +607,7 @@ fn details_view(m: &Model) -> Element<Msg> {
             Element::<Msg>::from(
                 hyperlink("打开平台条款网页").on_click(Msg::OpenTos(url.to_owned())),
             ),
+            icons::tint(icons::external_link::<Msg>(), |t| t.accent_text),
         ]));
     }
 
@@ -500,13 +615,13 @@ fn details_view(m: &Model) -> Element<Msg> {
     children.push(
         row().gap(SP3).children([
             Element::<Msg>::from(
-                button("返回")
+                icon_action(icons::arrow_left::<Msg>(), "返回")
                     .variant(ButtonVariant::Secondary)
                     .disabled(blocked)
                     .on_click(Msg::GoMain),
             ),
             Element::<Msg>::from(
-                button("退出并撤销授权")
+                icon_action(icons::log_out::<Msg>(), "退出并撤销授权")
                     .variant(ButtonVariant::Ghost)
                     .disabled(blocked)
                     .on_click(Msg::OptOut),
@@ -565,18 +680,19 @@ fn service_banner(m: &Model) -> Option<Element<Msg>> {
             .py(SP2)
             .themed(|t, s| s.bg(t.danger.bg).border(1.0, t.danger.border))
             .children([
-                badge_dot(Status::Danger),
+                icons::tint(icons::triangle_alert::<Msg>(), |t| t.danger.text),
                 text(message)
                     .size(TextSize::Sm)
                     .weight(Weight::Medium)
                     .themed(|t, s| s.color(t.text))
                     .grow(),
-                button("启动服务")
-                    .variant(ButtonVariant::Secondary)
-                    .loading(m.busy == Some(Busy::Service))
-                    .disabled(m.busy.is_some() && m.busy != Some(Busy::Service))
-                    .on_click(Msg::EnsureService)
-                    .into(),
+                Element::<Msg>::from(
+                    icon_action(icons::refresh_cw::<Msg>(), "启动服务")
+                        .variant(ButtonVariant::Secondary)
+                        .loading(m.busy == Some(Busy::Service))
+                        .disabled(m.busy.is_some() && m.busy != Some(Busy::Service))
+                        .on_click(Msg::EnsureService),
+                ),
             ]),
     )
 }
@@ -590,9 +706,9 @@ fn opt_out_modal(m: &Model) -> Option<Element<Msg>> {
         text("退出后会立即：")
             .size(TextSize::Sm)
             .weight(Weight::Medium),
-        bullet("停止这台设备帮其他用户转发流量；"),
-        bullet("撤销这台设备在本平台的贡献授权；"),
-        bullet("清除本机保存的授权配置和只读钱包令牌。"),
+        dash_bullet("停止这台设备帮其他用户转发流量；"),
+        dash_bullet("撤销这台设备在本平台的贡献授权；"),
+        dash_bullet("清除本机保存的授权配置和只读钱包令牌。"),
         secondary_text("已获得和冻结中的积分不会被扣除，仍保留在你的账户里。"),
     ];
     if let Some(err) = &m.action_error {
@@ -612,7 +728,7 @@ fn opt_out_modal(m: &Model) -> Option<Element<Msg>> {
                         .on_click(Msg::CancelOptOut),
                 ),
                 Element::<Msg>::from(
-                    button("确认退出并撤销授权")
+                    icon_action(icons::log_out::<Msg>(), "确认退出并撤销授权")
                         .variant(ButtonVariant::Danger)
                         .size(ControlSize::Lg)
                         .loading(revoking)
@@ -642,7 +758,7 @@ fn error_banner(message: &str) -> Element<Msg> {
         .py(SP2)
         .themed(|t, s| s.bg(t.danger.bg).border(1.0, t.danger.border))
         .children([
-            badge_dot(Status::Danger),
+            icons::tint(icons::triangle_alert::<Msg>(), |t| t.danger.text),
             text(message.to_owned())
                 .size(TextSize::Sm)
                 .weight(Weight::Medium)
@@ -662,7 +778,7 @@ fn success_banner(message: &str) -> Element<Msg> {
         .py(SP2)
         .themed(|t, s| s.bg(t.success.bg).border(1.0, t.success.border))
         .children([
-            badge_dot(Status::Success),
+            icons::tint(icons::check::<Msg>(), |t| t.success.text),
             text(message.to_owned())
                 .size(TextSize::Sm)
                 .weight(Weight::Medium)
@@ -682,7 +798,7 @@ fn info_banner(message: &str) -> Element<Msg> {
         .py(SP2)
         .themed(|t, s| s.bg(t.accent_bg).border(1.0, t.accent_border))
         .children([
-            badge_dot(Status::Accent),
+            icons::tint(icons::info::<Msg>(), |t| t.accent_text),
             text(message.to_owned())
                 .size(TextSize::Sm)
                 .weight(Weight::Medium)
@@ -705,22 +821,11 @@ fn status_of(m: &Model) -> (&'static str, Status) {
     }
 }
 
-/// Secondary text colour: the muted ramp step falls below APCA floors in
-/// dark mode and barely clears them in light mode, so dark mode uses the
-/// body ink and every secondary label uses a medium weight.
-fn secondary(t: &Theme) -> Color {
-    if t.mode == Mode::Dark {
-        t.text
-    } else {
-        t.text_muted
-    }
-}
-
 fn secondary_text(body: &str) -> Element<Msg> {
     text(body.to_owned())
         .size(TextSize::Sm)
         .weight(Weight::Medium)
-        .themed(|t, s| s.color(secondary(t)))
+        .themed(|t, s| s.color(secondary_ink(t)))
 }
 
 /// Relative freshness of the numbers on screen, driven by the 1s clock tick
@@ -741,11 +846,30 @@ fn field(label: &str, control: Element<Msg>) -> Element<Msg> {
     ])
 }
 
-fn bullet(body: &str) -> Element<Msg> {
+/// A leading glyph aligned to the first line of a short text row.
+fn icon_bullet(
+    icon: Element<Msg>,
+    body: &str,
+    color: impl Fn(&Theme) -> Color + 'static,
+) -> Element<Msg> {
     row().w_full().gap(SP2).items_start().children([
-        text("•").size(TextSize::Sm),
+        row()
+            .h(20.0)
+            .items_center()
+            .shrink0()
+            .children([icons::tint(icon, color)]),
         text(body.to_owned()).size(TextSize::Sm).grow(),
     ])
+}
+
+/// A consent promise: accent check mark and the promise text.
+fn check_bullet(body: &str) -> Element<Msg> {
+    icon_bullet(icons::check::<Msg>(), body, |t| t.accent_text)
+}
+
+/// Something the opt-out will immediately do: quiet dash, not a promise.
+fn dash_bullet(body: &str) -> Element<Msg> {
+    icon_bullet(icons::minus::<Msg>(), body, secondary_ink)
 }
 
 fn detail_row(label: &str, value: String) -> Element<Msg> {

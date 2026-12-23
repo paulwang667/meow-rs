@@ -4,6 +4,7 @@
 pub mod bridge;
 pub mod clipboard;
 pub mod design;
+pub mod icons;
 pub mod prefs;
 pub mod types;
 pub mod ui;

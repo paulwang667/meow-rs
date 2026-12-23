@@ -33,9 +33,51 @@ pub const NUMBER_PX: f32 = TextSize::Xl3.px();
 /// Unit suffix next to a headline metric.
 pub const UNIT_PX: f32 = TextSize::Sm.px();
 
+/// Secondary ink: the muted ramp step falls below APCA floors in dark mode
+/// and barely clears them in light mode, so dark mode uses the body ink and
+/// every secondary label is set in a medium weight.
+pub fn secondary_ink(t: &Theme) -> Color {
+    if t.mode == Mode::Dark {
+        t.text
+    } else {
+        t.text_muted
+    }
+}
+
+/// Blends `fg` into `bg` by `share` (0..=1), straight-alpha aware.
+pub fn blend(fg: Color, bg: Color, share: f32) -> Color {
+    let share = share.clamp(0.0, 1.0);
+    let f = fg.components;
+    let b = bg.components;
+    Color::new([
+        b[0] + (f[0] - b[0]) * share,
+        b[1] + (f[1] - b[1]) * share,
+        b[2] + (f[2] - b[2]) * share,
+        b[3] + (f[3] - b[3]) * share,
+    ])
+}
+
 /// A card surface with explicit padding and child gap.
 pub fn panel<Msg>(pad: f32, gap: f32) -> Element<Msg> {
     col().surface(Surface::Card).p(pad).gap(gap)
+}
+
+/// The one accent-carrying card (the available-points headline): a whisper of
+/// the accent over the raised surface, an accent-tinted hairline and the same
+/// resting shadow as every other card, so hierarchy comes from tone instead
+/// of a louder border.
+pub fn accent_panel<Msg>(pad: f32, gap: f32) -> Element<Msg> {
+    col().p(pad).gap(gap).themed(|t, s| {
+        let (fill_share, edge_share) = if t.mode == Mode::Dark {
+            (0.09, 0.30)
+        } else {
+            (0.045, 0.22)
+        };
+        s.bg(blend(t.accent, t.surface_raised, fill_share))
+            .rounded(t.radius.lg)
+            .border(1.0, blend(t.accent, t.surface_raised, edge_share))
+            .shadow(ShadowToken::Sm)
+    })
 }
 
 /// A page heading shared by every screen.
@@ -45,16 +87,19 @@ pub fn page_title<Msg>(title: &str) -> Element<Msg> {
         .weight(Weight::Semibold)
 }
 
-/// Refine the generated palette: calm green-tinted neutrals in light mode,
-/// deeper layered surfaces in dark mode, and softer status tints so banners
-/// read as quiet guidance instead of loud blocks.
+/// Refine the generated palette: cool near-white page with pure-white raised
+/// surfaces in light mode, a deeper three-step surface ladder in dark mode,
+/// alpha hairlines for card and bar borders instead of hard gray strokes,
+/// and quieter status tints so banners read as guidance, not blocks.
 pub fn refined_theme(mut theme: Theme) -> Theme {
     if theme.mode == Mode::Light {
         theme.bg = Color::new([0.957, 0.965, 0.959, 1.0]);
         theme.surface = Color::new([1.0, 1.0, 1.0, 1.0]);
         theme.surface_raised = Color::new([1.0, 1.0, 1.0, 1.0]);
-        theme.border_subtle = Color::new([0.886, 0.902, 0.892, 1.0]);
-        theme.border = Color::new([0.827, 0.847, 0.834, 1.0]);
+        // Alpha hairlines composite over any surface (page, bar, primary card).
+        theme.border_subtle = Color::new([0.055, 0.086, 0.067, 0.075]);
+        theme.border = Color::new([0.055, 0.086, 0.067, 0.140]);
+        theme.border_strong = Color::new([0.055, 0.086, 0.067, 0.240]);
         theme.text = Color::new([0.094, 0.110, 0.098, 1.0]);
         theme.text_muted = Color::new([0.322, 0.345, 0.329, 1.0]);
         theme.text_subtle = Color::new([0.424, 0.451, 0.431, 1.0]);
@@ -72,8 +117,9 @@ pub fn refined_theme(mut theme: Theme) -> Theme {
         theme.surface_raised = Color::new([0.114, 0.125, 0.118, 1.0]);
         theme.element = Color::new([0.118, 0.129, 0.122, 1.0]);
         theme.element_hover = Color::new([0.145, 0.158, 0.148, 1.0]);
-        theme.border_subtle = Color::new([0.169, 0.184, 0.174, 1.0]);
-        theme.border = Color::new([0.216, 0.234, 0.222, 1.0]);
+        theme.border_subtle = Color::new([1.0, 1.0, 1.0, 0.080]);
+        theme.border = Color::new([1.0, 1.0, 1.0, 0.140]);
+        theme.border_strong = Color::new([1.0, 1.0, 1.0, 0.240]);
         theme.text = Color::new([0.937, 0.945, 0.939, 1.0]);
         theme.text_muted = Color::new([0.733, 0.751, 0.739, 1.0]);
         theme.text_subtle = Color::new([0.500, 0.525, 0.510, 1.0]);
@@ -87,4 +133,193 @@ pub fn refined_theme(mut theme: Theme) -> Theme {
         theme.warning.border = Color::new([0.520, 0.410, 0.190, 1.0]);
     }
     theme
+}
+
+/// Label colour for an [`IconAction`], matching the kit's text button.
+fn action_label_color(t: &Theme, variant: ButtonVariant, disabled: bool) -> Color {
+    match variant {
+        ButtonVariant::Primary | ButtonVariant::Danger => t.on_accent,
+        ButtonVariant::Secondary | ButtonVariant::Ghost => {
+            if disabled {
+                t.text_disabled
+            } else {
+                t.text
+            }
+        }
+    }
+}
+
+/// Icon colour for an [`IconAction`]: ghost glyphs rest a step quieter than
+/// their label, solid variants ride on the label colour.
+fn action_icon_color(t: &Theme, variant: ButtonVariant, disabled: bool) -> Color {
+    match variant {
+        ButtonVariant::Primary | ButtonVariant::Danger => t.on_accent,
+        ButtonVariant::Secondary => {
+            if disabled {
+                t.text_disabled
+            } else {
+                t.text
+            }
+        }
+        ButtonVariant::Ghost => {
+            if disabled {
+                t.text_disabled
+            } else {
+                secondary_ink(t)
+            }
+        }
+    }
+}
+
+/// Applies the same resting fill and interaction model the kit's `Button`
+/// uses, so icon actions and text-only buttons look like one family.
+fn style_action_variant<Msg>(el: Element<Msg>, variant: ButtonVariant) -> Element<Msg> {
+    match variant {
+        ButtonVariant::Primary => el
+            .themed(|t: &Theme, s| s.bg(t.accent).highlight_top(t.on_accent.with_alpha(0.14)))
+            .hover_themed(|t, s| s.bg(t.accent_hover))
+            .active_themed(|t, s| s.bg(t.accent_active)),
+        ButtonVariant::Danger => el
+            .themed(|t: &Theme, s| {
+                s.bg(t.danger.solid)
+                    .highlight_top(t.on_accent.with_alpha(0.14))
+            })
+            .hover_themed(|t, s| s.bg(t.danger.solid_hover))
+            .active_themed(|t, s| s.bg(t.danger.solid_active)),
+        ButtonVariant::Secondary => el
+            .themed(|t: &Theme, s| s.bg(t.surface_raised).border(1.0, t.border))
+            .state_layer(|t| t.text),
+        ButtonVariant::Ghost => el
+            .themed(|t: &Theme, s| s.bg(t.text.with_alpha(0.0)))
+            .state_layer(|t| t.text),
+    }
+}
+
+/// A labeled action with a leading stroke icon, sharing the kit's button
+/// grid, variants, hover/press/focus states and loading spinner.
+pub struct IconAction<Msg> {
+    icon: Element<Msg>,
+    label: String,
+    variant: ButtonVariant,
+    size: ControlSize,
+    disabled: bool,
+    loading: bool,
+    on_click: Option<Msg>,
+    key: Option<String>,
+}
+
+/// Builds a labeled action with a leading icon (Secondary by default variant
+/// is Primary, same as `button`).
+pub fn icon_action<Msg>(icon: Element<Msg>, label: impl Into<String>) -> IconAction<Msg> {
+    IconAction {
+        icon,
+        label: label.into(),
+        variant: ButtonVariant::default(),
+        size: ControlSize::default(),
+        disabled: false,
+        loading: false,
+        on_click: None,
+        key: None,
+    }
+}
+
+impl<Msg> IconAction<Msg> {
+    /// Sets the visual variant.
+    pub fn variant(mut self, variant: ButtonVariant) -> Self {
+        self.variant = variant;
+        self
+    }
+
+    /// Sets the control size.
+    pub fn size(mut self, size: ControlSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// Disables the button.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Replaces the icon with a spinner and marks the button busy.
+    pub fn loading(mut self, loading: bool) -> Self {
+        self.loading = loading;
+        self
+    }
+
+    /// Emits this message on click (or Enter/Space while focused).
+    pub fn on_click(mut self, msg: Msg) -> Self {
+        self.on_click = Some(msg);
+        self
+    }
+
+    /// Stable identity key.
+    pub fn id(mut self, key: &str) -> Self {
+        self.key = Some(key.to_owned());
+        self
+    }
+}
+
+impl<Msg: 'static> From<IconAction<Msg>> for Element<Msg> {
+    fn from(b: IconAction<Msg>) -> Self {
+        let variant = b.variant;
+        let disabled = b.disabled;
+        let loading = b.loading;
+        let label_text = b.label.clone();
+        let m = b.size.metrics_at(Density::Comfortable);
+        let edge = m.icon;
+
+        let icon = b
+            .icon
+            .w(edge)
+            .h(edge)
+            .themed(move |t: &Theme, s| s.color(action_icon_color(t, variant, disabled)));
+        let label = text(b.label.clone())
+            .size(m.font)
+            .weight(Weight::Medium)
+            .themed(move |t: &Theme, s| s.color(action_label_color(t, variant, disabled)));
+
+        let mut kids: Vec<Element<Msg>> = Vec::new();
+        if loading {
+            kids.push(spinner().w(edge).h(edge).themed(move |t: &Theme, s| {
+                s.color(match variant {
+                    ButtonVariant::Primary | ButtonVariant::Danger => t.on_accent,
+                    ButtonVariant::Secondary | ButtonVariant::Ghost => t.accent,
+                })
+            }));
+        } else {
+            kids.push(icon);
+        }
+        kids.push(label);
+
+        let mut el = row()
+            .items_center()
+            .justify_center()
+            .h(m.height)
+            .px(m.pad_x)
+            .gap(m.gap)
+            .themed(|t: &Theme, s| s.rounded(t.radius.md))
+            .shrink0()
+            .children(kids)
+            .transition(Transition::colors())
+            .press_scale()
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .disabled(disabled || loading)
+            .busy(loading)
+            .semantics(Semantics::Button)
+            .label(label_text);
+        el = style_action_variant(el, variant);
+        if disabled && matches!(variant, ButtonVariant::Primary | ButtonVariant::Danger) {
+            el = el.opacity(0.5);
+        }
+        if let Some(key) = &b.key {
+            el = el.id(key);
+        }
+        if let Some(msg) = b.on_click.filter(|_| !loading) {
+            el = el.on_click(msg);
+        }
+        el
+    }
 }

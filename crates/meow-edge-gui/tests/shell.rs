@@ -182,7 +182,22 @@ fn has(h: &Harness<Model>, needle: &str) -> bool {
 }
 
 fn joined_model(dark: bool) -> Model {
-    let mut model = Model::with_bridge(Arc::new(FakeBridge::with_joined()));
+    joined_model_with(dark, |_| {})
+}
+
+/// A joined model whose stored edge config can be tweaked before bootstrap
+/// (e.g. to exercise the optional platform supplement / terms link).
+fn joined_model_with(dark: bool, edit: impl FnOnce(&mut LocalConfig)) -> Model {
+    let bridge = FakeBridge::with_joined();
+    edit(
+        bridge
+            .config
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("sample config"),
+    );
+    let mut model = Model::with_bridge(Arc::new(bridge));
     model.dark_mode = dark;
     model.bootstrap();
     model.wallet = sample_wallet();
@@ -255,6 +270,12 @@ fn renders_all_screens_headlessly() {
         light.clone(),
     );
     render_fixture(
+        "meow_edge_gui_join_invalid.png",
+        Model::with_bridge(Arc::new(FakeBridge::default())),
+        &[Msg::InviteInput("not-an-invite".into()), Msg::GoConsent],
+        light.clone(),
+    );
+    render_fixture(
         "meow_edge_gui_join_error.png",
         Model::with_bridge(Arc::new(FakeBridge::default())),
         &[
@@ -320,6 +341,16 @@ fn renders_all_screens_headlessly() {
     render_fixture(
         "meow_edge_gui_details.png",
         joined_model(false),
+        &[Msg::GoDetails],
+        light.clone(),
+    );
+    let with_terms = joined_model_with(false, |cfg| {
+        cfg.consent_text = Some("平台补充说明：本平台仅在站内结算贡献积分。".into());
+        cfg.tos_url = Some("https://cp.example.com/terms".into());
+    });
+    render_fixture(
+        "meow_edge_gui_details_terms.png",
+        with_terms,
         &[Msg::GoDetails],
         light.clone(),
     );
@@ -644,6 +675,81 @@ fn paste_clear_and_controller_toggle_work() {
     h.run_effects();
     assert!(has(&h, "无法读取剪贴板"));
     assert!(h.app().invite.is_empty());
+}
+
+#[test]
+fn icons_keep_accessible_names_and_inputs_mark_their_own_errors() {
+    let bridge = Arc::new(FakeBridge::default());
+    let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
+
+    // The top-bar theme control is an icon-only button with a spoken name,
+    // and the name flips with the current mode.
+    assert!(h
+        .query(&by::role(Semantics::Button).name("切换深色模式"))
+        .is_some());
+    h.update(Msg::ToggleTheme);
+    assert!(h
+        .query(&by::role(Semantics::Button).name("切换浅色模式"))
+        .is_some());
+    h.update(Msg::ToggleTheme);
+
+    // The clear affordance lives inside the invite field, only when there is
+    // text to clear, and stays reachable by its own accessible name.
+    assert!(h
+        .query(&by::role(Semantics::Button).name("清空邀请码"))
+        .is_none());
+    h.update(Msg::InviteInput("not-an-invite".into()));
+    let clear = h
+        .query(&by::role(Semantics::Button).name("清空邀请码"))
+        .expect("clear button inside the field");
+    assert!(!clear.disabled);
+    let invite_query = by::role(Semantics::TextInput { multiline: false }).name("邀请码或邀请链接");
+    let invite = h.query(&invite_query).expect("invite input keeps its name");
+    assert!(!invite.invalid);
+
+    // A malformed invite marks the invite field invalid, not the folded address.
+    h.update(Msg::GoConsent);
+    assert_eq!(h.app().screen, Screen::Join);
+    let invite = h.query(&invite_query).expect("invite input");
+    assert!(invite.invalid, "invite field should be marked invalid");
+    assert!(!h
+        .query(&by::role(Semantics::TextInput { multiline: false }).name("服务平台地址"))
+        .is_some());
+
+    // Editing clears the error and the invalid state with it.
+    h.update(Msg::InviteInput(INVITE.into()));
+    let invite = h.query(&invite_query).expect("invite input");
+    assert!(!invite.invalid);
+
+    // Labeled icon actions remain buttons with their visible names.
+    let h = Harness::new(
+        joined_model(false),
+        Theme::from_accent(150.0, Mode::Light),
+        (860, 700),
+    );
+    for name in ["查看明细", "退出并撤销授权"] {
+        assert!(
+            h.query(&by::role(Semantics::Button).name(name)).is_some(),
+            "missing button: {name}"
+        );
+    }
+    assert!(h
+        .query(&by::role(Semantics::Button).name("切换深色模式"))
+        .is_some());
+
+    // The platform terms link stays a named link; its glyph is decorative.
+    let with_terms = joined_model_with(false, |cfg| {
+        cfg.tos_url = Some("https://cp.example.com/terms".into());
+    });
+    let mut h = Harness::new(
+        with_terms,
+        Theme::from_accent(150.0, Mode::Light),
+        (860, 700),
+    );
+    h.update(Msg::GoDetails);
+    assert!(h
+        .query(&by::role(Semantics::Link).name("打开平台条款网页"))
+        .is_some());
 }
 
 #[test]
