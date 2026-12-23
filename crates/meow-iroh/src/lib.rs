@@ -24,6 +24,7 @@ pub mod edge;
 pub mod egress;
 pub mod gateway;
 pub mod observability;
+pub mod onboarding;
 pub mod pool;
 pub mod relay;
 pub mod remote_billing;
@@ -47,7 +48,10 @@ pub use compliance::{
 };
 pub use conn::IrohStreamConn;
 pub use edge::{endpoint_id_from_key, EdgeConfig, EdgeConfig as EdgeAgentConfig};
-pub use egress::{EgressProbe, HttpEgressProbe, StaticEgressProbe, DEFAULT_EGRESS_URL};
+pub use egress::{
+    EgressProbe, EgressReportConfig, EgressReporterGuard, HttpEgressProbe, StaticEgressProbe,
+    DEFAULT_EGRESS_URL,
+};
 pub use gateway::{
     gateway_global, hash_token, parse_endpoint_id, parse_secret_hex, set_global_gateway,
     EdgeAdmission, EdgeInfo, IrohGateway, SecretKeyBytes, TokenHash, GATEWAY_KEY_ENV,
@@ -56,6 +60,10 @@ pub use observability::{
     billing_sink, emit_auth_banned, mask_ip, new_trace_id, observability, observability_now_ms,
     set_billing_sink, Alert, AlertKind, AuditEvent, AuditView, DialOutcome, EgressObservation,
     MeterCounters, MeterInfo, Observability, QuotaConfig, QuotaDecision, RelayPolicy,
+};
+pub use onboarding::{
+    edge_config_from_file, ensure_edge_identity, join_invite, load_edge_config_file,
+    parse_invite_arg, save_edge_config_file, EdgeConfigFile, EDGE_CONFIG_VERSION,
 };
 pub use pool::{PoolBreakerInfo, PoolConfig, PoolStickyInfo, ResidentialPoolGroup};
 pub use relay::{parse_relay_urls, relay_mode, relay_urls_from_env, RELAY_URLS_ENV};

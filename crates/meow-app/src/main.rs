@@ -161,9 +161,13 @@ enum Command {
     /// from NAT-ed desktops so the destination sees this host's IP.
     #[cfg(feature = "iroh")]
     IrohEdge {
-        /// Gateway's EndpointId (hex) — derived from its secret key.
+        /// Gateway's EndpointId (hex) — derived from its secret key. Optional
+        /// when `--config` (produced by `meow iroh-join`) is supplied.
         #[arg(long = "gateway-id")]
-        gateway_id: String,
+        gateway_id: Option<String>,
+        /// Local edge config produced by `meow iroh-join` (P3 one-step setup).
+        #[arg(long = "config")]
+        config: Option<std::path::PathBuf>,
         /// Path to the edge's persisted 32-byte secret key file (created on
         /// first run). Its public key is the edge's stable EndpointId.
         #[arg(long = "key", default_value = "iroh-edge.key")]
@@ -177,6 +181,10 @@ enum Command {
         /// (comma-separated); when both are empty the n0 default fleet is used.
         #[arg(long = "relay-url")]
         relay_url: Vec<String>,
+        /// Plain-HTTP text echo endpoint for observing this host's public IP
+        /// (P3). Also read from MEOW_IROH_EGRESS_PROBE_URL.
+        #[arg(long = "egress-probe-url")]
+        egress_probe_url: Option<String>,
         /// OBS-06: explicit owner-consent declaration (e.g. "self-owned").
         /// Required to start; the text is never logged or transmitted. Also
         /// read from MEOW_IROH_OWNER_CONSENT when omitted.
@@ -186,6 +194,37 @@ enum Command {
         /// to start. Also set via MEOW_IROH_ACCEPTS_TOS=1.
         #[arg(long = "accepts-tos")]
         accepts_tos: bool,
+    },
+    /// One-step edge onboarding (P3): exchange an invite code or QR URL for a
+    /// local config, stable identity key and automatic egress reporting.
+    #[cfg(feature = "iroh")]
+    IrohJoin {
+        /// Invite code (`inv-...`) or full QR URL (`https://cp.../join/inv-...`).
+        invite: String,
+        /// Controller base URL, required for a bare invite code.
+        #[arg(long = "controller")]
+        controller: Option<String>,
+        /// Local edge config path (default: ~/.meow/edge.json).
+        #[arg(long = "config")]
+        config: Option<std::path::PathBuf>,
+        /// Edge secret key path (default: ~/.meow/edge.key).
+        #[arg(long = "key")]
+        key: Option<std::path::PathBuf>,
+        /// Plain-HTTP text echo endpoint for the public IP probe.
+        #[arg(long = "egress-probe-url")]
+        egress_probe_url: Option<String>,
+        /// CA certificate PEM for verifying the controller HTTPS certificate.
+        #[arg(long = "ca-cert")]
+        ca_cert: Option<std::path::PathBuf>,
+        /// Explicit owner-consent declaration (default "self-owned" with --accept).
+        #[arg(long = "owner-consent")]
+        owner_consent: Option<String>,
+        /// Confirm you own this device and accept the ISP / target-site terms.
+        #[arg(long = "accept")]
+        accept: bool,
+        /// Install a user-level background service running this edge.
+        #[arg(long = "install-service")]
+        install_service: bool,
     },
     /// Hash a plaintext password into an `argon2id$...` credential for the
     /// top-level `authentication:` config. The plaintext is never written to
@@ -1091,9 +1130,11 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
         #[cfg(feature = "iroh")]
         Command::IrohEdge {
             gateway_id,
+            config,
             key,
             token,
             relay_url,
+            egress_probe_url,
             owner_consent,
             accepts_tos,
         } => {
@@ -1101,33 +1142,179 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
             // so do it here — otherwise edge::run()'s info! events (including
             // the full EndpointId needed to configure the gateway) are dropped.
             let _logging = init_logging(&LogTarget::Console)?;
-            let gateway =
-                meow_iroh::parse_endpoint_id(gateway_id).map_err(|e| anyhow::anyhow!("{e}"))?;
-            let mut config = meow_iroh::EdgeConfig::new(key.clone(), gateway);
-            config.token = token
+            let file_cfg = match config {
+                Some(path) => Some(
+                    meow_iroh::load_edge_config_file(path).map_err(|e| anyhow::anyhow!("{e}"))?,
+                ),
+                None => None,
+            };
+            let mut edge = match (&file_cfg, gateway_id.as_deref()) {
+                (Some(file), _) => meow_iroh::edge_config_from_file(
+                    file,
+                    owner_consent
+                        .as_deref()
+                        .or(std::env::var("MEOW_IROH_OWNER_CONSENT").ok().as_deref())
+                        .unwrap_or("self-owned"),
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+                (None, Some(id)) => {
+                    let gateway =
+                        meow_iroh::parse_endpoint_id(id).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    meow_iroh::EdgeConfig::new(key.clone(), gateway)
+                }
+                (None, None) => {
+                    return Err(anyhow::anyhow!(
+                        "iroh-edge requires --gateway-id or --config <edge.json>"
+                    ))
+                }
+            };
+            if !relay_url.is_empty() {
+                edge.relay_urls = relay_url.clone();
+            } else if file_cfg.is_none() {
+                edge.relay_urls = meow_iroh::relay_urls_from_env();
+            }
+            if let Some(probe) = egress_probe_url
+                .clone()
+                .or_else(|| std::env::var("MEOW_IROH_EGRESS_PROBE_URL").ok())
+            {
+                edge.egress_probe_url = Some(probe.clone());
+                if let Some(report) = edge.egress_report.as_mut() {
+                    report.probe_url = probe;
+                }
+            }
+            edge.token = token
                 .clone()
                 .or_else(|| std::env::var("MEOW_IROH_EDGE_TOKEN").ok());
-            config.relay_urls = if relay_url.is_empty() {
-                meow_iroh::relay_urls_from_env()
-            } else {
-                relay_url.clone()
-            };
             // OBS-06: the production CLI always enforces the consent/ToS gate.
-            config.owner_consent = owner_consent
+            edge.owner_consent = owner_consent
                 .clone()
                 .or_else(|| std::env::var("MEOW_IROH_OWNER_CONSENT").ok());
-            config.accepts_tos = *accepts_tos
+            edge.accepts_tos = *accepts_tos
                 || std::env::var("MEOW_IROH_ACCEPTS_TOS")
                     .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-            config.compliance_required = true;
+            edge.compliance_required = true;
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
             runtime.block_on(async {
-                meow_iroh::edge::run(config)
+                meow_iroh::edge::run(edge)
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))
             })
+        }
+        #[cfg(feature = "iroh")]
+        Command::IrohJoin {
+            invite,
+            controller,
+            config,
+            key,
+            egress_probe_url,
+            ca_cert,
+            owner_consent,
+            accept,
+            install_service,
+        } => {
+            let _logging = init_logging(&LogTarget::Console)?;
+            if !accept
+                && owner_consent.is_none()
+                && std::env::var("MEOW_IROH_OWNER_CONSENT").is_err()
+            {
+                return Err(anyhow::anyhow!(
+                    "confirm that you own this device and accept the ISP/target-site terms with --accept"
+                ));
+            }
+            let (controller_url, code) = meow_iroh::parse_invite_arg(invite, controller.as_deref())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let consent = owner_consent
+                .clone()
+                .or_else(|| std::env::var("MEOW_IROH_OWNER_CONSENT").ok())
+                .unwrap_or_else(|| "self-owned".to_owned());
+            let home = meow_home();
+            let key_path = key.clone().unwrap_or_else(|| home.join("edge.key"));
+            let config_path = config.clone().unwrap_or_else(|| home.join("edge.json"));
+            let endpoint_id =
+                meow_iroh::ensure_edge_identity(&key_path).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let ca_pem = match ca_cert {
+                Some(path) => Some(
+                    std::fs::read_to_string(path)
+                        .map_err(|e| anyhow::anyhow!("CA certificate read failed: {e}"))?,
+                ),
+                None => None,
+            };
+            let probe_url = egress_probe_url
+                .clone()
+                .or_else(|| std::env::var("MEOW_IROH_EGRESS_PROBE_URL").ok())
+                .unwrap_or_else(|| meow_iroh::DEFAULT_EGRESS_URL.to_owned());
+            let egress_ip = meow_iroh::HttpEgressProbe::new(probe_url.clone()).probe_blocking();
+            let joined = meow_iroh::join_invite(
+                &controller_url,
+                &code,
+                &endpoint_id,
+                egress_ip.as_deref(),
+                &consent,
+                ca_pem.as_deref(),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let bootstrap = &joined["bootstrap"];
+            let file_cfg = meow_iroh::EdgeConfigFile {
+                version: meow_iroh::EDGE_CONFIG_VERSION,
+                gateway_id: bootstrap["gateway_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                key_path,
+                relay_urls: bootstrap["relay_urls"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                controller_url,
+                edge_id: joined["edge_id"]
+                    .as_str()
+                    .unwrap_or(&endpoint_id)
+                    .to_owned(),
+                report_token: joined["report_token"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                owner_id: joined["owner_id"].as_str().unwrap_or_default().to_owned(),
+                subject_id: joined["subject_id"].as_str().unwrap_or_default().to_owned(),
+                agreement_version: joined["agreement_version"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                terms_version: joined["terms_version"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                egress_probe_url: Some(probe_url),
+                ca_cert_pem: ca_pem,
+                tos_url: bootstrap["tos_url"].as_str().map(str::to_owned),
+                consent_text: bootstrap["consent_text"].as_str().map(str::to_owned),
+            };
+            if file_cfg.gateway_id.is_empty() || file_cfg.report_token.is_empty() {
+                return Err(anyhow::anyhow!("join response missing bootstrap fields"));
+            }
+            meow_iroh::edge_config_from_file(&file_cfg, &consent)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            meow_iroh::save_edge_config_file(&config_path, &file_cfg)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "Joined as {} (owner: {})",
+                file_cfg.edge_id, file_cfg.owner_id
+            );
+            println!("Config saved: {}", config_path.display());
+            println!(
+                "Start with: meow iroh-edge --config {}",
+                config_path.display()
+            );
+            if *install_service {
+                install_edge_service(&config_path)?;
+            }
+            Ok(())
         }
         #[cfg(feature = "iroh")]
         Command::IrohEdgeId { key } => {
@@ -1405,6 +1592,109 @@ fn dump_domain_lines(mut keys: Vec<String>) -> Vec<String> {
     }
     merged.sort_unstable();
     merged
+}
+
+#[cfg(feature = "iroh")]
+fn meow_home() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from)
+        .join(".meow")
+}
+
+/// Install a user-level background service for `meow iroh-edge --config ...`
+/// (no administrator privileges required).
+#[cfg(feature = "iroh")]
+fn install_edge_service(config_path: &std::path::Path) -> Result<()> {
+    let exe = std::env::current_exe()?.canonicalize().unwrap_or_else(|_| {
+        std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("meow"))
+    });
+    let exe_s = exe.to_string_lossy();
+    let cfg_s = config_path.to_string_lossy();
+    #[cfg(target_os = "linux")]
+    {
+        let dir = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from(".config"))
+            .join("systemd/user");
+        std::fs::create_dir_all(&dir)?;
+        let unit = dir.join("meow-edge.service");
+        let content = format!(
+            "[Unit]\nDescription=meow residential edge\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart=\"{exe_s}\" iroh-edge --config \"{cfg_s}\"\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n"
+        );
+        std::fs::write(&unit, content)?;
+        let reload = std::process::Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status();
+        let enabled = std::process::Command::new("systemctl")
+            .args(["--user", "enable", "--now", "meow-edge.service"])
+            .status();
+        if !reload.map(|s| s.success()).unwrap_or(false)
+            || !enabled.map(|s| s.success()).unwrap_or(false)
+        {
+            return Err(anyhow::anyhow!(
+                "unit written to {} but systemctl --user failed; run: systemctl --user enable --now meow-edge.service",
+                unit.display()
+            ));
+        }
+        println!("Background service enabled (meow-edge.service)");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let dir = meow_home().join("..").join("Library/LaunchAgents");
+        std::fs::create_dir_all(&dir)?;
+        let plist = dir.join("io.github.meow-rs.edge.plist");
+        let content = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>io.github.meow-rs.edge</string>\n<key>ProgramArguments</key><array><string>{exe_s}</string><string>iroh-edge</string><string>--config</string><string>{cfg_s}</string></array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n</dict></plist>\n"
+        );
+        std::fs::write(&plist, content)?;
+        let _ = std::process::Command::new("launchctl")
+            .args(["unload", &plist.to_string_lossy()])
+            .status();
+        let loaded = std::process::Command::new("launchctl")
+            .args(["load", "-w", &plist.to_string_lossy()])
+            .status();
+        if !loaded.is_ok_and(|s| s.success()) {
+            return Err(anyhow::anyhow!(
+                "agent written to {} but launchctl failed; run: launchctl load -w {}",
+                plist.display(),
+                plist.display()
+            ));
+        }
+        println!("Background service enabled (io.github.meow-rs.edge)");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let task = format!("\"{exe_s}\" iroh-edge --config \"{cfg_s}\"");
+        let status = std::process::Command::new("schtasks")
+            .args([
+                "/Create",
+                "/SC",
+                "ONLOGON",
+                "/TN",
+                "meow-edge",
+                "/TR",
+                &task,
+                "/F",
+            ])
+            .status();
+        if !status.map(|s| s.success()).unwrap_or(false) {
+            return Err(anyhow::anyhow!("schtasks /Create failed for meow-edge"));
+        }
+        println!("Background service enabled (meow-edge scheduled task)");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (exe_s, cfg_s);
+        println!(
+            "Service installation is not supported on this OS; run: meow iroh-edge --config {}",
+            config_path.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

@@ -22,7 +22,10 @@ use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
 use crate::acl;
-use crate::egress::{EgressProbe, HttpEgressProbe, DEFAULT_EGRESS_URL};
+use crate::egress::{
+    spawn_egress_reporter, EgressProbe, EgressReportConfig, EgressReporterGuard, HttpEgressProbe,
+    DEFAULT_EGRESS_URL,
+};
 use crate::wire::{self, HelloFrame, OpenReply, OpenRequest, WireError};
 
 /// Edge configuration for a single run.
@@ -40,6 +43,8 @@ pub struct EdgeConfig {
     /// OBS-03: how often to re-probe the egress IP and report changes to the
     /// gateway. `None` disables periodic re-probing. Defaults to 5 minutes.
     pub egress_reprobe_interval: Option<Duration>,
+    /// P3: automatic reporting to the controller's egress compliance API.
+    pub egress_report: Option<EgressReportConfig>,
     /// Per-edge admission token sent in HELLO (SEC-01). The gateway stores
     /// only a SHA-256 digest; the cleartext never leaves this process.
     pub token: Option<String>,
@@ -62,6 +67,7 @@ impl EdgeConfig {
             relay_urls: Vec::new(),
             egress_probe_url: Some(DEFAULT_EGRESS_URL.to_owned()),
             egress_reprobe_interval: Some(Duration::from_secs(300)),
+            egress_report: None,
             token: None,
             owner_consent: None,
             accepts_tos: false,
@@ -145,6 +151,15 @@ pub async fn run(config: EdgeConfig) -> Result<()> {
         config.gateway_id.fmt_short()
     );
 
+    // P3: start the dedicated egress reporter thread; its guard stops the
+    // thread when `run` returns (e.g. in tests or on shutdown).
+    let _reporter_guard: Option<EgressReporterGuard> = match &config.egress_report {
+        Some(report) => Some(
+            spawn_egress_reporter(report.clone())
+                .map_err(|e| MeowError::Config(format!("iroh egress reporter: {e}")))?,
+        ),
+        None => None,
+    };
     let probe: Option<Arc<dyn EgressProbe>> = config
         .egress_probe_url
         .as_ref()
