@@ -8,6 +8,10 @@ use fenestra::prelude::*;
 
 /// Centred reading width of the panel body.
 pub const PAGE_MAX_W: f32 = 720.0;
+/// Height of the fixed top bar. The content column reserves this so the bar
+/// can sit after the content in tree order (and therefore in the Tab order)
+/// while still painting at the top of the window.
+pub const TOP_BAR_H: f32 = 48.0;
 /// Horizontal gutter between the window edge and the body.
 pub const PAGE_GUTTER: f32 = SP6;
 /// Vertical padding of the scrollable body.

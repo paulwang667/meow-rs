@@ -43,27 +43,33 @@ pub fn view(m: &Model) -> Element<Msg> {
             .py(PAGE_PAD_Y)
             .children([spacer(), body, spacer()])
     };
+    let scroller = col()
+        .id("content-scroll")
+        .w_full()
+        .max_w(PAGE_MAX_W)
+        .h_full()
+        .scroll_y()
+        .scroll_to(m.nav_seq, 0.0)
+        .children([content]);
     let mut root = col()
         .w_full()
         .h_full()
         .overflow_hidden()
         .themed(|t, s| s.bg(t.bg))
         .children([
-            top_bar(m),
             row()
                 .w_full()
                 .grow()
                 .justify_center()
                 .overflow_hidden()
                 .px(PAGE_GUTTER)
-                .children([col()
-                    .id("content-scroll")
-                    .w_full()
-                    .max_w(PAGE_MAX_W)
-                    .h_full()
-                    .scroll_y()
-                    .children([content])]),
+                .pt(TOP_BAR_H)
+                .children([scroller]),
             footer(m),
+            // The bar paints over the reserved strip but sits last in tree
+            // order, so Tab reaches the screen's own controls before the theme
+            // utility; a new screen always starts scrolled to the top.
+            top_bar(m).absolute().top(0.0).left(0.0),
         ]);
     if let Some(dialog) = opt_out_modal(m) {
         root = root.child(dialog);
@@ -80,7 +86,7 @@ fn top_bar(m: &Model) -> Element<Msg> {
     row()
         .id("top-bar")
         .w_full()
-        .h(48.0)
+        .h(TOP_BAR_H)
         .px(SP5)
         .items_center()
         .justify_between()
@@ -214,8 +220,10 @@ fn join_view(m: &Model) -> Element<Msg> {
             text_input(m.invite.clone())
                 .placeholder("粘贴邀请码或完整邀请链接")
                 .invalid(invite_bad)
+                .on_submit(Msg::GoConsent)
                 .on_input(Msg::InviteInput),
-        ),
+        )
+        .focus_on(m.join_focus),
         "邀请码或邀请链接",
         Some(input_affix()),
         clear_invite,
@@ -304,7 +312,7 @@ fn consent_view(m: &Model) -> Element<Msg> {
     let joining = m.busy == Some(Busy::Join);
     let blocked = m.busy.is_some();
     let mut children: Vec<Element<Msg>> = vec![
-        page_title("开始之前，用一分钟了解"),
+        page_title("开始之前，用一分钟了解").autofocus(),
         panel::<Msg>(CARD_PAD, SP3).w_full().children([
             check_bullet(
                 "共享内容：仅在你同意后，用家庭宽带帮其他用户中转流量，按贡献获得站内积分。",
@@ -433,7 +441,11 @@ fn main_view(m: &Model) -> Element<Msg> {
         switch_side.push(secondary_text("正在切换…"));
     }
 
-    let mut children: Vec<Element<Msg>> = vec![page_title("运行概览")];
+    let mut title = page_title("运行概览");
+    if !m.confirm_opt_out {
+        title = title.autofocus();
+    }
+    let mut children: Vec<Element<Msg>> = vec![title];
     // A paused or reconnecting edge explains itself next to the status line,
     // so the quiet state never looks like missing data or a failure.
     let status_hint = match live {
@@ -550,12 +562,7 @@ fn main_view(m: &Model) -> Element<Msg> {
                         .disabled(m.busy.is_some())
                         .on_click(Msg::GoDetails),
                 ),
-                Element::<Msg>::from(
-                    icon_action(icons::log_out::<Msg>(), "退出并撤销授权")
-                        .variant(ButtonVariant::Ghost)
-                        .disabled(m.busy.is_some())
-                        .on_click(Msg::OptOut),
-                ),
+                logout_action(m),
             ]),
     );
     if !m.confirm_opt_out {
@@ -712,7 +719,11 @@ fn details_view(m: &Model) -> Element<Msg> {
         .filter(|v| !v.is_empty())
         .unwrap_or("—");
 
-    let mut children: Vec<Element<Msg>> = vec![page_title("贡献明细")];
+    let mut title = page_title("贡献明细");
+    if !m.confirm_opt_out {
+        title = title.autofocus();
+    }
+    let mut children: Vec<Element<Msg>> = vec![title];
     // The details page carries the same service state panel, so a stopped
     // service can be restarted here without going back to the overview.
     if let Some(panel) = service_banner(m) {
@@ -775,12 +786,7 @@ fn details_view(m: &Model) -> Element<Msg> {
                     .disabled(blocked)
                     .on_click(Msg::GoMain),
             ),
-            Element::<Msg>::from(
-                icon_action(icons::log_out::<Msg>(), "退出并撤销授权")
-                    .variant(ButtonVariant::Ghost)
-                    .disabled(blocked)
-                    .on_click(Msg::OptOut),
-            ),
+            logout_action(m),
         ]),
     );
     if !m.confirm_opt_out {
@@ -922,7 +928,16 @@ fn opt_out_modal(m: &Model) -> Option<Element<Msg>> {
         return None;
     }
     let revoking = m.busy == Some(Busy::Revoke);
+    let title = "确定退出并撤销授权？";
     let mut children: Vec<Element<Msg>> = vec![
+        // Focus lands on the heading when the dialog appears, so a held
+        // Enter/Space from the trigger cannot reach a button at all; Tab then
+        // moves to the safe choice first.
+        text(title)
+            .size(TextSize::Lg)
+            .weight(Weight::Semibold)
+            .pr(SP6)
+            .autofocus(),
         text("退出后会立即：")
             .size(TextSize::Sm)
             .weight(Weight::Medium),
@@ -957,14 +972,59 @@ fn opt_out_modal(m: &Model) -> Option<Element<Msg>> {
                 ),
             ]),
     );
-    let mut dialog = modal("确定退出并撤销授权？")
+    // Sits top-right but last in tree order, so the dialog's Tab sequence
+    // runs cancel → confirm → close instead of starting on the destructive
+    // action, and its accessible name is localised (the kit modal hard-codes
+    // "Close").
+    children.push(
+        Element::<Msg>::from(
+            icon_button(icons::x::<Msg>())
+                .variant(ButtonVariant::Ghost)
+                .size(ControlSize::Sm)
+                .label("关闭")
+                .on_click(Msg::CancelOptOut),
+        )
+        .absolute()
+        .top(SP6)
+        .right(SP6),
+    );
+    let el = col()
+        .overlay(Overlay::modal())
         .id("confirm-opt-out")
-        .max_width(440.0)
-        .on_close(Msg::CancelOptOut);
-    for child in children {
-        dialog = dialog.child(child);
+        .w(440.0)
+        .p(SP6)
+        .gap(SP6)
+        .rounded(DIALOG_RADIUS)
+        .overflow_hidden()
+        .shadow(ShadowToken::Lg)
+        .themed(|t: &Theme, s| {
+            let fill = Material::new(0.50, 20.0, 1.6).tint(t.surface);
+            s.bg(fill)
+                .backdrop_blur(20.0)
+                .sheen(Sheen::glass())
+                .adaptive_tint(AdaptiveTint::glass())
+        })
+        .semantics(Semantics::Dialog)
+        .label(title)
+        .on_close(Msg::CancelOptOut)
+        .children(children);
+    Some(el)
+}
+
+/// The opt-out trigger on the overview and details screens. When a dialog
+/// just closed, its token hands focus back to this control.
+fn logout_action(m: &Model) -> Element<Msg> {
+    let el = Element::<Msg>::from(
+        icon_action(icons::log_out::<Msg>(), "退出并撤销授权")
+            .variant(ButtonVariant::Ghost)
+            .disabled(m.busy.is_some())
+            .on_click(Msg::OptOut),
+    );
+    if m.logout_focus != 0 {
+        el.focus_on(m.logout_focus)
+    } else {
+        el
     }
-    Some(dialog.into())
 }
 
 fn error_banner(message: &str) -> Element<Msg> {

@@ -1432,3 +1432,162 @@ fn cards_and_primary_actions_carry_refined_micro_shadows() {
     assert_eq!(styled_dark.shadows, dark_layers);
     assert!(styled_dark.highlight_top.is_some());
 }
+
+fn focused_joined_harness() -> (Harness<Model>, Arc<FakeBridge>) {
+    let bridge = Arc::new(FakeBridge::with_joined());
+    let mut model = Model::with_bridge(bridge.clone());
+    model.bootstrap();
+    model.wallet = sample_wallet();
+    model.wallet_loaded = true;
+    model.edge_status = Some(sample_status());
+    model.status_checked = true;
+    model.update_age_secs = Some(0);
+    (
+        Harness::new(model, design::app_theme(false), (860, 700)),
+        bridge,
+    )
+}
+
+#[test]
+fn keyboard_focus_starts_in_the_invite_field_and_enters_by_keyboard() {
+    let bridge = Arc::new(FakeBridge::default());
+    let mut h = Harness::new(
+        Model::with_bridge(bridge.clone()),
+        design::app_theme(false),
+        (860, 700),
+    );
+
+    // The invite field owns focus on launch, so typing works without tabbing.
+    h.type_text(INVITE_URL);
+    assert_eq!(h.app().controller_url, "https://cp.example.com");
+    h.key(KeyInput::plain(Key::Enter));
+    assert_eq!(h.app().screen, Screen::Consent);
+    h.run_effects();
+    assert!(h.app().terms.is_some());
+
+    // The consent heading holds focus first, so Space must not accept terms.
+    h.key(KeyInput::plain(Key::Space));
+    assert_eq!(h.app().busy, None);
+    h.tab();
+    h.key(KeyInput::plain(Key::Space));
+    assert_eq!(h.app().busy, Some(Busy::Join));
+    for _ in 0..6 {
+        h.run_effects();
+    }
+    assert_eq!(h.app().screen, Screen::Main);
+
+    // The first Tab lands on the page switch, not the top-bar theme button.
+    h.tab();
+    h.key(KeyInput::plain(Key::Space));
+    assert_eq!(h.app().busy, Some(Busy::Toggle));
+    assert!(!h.app().dark_mode, "theme button was not activated");
+    for _ in 0..6 {
+        h.run_effects();
+    }
+    assert!(h.app().edge_status.as_ref().expect("status").paused);
+    let pauses = bridge
+        .commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|cmd| matches!(cmd, meow_iroh::ControlCommand::Pause))
+        .count();
+    assert_eq!(pauses, 1, "Space on the switch issued exactly one pause");
+}
+
+#[test]
+fn keyboard_can_open_details_and_return_to_main() {
+    let (mut h, _) = focused_joined_harness();
+
+    // Heading -> switch -> "查看明细".
+    h.tab();
+    h.tab();
+    h.key(KeyInput::plain(Key::Enter));
+    assert_eq!(h.app().screen, Screen::Details);
+    for _ in 0..4 {
+        h.run_effects();
+    }
+
+    // Details heading holds focus; the first Tab lands on "返回".
+    h.tab();
+    h.key(KeyInput::plain(Key::Enter));
+    assert_eq!(h.app().screen, Screen::Main);
+}
+
+#[test]
+fn opt_out_dialog_traps_focus_and_restores_it() {
+    let (mut h, bridge) = focused_joined_harness();
+
+    // Heading -> switch -> "查看明细" -> logout trigger.
+    h.tab();
+    h.tab();
+    h.tab();
+    h.key(KeyInput::plain(Key::Enter));
+    assert!(h.app().confirm_opt_out);
+
+    // The dialog is localized and its heading holds focus: Space is inert.
+    let close = h.get(&by::role(Semantics::Button).name("关闭")).rect;
+    assert!(close.width() > 0.0 && close.height() > 0.0);
+    assert!(h.get_all(&by::label("Close")).is_empty());
+    h.key(KeyInput::plain(Key::Space));
+    assert!(h.app().confirm_opt_out);
+    assert_eq!(h.app().busy, None);
+
+    // The first Tab reaches "再想想"; Space dismisses without revoking.
+    h.tab();
+    h.key(KeyInput::plain(Key::Space));
+    assert!(!h.app().confirm_opt_out);
+    assert!(!bridge.revoked.load(Ordering::SeqCst));
+
+    // Dismissal restores focus to the trigger, so Space reopens the dialog.
+    h.key(KeyInput::plain(Key::Space));
+    assert!(h.app().confirm_opt_out);
+    h.key(KeyInput::plain(Key::Escape));
+    assert!(!h.app().confirm_opt_out);
+    assert!(!bridge.revoked.load(Ordering::SeqCst));
+    h.key(KeyInput::plain(Key::Space));
+    assert!(h.app().confirm_opt_out);
+
+    // Tab -> "再想想", Tab -> confirm; Space starts the revoke.
+    h.tab();
+    h.tab();
+    h.key(KeyInput::plain(Key::Space));
+    assert_eq!(h.app().busy, Some(Busy::Revoke));
+    h.run_effects();
+    assert_eq!(h.app().screen, Screen::Join);
+    assert!(bridge.revoked.load(Ordering::SeqCst));
+    assert_eq!(
+        h.app().notice.as_deref(),
+        Some("已退出并撤销授权，本机配置已清除。")
+    );
+
+    // Back on Join the invite field is focused again, ready for typing.
+    h.type_text(INVITE);
+    assert_eq!(h.app().invite, INVITE);
+
+    // Clearing removes the clear button too, yet focus returns to the field.
+    h.update(Msg::ClearInvite);
+    h.type_text(INVITE_URL);
+    assert_eq!(h.app().invite, INVITE_URL);
+}
+
+#[test]
+fn screen_changes_reset_scroll_to_the_top() {
+    let mut h = Harness::new(joined_model(false), design::app_theme(false), (680, 480));
+    let id = h.get(&by::id("content-scroll")).id;
+    assert_eq!(h.frame().scroll_offset(id), 0.0);
+
+    h.update(Msg::GoDetails);
+    for _ in 0..4 {
+        h.run_effects();
+    }
+    assert_eq!(h.frame().scroll_offset(id), 0.0);
+    h.wheel(&by::id("content-scroll"), -300.0);
+    assert!(h.frame().scroll_offset(id) > 0.0);
+
+    h.update(Msg::GoMain);
+    for _ in 0..4 {
+        h.run_effects();
+    }
+    assert_eq!(h.frame().scroll_offset(id), 0.0);
+}

@@ -111,6 +111,17 @@ pub struct Model {
     /// Seconds since the last completed status/wallet refresh; `None` before
     /// the first refresh resolves (the top bar then says "正在更新…").
     pub update_age_secs: Option<u32>,
+    /// Focus token for the invite field: a fresh value on first render,
+    /// after clearing, and whenever the join screen is entered, so keyboard
+    /// focus lands on the one field the user has to fill.
+    pub join_focus: u64,
+    /// Focus token for the opt-out trigger after the confirmation dialog
+    /// closes (0 while not restoring), so closing the dialog returns focus
+    /// to the control that opened it.
+    pub logout_focus: u64,
+    /// Changes on every screen change so the content scroller resets to the
+    /// top instead of carrying the previous screen's offset over.
+    pub nav_seq: u64,
 }
 
 impl Default for Model {
@@ -153,6 +164,9 @@ impl Model {
             terms_loading: false,
             terms_error: None,
             update_age_secs: None,
+            join_focus: 1,
+            logout_focus: 0,
+            nav_seq: 1,
         }
     }
 
@@ -160,7 +174,17 @@ impl Model {
         if let Some(cfg) = self.bridge.load_config() {
             self.controller_url = cfg.controller_url.clone();
             self.config = Some(cfg);
-            self.screen = Screen::Main;
+            self.show(Screen::Main);
+        }
+    }
+
+    /// Switches screens and bumps the scroll token when the screen actually
+    /// changes, so the new screen starts at the top.
+    fn show(&mut self, screen: Screen) {
+        if self.screen != screen {
+            self.screen = screen;
+            self.nav_seq = next_token(self.nav_seq);
+            self.logout_focus = 0;
         }
     }
 
@@ -242,6 +266,17 @@ impl Model {
             None => Cmd::none(),
         };
         Cmd::batch([status_cmd, wallet_cmd])
+    }
+}
+
+/// Next non-zero token for a monotonic focus/scroll request: the framework
+/// only replays a request when its token changes.
+fn next_token(token: u64) -> u64 {
+    let next = token.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
     }
 }
 
@@ -340,6 +375,9 @@ impl App for Model {
                 self.invite.clear();
                 self.join_error = None;
                 self.notice = None;
+                // The clear affordance disappears with the text; put focus
+                // back in the field instead of dropping it.
+                self.join_focus = next_token(self.join_focus);
                 Cmd::none()
             }
             Msg::GoConsent => {
@@ -375,7 +413,7 @@ impl App for Model {
                     );
                     return Cmd::none();
                 }
-                self.screen = Screen::Consent;
+                self.show(Screen::Consent);
                 self.terms = None;
                 self.terms_error = None;
                 self.terms_loading = true;
@@ -421,7 +459,8 @@ impl App for Model {
                 self.terms = None;
                 self.terms_error = None;
                 self.terms_loading = false;
-                self.screen = Screen::Join;
+                self.show(Screen::Join);
+                self.join_focus = next_token(self.join_focus);
                 Cmd::none()
             }
             Msg::AcceptAndJoin => {
@@ -440,7 +479,7 @@ impl App for Model {
             Msg::Joined(Ok(cfg)) => {
                 self.controller_url = cfg.controller_url.clone();
                 self.config = Some(cfg);
-                self.screen = Screen::Main;
+                self.show(Screen::Main);
                 self.join_error = None;
                 self.notice = None;
                 self.wallet_error = None;
@@ -556,7 +595,7 @@ impl App for Model {
             }
             Msg::GoDetails => {
                 if self.screen == Screen::Main {
-                    self.screen = Screen::Details;
+                    self.show(Screen::Details);
                     self.refresh_cmd()
                 } else {
                     Cmd::none()
@@ -564,7 +603,7 @@ impl App for Model {
             }
             Msg::GoMain => {
                 if self.screen == Screen::Details {
-                    self.screen = Screen::Main;
+                    self.show(Screen::Main);
                     self.refresh_cmd()
                 } else {
                     Cmd::none()
@@ -582,8 +621,14 @@ impl App for Model {
                 if self.busy == Some(Busy::Revoke) {
                     return Cmd::none();
                 }
+                let was_open = self.confirm_opt_out;
                 self.confirm_opt_out = false;
                 self.action_error = None;
+                // Closing the dialog hands focus back to the button that
+                // opened it, the way a keyboard user expects.
+                if was_open {
+                    self.logout_focus = next_token(self.logout_focus.max(1));
+                }
                 Cmd::none()
             }
             Msg::ConfirmOptOut => {
@@ -618,7 +663,8 @@ impl App for Model {
                 self.waiting_service = false;
                 self.service_wait_ticks = 0;
                 self.update_age_secs = None;
-                self.screen = Screen::Join;
+                self.show(Screen::Join);
+                self.join_focus = next_token(self.join_focus);
                 Cmd::none()
             }
             Msg::OptOutDone(Err(err)) => {
