@@ -392,6 +392,16 @@ scoped token. `--egress-probe-url` / `MEOW_IROH_EGRESS_PROBE_URL` overrides the
 plain-HTTP echo endpoint (default `http://api.ipify.org`). See
 `docs/specs/edge-onboarding-plan.md` (§7 specifies fenestra as the phase-2 native GUI framework) and `docs/runbooks/billing.md` §8.
 
+## Local control IPC (P3, phase 2)
+
+`control.rs` exposes a listener-free 0700/0600 file IPC: `meow-iroh::control`
+writes `~/.meow/edge-status.json` every second and consumes
+`~/.meow/edge-command.json` (`pause` / `resume` / `stop`) on a dedicated OS
+thread. Override the directory with `MEOW_IROH_CONTROL_DIR`. The CLI provides
+`meow iroh-edge-control status|pause|resume|stop`; the fenestra desktop panel
+(`crates/meow-edge-gui`) uses the same library API directly. No token, key or
+EndpointId is written to the status file.
+
 ## Tests
 
 ```bash

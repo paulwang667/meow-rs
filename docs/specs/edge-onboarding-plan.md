@@ -86,9 +86,9 @@ P2 已把计费、归属授权、风控、定价、合规与运营报表补齐�
   - edge：`meow-iroh::egress::spawn_egress_reporter` 专用 OS 线程按 300s 周期探测并上报出口 IP（支持 `--egress-probe-url`/`MEOW_IROH_EGRESS_PROBE_URL` 与 CA 证书）；`meow-iroh::onboarding` 提供 `parse_invite_arg`/`join_invite`/`EdgeConfigFile` 持久化（0600）；`meow` CLI 新增 `iroh-join <invite-url-or-code> --accept [--install-service]`（可安装用户级 systemd user / launchd / Windows 计划任务）与 `iroh-edge --config <edge.json>` 零参数启动。
   - 测试：`meow-billing` `onboarding` 单测与 `tests/api.rs` 邀请码/公开 join/RBAC/撤销流程；`meow-iroh` 出口阻塞探测、配置校验与 `edge.json` 0600 单测；`meow-controller` `tests/e2e_onboarding.rs` 覆盖签发→公开 join→owner/条款/身份绑定→per-edge 出口上报鉴权边界→令牌轮换→撤销→重启持久化。
 
-### 阶段 2：桌面 GUI MVP（用户零命令行）
+### 阶段 2：桌面 GUI MVP（用户零命令行）— 已完成（2026-12-23）
 
-GUI 采用 **fenestra**（`/Volumes/ext-data/projects/fenestra`）纯 Rust 原生框架：winit + wgpu + vello + parley + taffy，无 WebView、无 HTML/CSS、无 Node 运行时。一套 Rust 代码产出 Windows/macOS/Linux 三平台原生安装包：扫码/邀请码页、一页条款确认、主窗口（状态/贡献/积分/明日可用/暂停/明细/退出并撤销授权）与自动更新。用户不再接触终端；后台常驻由阶段 1 的用户级服务负责（见 §2 解耦说明与 §7）。
+GUI 采用 **fenestra**（`/Volumes/ext-data/projects/fenestra`）纯 Rust 原生框架：winit + wgpu + vello + parley + taffy，无 WebView、无 HTML/CSS、无 Node 运行时。已实现邀请码/二维码入网页、一页条款确认、主窗口（状态/贡献/积分/明日可用/贡献开关/明细/退出并撤销授权）、深浅主题与后台服务桥接；`meow-edge-gui` 可直接编译运行于 Windows/macOS/Linux（三平台安装包与自动更新签名留待发布工程）。用户不再接触终端；后台常驻由阶段 1 的用户级服务负责（见 §2 解耦说明与 §7）。
 
 ### 阶段 3：运营完善
 
@@ -118,3 +118,12 @@ GUI 采用 **fenestra**（`/Volumes/ext-data/projects/fenestra`）纯 Rust 原�
 - **控件映射**：`otp_input`（6 位邀请码）、`qrcode` 生成像素后经 `image_rgba8`/`image_from_data` 绘制扫码入网二维码、`stat_card`/`status`/`badge_dot` 呈现状态与三个数字、`switch`/`button`/`card`/`toast`/`data_table` 承载暂停/明细/退出并撤销授权，`WindowOptions::icon` 设置 RGBA8 窗口图标；`fenestra/1` JSON 描述格式可用于快速迭代页面草图（`fenestra render` / `fenestra preview`）。
 - **服务解耦与平台边界**：常驻由阶段 1 用户级服务（systemd user / launchd / Windows 计划任务）独立承担，GUI 关闭不影响服务；GUI 只经 `127.0.0.1` 带令牌接口读写状态，不直接持有 edge 密钥。fenestra 的 `App::menu()` 仅 macOS 通过 muda 附着、托盘图标处于 deferred 状态，故阶段 2 不依赖托盘或原生菜单栏；若后续产品确需托盘，可作为独立 `tray-icon` 增强叠加，不改 GUI 的 `App` 状态机。
 - **验证能力**：利用 `fenestra-shell` 的无头渲染（`render_element`/`render_app`、`Harness` + `SyntheticEvent`、`by::role(..).name(..)` 语义查询与无障碍树断言）在 CI 无显示器的环境下验证入网页、条款页、主窗口与交互消息，并做 golden PNG 比对；中文/CJK 字形与完整玻璃效果需在真实窗口确认（无头路径仅嵌入拉丁字体、固定 reduced motion）。
+
+### 阶段 2 落地记录（2026-12-23）
+
+- 依赖：按确认采用本地 path 依赖 `fenestra = { path = "/Volumes/ext-data/projects/fenestra/fenestra" }`（0.41.0）；UI 代码模式参考 `/Volumes/ext-data/projects/wechat-ui/native`（`Model`/`Msg`/`App`、自绘顶栏与 `Harness` 无头验证）。
+- `crates/meow-edge-gui`（新）：`types.rs`（`Screen`/`LocalConfig`/`WalletInfo`）、`bridge.rs`（`Bridge` trait 与 `RealBridge`：读写 `~/.meow/edge.json`、调用 join/钱包/自助撤销 API、发本地控制命令）、`qr.rs`（`qrcode` → `image_rgba8`）、`views.rs`（入网/条款/主窗口/明细、全中文人话文案、隐私一行说明）、`ui.rs`（`Cmd::task` 异步桥接、`Sub::every` 3s 刷新、人话错误映射）、`tests/shell.rs`（`render_app` 四页 PNG + `Harness` 语义断言与完整流程）。
+- `meow-iroh::control`（新）：无监听端口的本地 0700 目录/0600 文件 IPC（`edge-status.json` / `edge-command.json`），专用 OS 线程 1s 轮询 `pause`/`resume`/`stop`，`edge::run` 集成暂停拒流、`wait_stop` 优雅停机与转发字节统计；`meow app` 新增 `iroh-edge-control <status|pause|resume|stop>`。
+- 只读钱包令牌：`JoinResponse.wallet_token`（`wlt-<36 hex>`，仅存 SHA-256、每次 join 轮换）；公开路由 `GET /api/v1/billing/wallet/summary` 与 `POST /api/v1/billing/wallet/revoke` 仅凭该 token 访问本人 `provider:<owner>` 汇总与撤销本人 edge 授权，无需 admin token；`EdgeConfigFile` 增 `wallet_token`（旧文件默认空）。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `meow-billing`/`meow-iroh`/`meow-edge-gui`/`meow-controller`/`meow-app` 测试全部通过。无头 PNG 已确认布局与数值卡片；中文字形在无头路径为缺字方块（fenestra 仅嵌入拉丁字体），需在真实桌面窗口确认中文与玻璃效果。
+- 未包含：三平台安装包（`.exe`/`.dmg`/`.deb`）、自动更新签名与托盘图标（fenestra tray 仍为 deferred，常驻由用户级服务承担）。

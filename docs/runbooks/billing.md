@@ -121,3 +121,9 @@
 5. **双重身份口径**：同一用户可同时作为贡献者与消费者，用贡献积分消费**他人** edge；消费自己的 edge 命中 `risk:same_subject`，只释放预扣不计分（P2-3）。新贡献积分默认 24h pending，需在界面/说明中解释「明日可用」。
 
 阶段 2 桌面 GUI 采用 fenestra 纯 Rust 原生框架（`/Volumes/ext-data/projects/fenestra`，无 WebView），与后台服务解耦；详见 `docs/specs/edge-onboarding-plan.md` §7。
+
+### 阶段 2 GUI 与本地控制（fenestra）
+
+- 启动 `meow-edge-gui`（纯 Rust fenestra 原生窗口，无 WebView），首次打开输入邀请码/链接并点一次「同意并开启」；已有 `~/.meow/edge.json` 时自动进入主窗口，显示「今日贡献 / 累计积分 / 明日可用」与贡献开关、明细、退出并撤销授权。
+- 本地控制不监听端口：`~/.meow/edge-status.json`（0600）由 edge 每秒刷新，`~/.meow/edge-command.json`（0600）承载 `pause`/`resume`/`stop`；可用 `meow iroh-edge-control status|pause|resume|stop` 检查或操作；关闭 GUI 窗口不影响后台服务。
+- join 响应中的 `wallet_token`（`wlt-...`，仅存 SHA-256，重连轮换）写入 `~/.meow/edge.json`，仅供 GUI 调用 `GET /api/v1/billing/wallet/summary`（只读本人 provider 账户汇总）与 `POST /api/v1/billing/wallet/revoke`（自助撤销本人 edge 授权，不能操作他人 edge）。撤销邀请码会立即使其 `wallet_token` 失效。
