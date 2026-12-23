@@ -21,6 +21,12 @@ pub fn view(m: &Model) -> Element<Msg> {
         Screen::Main => main_view(m),
         Screen::Details => details_view(m),
     };
+    // Each screen has its own stable id so switching screens plays the short
+    // fade-and-rise entrance; a rebuild within the same screen keeps its id and
+    // does not replay it. Under reduced motion the entrance snaps instantly.
+    let body = body
+        .id(m.screen.element_id())
+        .enter_from(0.0, 1.0, 0.0, PAGE_ENTER_RISE);
     // The sparse main screen is centred vertically when it fits, while the
     // min-height wrapper still lets it scroll from the top at small sizes.
     let content = if m.screen == Screen::Details {
@@ -362,10 +368,28 @@ fn terms_readiness(m: &Model) -> Element<Msg> {
         ]);
     }
     if m.terms_loading {
-        return row().w_full().live().gap(SP2).items_center().children([
-            spinner().w(icons::ICON_XS).h(icons::ICON_XS),
-            secondary_text("正在获取当前条款版本…"),
-        ]);
+        return row()
+            .w_full()
+            .live()
+            .label("正在获取当前条款版本…")
+            .gap(SP2)
+            .items_start()
+            .children([
+                row()
+                    .h(20.0)
+                    .items_center()
+                    .shrink0()
+                    .children([icons::tint(icons::file::<Msg>(), |t| t.accent_text)]),
+                col().gap(2.0).children([
+                    text("本次同意将记录的版本")
+                        .size(TextSize::Sm)
+                        .weight(Weight::Medium),
+                    row()
+                        .min_h(TEXT_LINE_H)
+                        .items_center()
+                        .children([skeleton(TERMS_SKELETON_W, TEXT_SKELETON_H)]),
+                ]),
+            ]);
     }
     if let Some(err) = &m.terms_error {
         return row().w_full().live().gap(SP2).items_start().children([
@@ -421,17 +445,39 @@ fn main_view(m: &Model) -> Element<Msg> {
     }
 
     let loaded = m.wallet_loaded;
+    // Before the first wallet response the numbers are unknown, not zero:
+    // reserve their exact line height with shimmering skeletons and announce
+    // the wait once for the whole row rather than once per card.
+    let wallet_loading = !loaded && m.wallet_error.is_none();
     let value = |amount: i64| loaded.then_some(amount);
-    children.push(row().w_full().gap(CARD_GAP).children([
-        metric_card("可用积分", value(m.wallet.available), "现在就能用", true),
-        metric_card("明日可用", value(m.wallet.pending), "冻结中", false),
+    let cards = row().w_full().gap(CARD_GAP).children([
+        metric_card(
+            "可用积分",
+            value(m.wallet.available),
+            wallet_loading,
+            "现在就能用",
+            true,
+        ),
+        metric_card(
+            "明日可用",
+            value(m.wallet.pending),
+            wallet_loading,
+            "冻结中",
+            false,
+        ),
         metric_card(
             "今日贡献",
             value(m.wallet.today_contributed),
+            wallet_loading,
             "今日新获得",
             false,
         ),
-    ]));
+    ]);
+    children.push(if wallet_loading {
+        cards.live().label("正在读取积分…")
+    } else {
+        cards
+    });
     if let Some(note) = wallet_note(m) {
         children.push(note);
     }
@@ -475,7 +521,13 @@ fn main_view(m: &Model) -> Element<Msg> {
 
 /// One of the three headline numbers: muted label, large tabular value with
 /// a smaller unit, and a short hint. The primary card carries the accent.
-fn metric_card(label: &str, value: Option<i64>, hint: &str, primary: bool) -> Element<Msg> {
+fn metric_card(
+    label: &str,
+    value: Option<i64>,
+    loading: bool,
+    hint: &str,
+    primary: bool,
+) -> Element<Msg> {
     let value_el: Element<Msg> = match value {
         Some(amount) => {
             let headline = rich_text([
@@ -491,10 +543,19 @@ fn metric_card(label: &str, value: Option<i64>, hint: &str, primary: bool) -> El
                 headline.themed(|t, s| s.color(t.text))
             }
         }
-        None => text("—")
-            .size(TextSize::Xl3)
-            .weight(Weight::Medium)
-            .themed(|t, s| s.color(secondary_ink(t))),
+        // Skeleton and em dash both sit in a fixed-height line box exactly as
+        // tall as the real number, so the card height never changes.
+        None if loading => row()
+            .min_h(METRIC_LINE_H)
+            .items_center()
+            .children([skeleton(METRIC_SKELETON_W, METRIC_SKELETON_H)]),
+        None => row()
+            .min_h(METRIC_LINE_H)
+            .items_center()
+            .children([text("—")
+                .size(TextSize::Xl3)
+                .weight(Weight::Medium)
+                .themed(|t, s| s.color(secondary_ink(t)))]),
     };
     let card = if primary {
         accent_panel::<Msg>(CARD_PAD, SP1)
@@ -513,7 +574,15 @@ fn wallet_note(m: &Model) -> Option<Element<Msg>> {
         if m.wallet_error.is_some() {
             return None;
         }
-        return Some(secondary_text("正在读取积分…"));
+        // The accessible loading status lives on the cards row above; this is
+        // the visual placeholder line at the same height as the real note.
+        return Some(
+            row()
+                .w_full()
+                .min_h(TEXT_LINE_H)
+                .items_center()
+                .children([skeleton(NOTE_SKELETON_W, TEXT_SKELETON_H)]),
+        );
     }
     let wallet = &m.wallet;
     let mut parts = vec![
@@ -531,22 +600,34 @@ fn wallet_note(m: &Model) -> Option<Element<Msg>> {
     )))
 }
 
+/// A details value that may still be loading.
+enum DetailValue {
+    Text(String),
+    Loading,
+}
+
 fn details_view(m: &Model) -> Element<Msg> {
     let st = m.edge_status.as_ref();
+    let wallet_loading = !m.wallet_loaded && m.wallet_error.is_none();
+    let status_loading = !m.status_checked;
     let egress = match st {
-        Some(s) => s.egress_ip.clone().unwrap_or_else(|| "等待上报".into()),
-        None if m.waiting_service => "正在启动".into(),
-        None => "—".into(),
+        Some(s) => DetailValue::Text(s.egress_ip.clone().unwrap_or_else(|| "等待上报".into())),
+        None if m.waiting_service => DetailValue::Text("正在启动".into()),
+        None if status_loading => DetailValue::Loading,
+        None => DetailValue::Text("—".into()),
     };
     let traffic = match st {
-        Some(s) => format!("{:.1} MiB", s.bytes_relayed as f64 / 1_048_576.0),
-        None => "—".into(),
+        Some(s) => DetailValue::Text(format!("{:.1} MiB", s.bytes_relayed as f64 / 1_048_576.0)),
+        None if status_loading => DetailValue::Loading,
+        None => DetailValue::Text("—".into()),
     };
-    let score = |value: i64| -> String {
+    let score = |value: i64| -> DetailValue {
         if m.wallet_loaded {
-            format!("{} 分", value.max(0))
+            DetailValue::Text(format!("{} 分", value.max(0)))
+        } else if wallet_loading {
+            DetailValue::Loading
         } else {
-            "—".into()
+            DetailValue::Text("—".into())
         }
     };
     let cfg = m.config.as_ref();
@@ -581,10 +662,10 @@ fn details_view(m: &Model) -> Element<Msg> {
         "设备与授权",
         vec![
             detail_row("当前出口", egress),
-            detail_row("设备编号", short_edge),
-            detail_row("账户", owner.to_owned()),
-            detail_row("同意的协议版本", agreement.to_owned()),
-            detail_row("同意的条款版本", terms.to_owned()),
+            detail_row("设备编号", DetailValue::Text(short_edge)),
+            detail_row("账户", DetailValue::Text(owner.to_owned())),
+            detail_row("同意的协议版本", DetailValue::Text(agreement.to_owned())),
+            detail_row("同意的条款版本", DetailValue::Text(terms.to_owned())),
         ],
     ));
     if let Some(supplement) = cfg
@@ -872,17 +953,27 @@ fn dash_bullet(body: &str) -> Element<Msg> {
     icon_bullet(icons::minus::<Msg>(), body, secondary_ink)
 }
 
-fn detail_row(label: &str, value: String) -> Element<Msg> {
-    row()
+fn detail_row(label: &str, value: DetailValue) -> Element<Msg> {
+    let loading = matches!(value, DetailValue::Loading);
+    let value_el = match value {
+        DetailValue::Text(value) => text(value)
+            .size(TextSize::Sm)
+            .weight(Weight::Semibold)
+            .tabular(),
+        DetailValue::Loading => row()
+            .min_h(TEXT_LINE_H)
+            .items_center()
+            .children([skeleton(DETAIL_SKELETON_W, TEXT_SKELETON_H)]),
+    };
+    let row = row()
         .w_full()
         .items_center()
         .justify_between()
         .gap(SP4)
-        .children([
-            secondary_text(label),
-            text(value)
-                .size(TextSize::Sm)
-                .weight(Weight::Semibold)
-                .tabular(),
-        ])
+        .children([secondary_text(label), value_el]);
+    if loading {
+        row.label(format!("{label}：正在读取"))
+    } else {
+        row
+    }
 }

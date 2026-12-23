@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 /// Which page of the control panel is visible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
-    /// Invite code / QR entry and plain-language explanation.
+    /// Invite code / invite-link entry and plain-language explanation.
     Join,
     /// One-page explicit consent (OBS-06 gate, mirrored in the UI).
     Consent,
@@ -13,6 +13,20 @@ pub enum Screen {
     Main,
     /// Wallet & node detail view.
     Details,
+}
+
+impl Screen {
+    /// Stable element id used to key the screen's entrance animation. It must
+    /// differ per screen so switching screens fades the new one in, and stay
+    /// the same within a screen so a data refresh does not replay the fade.
+    pub const fn element_id(self) -> &'static str {
+        match self {
+            Self::Join => "screen-join",
+            Self::Consent => "screen-consent",
+            Self::Main => "screen-main",
+            Self::Details => "screen-details",
+        }
+    }
 }
 
 /// Local view of `~/.meow/edge.json` (never contains keys or tokens except

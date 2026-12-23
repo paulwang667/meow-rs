@@ -288,6 +288,12 @@ fn renders_all_screens_headlessly() {
         light.clone(),
     );
     render_fixture(
+        "meow_edge_gui_consent_loading.png",
+        Model::with_bridge(Arc::new(FakeBridge::default())),
+        &[Msg::InviteInput(INVITE_URL.into()), Msg::GoConsent],
+        light.clone(),
+    );
+    render_fixture(
         "meow_edge_gui_consent.png",
         Model::with_bridge(Arc::new(FakeBridge::default())),
         &[
@@ -329,6 +335,27 @@ fn renders_all_screens_headlessly() {
             model
         },
         &[],
+        light.clone(),
+    );
+    render_fixture(
+        "meow_edge_gui_main_loading_dark.png",
+        {
+            let mut model = Model::with_bridge(Arc::new(FakeBridge::with_joined()));
+            model.dark_mode = true;
+            model.bootstrap();
+            model
+        },
+        &[],
+        dark.clone(),
+    );
+    render_fixture(
+        "meow_edge_gui_details_loading.png",
+        {
+            let mut model = Model::with_bridge(Arc::new(FakeBridge::with_joined()));
+            model.bootstrap();
+            model
+        },
+        &[Msg::GoDetails],
         light.clone(),
     );
     render_fixture_at(
@@ -974,4 +1001,123 @@ fn layout_is_centred_pinned_to_bottom_and_equal_width() {
     let third = h.get(&by::label("今日贡献")).rect.x0;
     // (632 - 2*16) / 3 = 200px cards: third card starts at 456, label at 476.
     assert!((third - 476.0).abs() < 2.0, "min third label x0={third}");
+}
+
+#[test]
+fn loading_uses_skeletons_announces_progress_and_reserves_layout() {
+    let mut model = Model::with_bridge(Arc::new(FakeBridge::with_joined()));
+    model.bootstrap();
+    let mut h = Harness::new(model, Theme::from_accent(150.0, Mode::Light), (860, 700));
+    // Unknown numbers are skeletons, never misleading dashes or zeros, and the
+    // wait is announced once for the whole row.
+    assert_eq!(h.get_all(&by::label("—")).len(), 0);
+    assert!(!has(&h, "0 分"));
+    let live = h.get(&by::label("正在读取积分…"));
+    assert!(live.live, "loading status should be a live region");
+    assert_eq!(h.get_all(&by::label("正在读取积分…")).len(), 1);
+
+    // The skeletons reserve the exact height of the real numbers: when the
+    // first wallet and status responses land, the action row does not move.
+    let before = h.get(&by::role(Semantics::Button).name("查看明细")).rect;
+    h.update(Msg::WalletFetched(sample_wallet()));
+    h.update(Msg::StatusFetched(Some(sample_status())));
+    assert!(has(&h, "86 分"));
+    assert!(has(&h, "运行中 · 正在贡献"));
+    assert!(!has(&h, "正在读取积分…"));
+    let after = h.get(&by::role(Semantics::Button).name("查看明细")).rect;
+    assert!(
+        (after.y0 - before.y0).abs() < 1.0,
+        "content jumped when data arrived: {before:?} -> {after:?}"
+    );
+
+    // Details rows use skeletons too while their values are still unknown.
+    let mut model = Model::with_bridge(Arc::new(FakeBridge::with_joined()));
+    model.bootstrap();
+    let mut h = Harness::new(model, Theme::from_accent(150.0, Mode::Light), (860, 700));
+    h.update(Msg::GoDetails);
+    for label in [
+        "可用积分：正在读取",
+        "累计获得：正在读取",
+        "当前出口：正在读取",
+        "本次转发（服务启动以来）：正在读取",
+    ] {
+        assert!(has(&h, label), "missing loading row: {label}");
+    }
+    h.update(Msg::WalletFetched(sample_wallet()));
+    h.update(Msg::StatusFetched(Some(sample_status())));
+    assert!(!has(&h, "可用积分：正在读取"));
+    assert!(has(&h, "86 分"));
+    assert!(has(&h, "当前出口"));
+    assert!(has(&h, "203.0.113.7"));
+
+    // The consent screen shows a skeleton for the versions it is fetching.
+    let bridge = Arc::new(FakeBridge::default());
+    let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
+    fill_controller(&mut h);
+    h.update(Msg::InviteInput(INVITE.into()));
+    h.update(Msg::GoConsent);
+    assert!(has(&h, "本次同意将记录的版本"));
+    assert!(h.get(&by::label("正在获取当前条款版本…")).live);
+    assert!(!has(&h, "贡献者协议"));
+    assert!(h.run_effects() > 0);
+    assert!(!has(&h, "正在获取当前条款版本…"));
+    assert!(has(&h, "residential-edge-v1"));
+}
+
+/// Whether two captured frames differ beyond the renderer's ±1-LSB wobble.
+fn frames_differ(a: &[u8], b: &[u8]) -> bool {
+    assert_eq!(a.len(), b.len(), "frame sizes");
+    a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 4).count() > 100
+}
+
+/// Whether two captured frames agree within the renderer's ±1-LSB wobble.
+fn frames_match(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= 2)
+}
+
+#[test]
+fn screen_changes_fade_and_rise_under_real_motion() {
+    let theme = Theme::from_accent(150.0, Mode::Light);
+    let mut h = Harness::new(joined_model(false), theme.clone(), (860, 700));
+    h.set_reduced_motion(false);
+    // Let the initial screen's own entrance settle before changing screens.
+    h.pump(400.0);
+
+    h.update(Msg::GoDetails);
+    let frames = h.film(4, 80);
+    assert!(
+        frames_differ(frames[0].as_raw(), frames[3].as_raw()),
+        "the new screen should fade in rather than appear fully opaque"
+    );
+    assert!(
+        frames_differ(frames[0].as_raw(), frames[1].as_raw()),
+        "the second frame is already partway through the entrance"
+    );
+    // The 200ms entrance has settled by 240ms; waiting longer changes nothing.
+    h.pump(200.0);
+    let after = h.render();
+    assert!(
+        frames_match(frames[3].as_raw(), after.as_raw()),
+        "the entrance should have finished by 240ms"
+    );
+
+    // A data update inside the same screen keeps its id: no replayed fade.
+    h.update(Msg::WalletFetched(sample_wallet()));
+    let frames = h.film(2, 40);
+    assert!(frames_match(frames[0].as_raw(), frames[1].as_raw()));
+
+    // Returning to a previously visited screen replays the entrance too.
+    h.update(Msg::GoMain);
+    let frames = h.film(2, 60);
+    assert!(
+        frames_differ(frames[0].as_raw(), frames[1].as_raw()),
+        "re-entering Main should animate again"
+    );
+
+    // Under reduced motion (the headless default) the switch snaps instantly.
+    let mut h = Harness::new(joined_model(false), theme, (860, 700));
+    h.update(Msg::GoDetails);
+    let frames = h.film(3, 80);
+    assert!(frames_match(frames[0].as_raw(), frames[1].as_raw()));
+    assert!(frames_match(frames[1].as_raw(), frames[2].as_raw()));
 }

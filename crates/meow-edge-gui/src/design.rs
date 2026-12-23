@@ -32,6 +32,27 @@ pub const DIALOG_RADIUS: f32 = 20.0;
 pub const NUMBER_PX: f32 = TextSize::Xl3.px();
 /// Unit suffix next to a headline metric.
 pub const UNIT_PX: f32 = TextSize::Sm.px();
+/// Line box height of a headline metric (measured from the 39px rich text
+/// at the theme's line height): skeletons reserve exactly this height so the
+/// cards do not shift when the numbers arrive.
+pub const METRIC_LINE_H: f32 = 59.0;
+/// Skeleton bar standing in for a metric number.
+pub const METRIC_SKELETON_W: f32 = 68.0;
+pub const METRIC_SKELETON_H: f32 = 30.0;
+
+/// Line box height of one line of small (14px) copy.
+pub const TEXT_LINE_H: f32 = 21.0;
+/// Skeleton bar height inside a body/small line box.
+pub const TEXT_SKELETON_H: f32 = 12.0;
+/// Width of the placeholder line standing in for the wallet note.
+pub const NOTE_SKELETON_W: f32 = 460.0;
+/// Width of a value placeholder in a details row.
+pub const DETAIL_SKELETON_W: f32 = 64.0;
+/// Width of the placeholder for the fetched agreement/terms versions.
+pub const TERMS_SKELETON_W: f32 = 260.0;
+
+/// Short upward drift paired with the fade when a screen first appears.
+pub const PAGE_ENTER_RISE: f32 = 4.0;
 
 /// Secondary ink: the muted ramp step falls below APCA floors in dark mode
 /// and barely clears them in light mode, so dark mode uses the body ink and
