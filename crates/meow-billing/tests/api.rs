@@ -7,17 +7,18 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use http_body_util::BodyExt;
 use meow_billing::api::{
-    billing_ingest_router, billing_router, AuditSnapshot, AuditSource, BillingApiState,
-    BillingAudit, BillingAuditRecord, BillingAuth, BillingEdgeAuthenticity, BillingEdgeOwnership,
-    BillingIngestAuth, BillingIngestState, BillingPricingControl, BillingPrincipal,
-    BillingRiskControl, BillingRole, BillingRuntimeMetrics, EdgeOwnerError, EdgeOwnershipChange,
-    EdgeOwnershipView, PricingControlError, RiskControlError, StaticAuditSource,
+    billing_ingest_router, billing_join_router, billing_router, AuditSnapshot, AuditSource,
+    BillingApiState, BillingAudit, BillingAuditRecord, BillingAuth, BillingEdgeAuthenticity,
+    BillingEdgeOwnership, BillingIngestAuth, BillingIngestState, BillingPricingControl,
+    BillingPrincipal, BillingRiskControl, BillingRole, BillingRuntimeMetrics, EdgeOwnerError,
+    EdgeOwnershipChange, EdgeOwnershipView, PricingControlError, RiskControlError,
+    StaticAuditSource,
 };
 use meow_billing::{
     consumer_account, provider_account, AccountStatus, AuthenticityPolicy, EdgeAuthenticityStore,
-    IdentityError, IdentityGraph, IdentityLink, Ledger, MemoryLedger, NetworkDirectory,
-    NetworkEntry, NetworkKind, NewRateCard, PricingSnapshot, ProviderQuality, RateCard, RateTable,
-    RiskPolicy, MIB,
+    IdentityError, IdentityGraph, IdentityLink, InviteStore, Ledger, MemoryInviteStore,
+    MemoryLedger, NetworkDirectory, NetworkEntry, NetworkKind, NewRateCard, PricingSnapshot,
+    ProviderQuality, RateCard, RateTable, RiskPolicy, MIB,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -338,6 +339,7 @@ struct Fixture {
     risk: Arc<TestRiskControl>,
     ownership: Arc<TestOwnership>,
     authenticity: Arc<EdgeAuthenticityStore>,
+    invites: Arc<MemoryInviteStore>,
 }
 
 fn fixture(source: Arc<dyn AuditSource>) -> Fixture {
@@ -385,6 +387,7 @@ fn fixture_with(
     let audit = Arc::new(TestAudit::default());
     let risk = Arc::new(TestRiskControl::default());
     let pricing = Arc::new(TestPricingControl::new(rates));
+    let invites = Arc::new(MemoryInviteStore::new());
     let state = BillingApiState {
         ledger: Arc::clone(&ledger),
         auth: Arc::new(TestAuth),
@@ -394,9 +397,11 @@ fn fixture_with(
         risk: Arc::clone(&risk) as Arc<dyn BillingRiskControl>,
         pricing: Arc::clone(&pricing) as Arc<dyn BillingPricingControl>,
         authenticity: Arc::clone(&authenticity) as Arc<dyn BillingEdgeAuthenticity>,
+        invites: Arc::clone(&invites) as Arc<dyn InviteStore>,
     };
     Fixture {
-        router: billing_router(state),
+        router: billing_router(state.clone()).merge(billing_join_router(state)),
+        invites,
         audit,
         ledger,
         risk,
@@ -1291,6 +1296,7 @@ async fn ingest_risk_rejections_are_429_and_pending_credit_is_visible() {
         risk: Arc::clone(&risk) as Arc<dyn BillingRiskControl>,
         pricing: Arc::clone(&pricing) as Arc<dyn BillingPricingControl>,
         authenticity: Arc::clone(&authenticity) as Arc<dyn BillingEdgeAuthenticity>,
+        invites: Arc::new(MemoryInviteStore::new()),
     };
     let ingest = billing_ingest_router(BillingIngestState {
         ledger: Arc::clone(&ledger),
@@ -2296,6 +2302,7 @@ async fn prometheus_exposes_maturity_and_ingest_failure_metrics() {
         authenticity: Arc::new(EdgeAuthenticityStore::permissive(Arc::new(
             NetworkDirectory::default(),
         ))) as Arc<dyn BillingEdgeAuthenticity>,
+        invites: Arc::new(MemoryInviteStore::new()),
     };
     let api = billing_router(state);
     let (status, _, text) = call(
@@ -2324,4 +2331,243 @@ async fn prometheus_exposes_maturity_and_ingest_failure_metrics() {
     )
     .await;
     assert!(!report_text.contains("meow_billing_ingest_requests"));
+}
+
+#[tokio::test]
+async fn onboarding_invite_issue_join_and_revoke_flow() {
+    let f = fixture(Arc::new(StaticAuditSource::default()));
+    let edge = "c".repeat(64);
+    let new_invite = json!({
+        "owner_id": "owner-new",
+        "subject_id": "subject-new",
+        "credential_hash": "cred_abcdef99",
+        "bootstrap": {
+            "gateway_id": "d".repeat(64),
+            "relay_urls": ["https://relay.example.com"],
+            "consent_text": "Share residential bandwidth for in-platform points"
+        },
+        "ttl_secs": 3600,
+        "max_uses": 1
+    });
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/invites",
+        None,
+        Some(new_invite.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/invites",
+        Some("viewer-token"),
+        Some(new_invite.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, issued, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/invites",
+        Some("admin-token"),
+        Some(new_invite),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let code = issued["invite_code"].as_str().unwrap().to_owned();
+    let code_hash = issued["code_hash"].as_str().unwrap().to_owned();
+    assert!(code.starts_with("inv-") && code.len() == 40);
+    assert_eq!(code_hash.len(), 64);
+
+    let (status, listed, listed_text) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/invites",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["invites"].as_array().unwrap().len(), 1);
+    assert!(!listed_text.contains(&code));
+
+    let join_body = json!({
+        "invite_code": code,
+        "endpoint_id": edge,
+        "egress_ip": "203.0.113.10",
+        "owner_consent": "self-owned",
+        "accepts_tos": true
+    });
+    let (status, joined, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/join",
+        None,
+        Some(join_body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(joined["edge_id"], edge);
+    assert_eq!(joined["owner_id"], "owner-new");
+    assert_eq!(joined["subject_id"], "subject-new");
+    assert_eq!(joined["agreement_version"], "residential-edge-v1");
+    assert_eq!(joined["terms_version"], "residential-use-v1");
+    assert_eq!(joined["bootstrap"]["gateway_id"], "d".repeat(64));
+    assert_eq!(joined["edge"]["egress_ip"], "203.0.113.0/24");
+    assert_eq!(joined["already_joined"], false);
+
+    {
+        let audit = f.audit.0.lock().unwrap();
+        let join_record = audit
+            .iter()
+            .find(|r| r.action == "billing.edge.join")
+            .unwrap()
+            .clone();
+        assert_eq!(join_record.result, "ok");
+        let audit_text = format!("{join_record:?}");
+        assert!(!audit_text.contains(&code));
+        assert!(!audit_text.contains("203.0.113.10"));
+    }
+    assert_eq!(f.invites.list().len(), 1);
+
+    let (status, owner, _) = call(
+        &f.router,
+        "GET",
+        &format!("/api/v1/billing/edges/{edge}"),
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(owner["edge"]["owner_id"], "owner-new");
+
+    let (status, identities, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/risk/identities",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let links = identities["links"].as_array().unwrap();
+    for (kind, value) in [
+        ("owner", "owner-new"),
+        ("edge", edge.as_str()),
+        ("credential", "cred_abcdef99"),
+    ] {
+        assert!(links
+            .iter()
+            .any(|l| l["kind"] == kind && l["value"] == value && l["subject_id"] == "subject-new"));
+    }
+
+    let (status, compliance, _) = call(
+        &f.router,
+        "GET",
+        &format!("/api/v1/billing/compliance/edges/{edge}"),
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(compliance["terms"]["version"], "residential-use-v1");
+
+    let (status, repeated, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/join",
+        None,
+        Some(join_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(repeated["already_joined"], true);
+
+    let (status, exhausted, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/join",
+        None,
+        Some(json!({
+            "invite_code": code,
+            "endpoint_id": "e".repeat(64),
+            "owner_consent": "self-owned",
+            "accepts_tos": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(exhausted["error"], "invite_exhausted");
+
+    let (status, revoke, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/invites",
+        Some("admin-token"),
+        Some(json!({
+            "owner_id": "owner-revoke",
+            "subject_id": "subject-revoke",
+            "bootstrap": { "gateway_id": "f".repeat(64) },
+            "max_uses": 3
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(f.invites.list().len(), 2);
+    let revoke_code = revoke["invite_code"].as_str().unwrap().to_owned();
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        &format!("/api/v1/billing/invites/{code_hash}/revoke"),
+        Some("viewer-token"),
+        Some(json!({"reason": "test"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        &format!(
+            "/api/v1/billing/invites/{}/revoke",
+            revoke["code_hash"].as_str().unwrap()
+        ),
+        Some("admin-token"),
+        Some(json!({"reason": "user cancelled"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, revoked, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/join",
+        None,
+        Some(json!({
+            "invite_code": revoke_code,
+            "endpoint_id": "1".repeat(64),
+            "owner_consent": "self-owned",
+            "accepts_tos": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(revoked["error"], "invite_revoked");
+
+    let (status, bad, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/join",
+        None,
+        Some(json!({
+            "invite_code": "inv-not-a-valid-code",
+            "endpoint_id": edge,
+            "owner_consent": "self-owned",
+            "accepts_tos": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad["error"], "invalid_invite_request");
 }

@@ -26,6 +26,10 @@ use crate::authenticity::{
 };
 use crate::ledger::Ledger;
 use crate::model::{BillingError, BillingEvent};
+use crate::onboarding::{
+    complete_join, invite_audit_diff, issue_invite, revoke_invite, InviteError, InviteStore,
+    JoinRequest, NewInvite,
+};
 use crate::pricing::{BILLABLE_OUTCOME, MIN_BILLABLE_BYTES};
 use crate::rates::{NewRateCard, PricingError, PricingSnapshot, ProviderQuality, RateCard};
 use crate::report::{parse_utc_date, DailyReport};
@@ -432,6 +436,7 @@ pub struct BillingApiState {
     pub risk: Arc<dyn BillingRiskControl>,
     pub pricing: Arc<dyn BillingPricingControl>,
     pub authenticity: Arc<dyn BillingEdgeAuthenticity>,
+    pub invites: Arc<dyn InviteStore>,
 }
 
 #[derive(Debug)]
@@ -1924,11 +1929,145 @@ pub fn billing_router(state: BillingApiState) -> Router {
             "/api/v1/billing/compliance/edges/{edge_id}/review",
             post(post_compliance_review),
         )
+        .route(
+            "/api/v1/billing/invites",
+            get(get_invites).post(post_invite_issue),
+        )
+        .route(
+            "/api/v1/billing/invites/{code_hash}/revoke",
+            post(post_invite_revoke),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
         ))
         .with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// P3: public one-step onboarding. The invite code is the sole credential for
+// /join; no RBAC Bearer token and no gateway ingest token are required.
+// ---------------------------------------------------------------------------
+
+fn invite_error(err: &InviteError) -> ApiError {
+    let status = match err.status() {
+        400 => StatusCode::BAD_REQUEST,
+        404 => StatusCode::NOT_FOUND,
+        409 => StatusCode::CONFLICT,
+        410 => StatusCode::GONE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    ApiError(status, err.code())
+}
+
+/// `POST /api/v1/billing/join` — complete edge onboarding from a one-time
+/// invite code. Plaintext codes never appear in audit diffs or logs.
+async fn post_join(
+    State(state): State<BillingApiState>,
+    Json(body): Json<JoinRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let result = complete_join(
+        state.invites.as_ref(),
+        state.ownership.as_ref(),
+        state.risk.as_ref(),
+        state.authenticity.as_ref(),
+        state.audit.as_ref(),
+        &body,
+        now_ms(),
+    );
+    match result {
+        Ok(response) => Ok(Json(serde_json::to_value(response).unwrap_or_default())),
+        Err(err) => {
+            audit_to(
+                &state.audit,
+                "edge-join",
+                "billing.edge.join",
+                &body.endpoint_id,
+                err.code(),
+                Some(invite_audit_diff(&err)),
+            );
+            Err(invite_error(&err))
+        }
+    }
+}
+
+/// Public join router, merged without the RBAC Bearer middleware.
+pub fn billing_join_router(state: BillingApiState) -> Router {
+    Router::new()
+        .route("/api/v1/billing/join", post(post_join))
+        .with_state(state)
+}
+
+/// `POST /api/v1/billing/invites` — admin issues a one-time invite code.
+async fn post_invite_issue(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Json(body): Json<NewInvite>,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Admin)?;
+    let (code, invite) = issue_invite(state.invites.as_ref(), body, &actor.id, now_ms())
+        .map_err(|err| ApiError(StatusCode::BAD_REQUEST, err.code()))?;
+    audit_to(
+        &state.audit,
+        &actor.id,
+        "billing.invite.issue",
+        &invite.code_hash,
+        "ok",
+        Some(json!({
+            "owner_id": invite.owner_id,
+            "subject_id": invite.subject_id,
+            "expires_ts_ms": invite.expires_ts_ms,
+            "max_uses": invite.max_uses,
+            "gateway_id": invite.bootstrap.gateway_id,
+        })),
+    );
+    Ok(Json(json!({
+        "invite_code": code,
+        "code_hash": invite.code_hash,
+        "invite": invite,
+    })))
+}
+
+/// `GET /api/v1/billing/invites` — viewer lists redacted invites (hash only).
+async fn get_invites(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Viewer)?;
+    Ok(Json(json!({ "invites": state.invites.list() })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeInviteRequest {
+    reason: String,
+}
+
+/// `POST /api/v1/billing/invites/{code_hash}/revoke` — admin revokes an invite.
+async fn post_invite_revoke(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(code_hash): Path<String>,
+    Json(body): Json<RevokeInviteRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Admin)?;
+    let invite = revoke_invite(
+        state.invites.as_ref(),
+        &code_hash,
+        &body.reason,
+        &actor.id,
+        now_ms(),
+    )
+    .map_err(|err| invite_error(&err))?;
+    audit_to(
+        &state.audit,
+        &actor.id,
+        "billing.invite.revoke",
+        &code_hash,
+        "ok",
+        Some(json!({ "reason": body.reason, "uses": invite.uses })),
+    );
+    Ok(Json(json!({ "invite": invite })))
 }
 
 // ---------------------------------------------------------------------------
@@ -1945,6 +2084,10 @@ pub fn billing_router(state: BillingApiState) -> Router {
 /// accounts, reconcile, adjust or scrape metrics.
 pub trait BillingIngestAuth: Send + Sync {
     fn authenticate(&self, token: &str) -> bool;
+    /// P3: per-edge token scoped to `POST .../ingest/edges/{edge_id}/egress`.
+    fn authorize_egress_report(&self, _token: &str, _edge_id: &str) -> bool {
+        false
+    }
 }
 
 /// Shared state for the ingest router.
@@ -2022,9 +2165,26 @@ async fn ingest_auth_middleware(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim);
-    match token {
-        Some(token) if !token.is_empty() && state.auth.authenticate(token) => next.run(req).await,
-        _ => ApiError(StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+    let authorized = match token {
+        Some(token) if !token.is_empty() => {
+            state.auth.authenticate(token)
+                || req
+                    .uri()
+                    .path()
+                    .strip_prefix("/api/v1/billing/ingest/edges/")
+                    .and_then(|rest| rest.strip_suffix("/egress"))
+                    .is_some_and(|edge_id| {
+                        !edge_id.is_empty()
+                            && !edge_id.contains('/')
+                            && state.auth.authorize_egress_report(token, edge_id)
+                    })
+        }
+        _ => false,
+    };
+    if authorized {
+        next.run(req).await
+    } else {
+        ApiError(StatusCode::UNAUTHORIZED, "unauthorized").into_response()
     }
 }
 
