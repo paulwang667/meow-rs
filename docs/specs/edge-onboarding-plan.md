@@ -19,8 +19,8 @@ P2 已把计费、归属授权、风控、定价、合规与运营报表补齐�
 | 步骤 | 用户动作 | 系统自动完成 |
 |---|---|---|
 | 1. 安装 | 双击 Windows `.exe` / macOS `.dmg` / Linux `.deb`，下一步到完成；免管理员权限 | 安装用户级后台服务与原生 GUI 控制面板（fenestra，无 WebView） |
-| 2. 入网 | 扫描平台二维码（或输入 6 位/完整邀请码），阅读一页大白话用途与隐私说明，点一次「同意并开启」 | 凭一次性邀请码换取 bootstrap 配置；生成/保存 32 字节密钥；自动完成 owner 绑定、版本化条款接受、身份图谱主体绑定、出口 IP 首次上报与合规分类、网关准入登记 |
-| 3. 使用 | 打开控制面板查看「运行中 / 今日贡献 / 累计积分 / 明日可用」，随时暂停或「退出并撤销授权」；**关闭窗口不影响后台服务继续运行** | 自动优选 relay（`wss` 回退、自建优先）、断线自愈、出口 IP 周期上报、后台常驻与自动更新 |
+| 2. 入网 | 粘贴邀请码或完整邀请链接（也可手动输入），阅读一页大白话用途与隐私说明与本次将记录的协议/条款版本，点一次「同意并开启」 | 凭一次性邀请码换取 bootstrap 配置；生成/保存 32 字节密钥；自动完成 owner 绑定、版本化条款接受、身份图谱主体绑定、出口 IP 首次上报与合规分类、网关准入登记 |
+| 3. 使用 | 打开控制面板查看「运行状态 / 可用积分 / 明日可用 / 今日贡献」，随时暂停或「退出并撤销授权」；**关闭窗口不影响后台服务继续运行** | 自动优选 relay（`wss` 回退、自建优先）、断线自愈、出口 IP 周期上报、后台常驻与自动更新 |
 
 用户看到的世界只有：状态（运行中 / 暂停 / 异常一句人话）、三个数字、暂停/明细/退出三个操作，以及一行隐私说明「不访问你的局域网，不记录浏览内容，积分仅站内闭环」。异常（机房 IP、重复出口、条款升级）给人话提示与一键申诉入口，不暴露错误码。
 
@@ -58,7 +58,7 @@ P2 已把计费、归属授权、风控、定价、合规与运营报表补齐�
 
 ### 3.4 冻结期与钱包展示
 
-新账户/新 edge 的贡献积分默认进入 `pending`（默认 24h），`available = balance - hold - pending`；因此刚贡献的积分不能立刻消费。界面需区分「累计积分」「明日可用（待解冻）」「冻结中/预扣中」，让用户理解这是风控设计而非余额故障。自交易在界面上提示「自己的节点不产生积分」，不报错、不升级告警。
+新账户/新 edge 的贡献积分默认进入 `pending`（默认 24h），`available = balance - hold - pending`；因此刚贡献的积分不能立刻消费。界面主卡片按「可用积分 / 明日可用（冻结中）/ 今日贡献」排序，并在下方注明「可用 + 冻结中（+ 暂扣中）= 账户余额；累计获得 T」与明细页口径，让用户理解这是风控设计而非余额故障。自交易在界面上提示「自己的节点不产生积分」，不报错、不升级告警。
 
 ### 3.5 统一钱包视图与消费侧入口（后续阶段）
 
@@ -88,7 +88,7 @@ P2 已把计费、归属授权、风控、定价、合规与运营报表补齐�
 
 ### 阶段 2：桌面 GUI MVP（用户零命令行）— 已完成（2026-12-23）
 
-GUI 采用 **fenestra**（`/Volumes/ext-data/projects/fenestra`）纯 Rust 原生框架：winit + wgpu + vello + parley + taffy，无 WebView、无 HTML/CSS、无 Node 运行时。已实现邀请码/二维码入网页、一页条款确认、主窗口（状态/贡献/积分/明日可用/贡献开关/明细/退出并撤销授权）、深浅主题与后台服务桥接；`meow-edge-gui` 可直接编译运行于 Windows/macOS/Linux（三平台安装包与自动更新签名留待发布工程）。用户不再接触终端；后台常驻由阶段 1 的用户级服务负责（见 §2 解耦说明与 §7）。
+GUI 采用 **fenestra**（`/Volumes/ext-data/projects/fenestra`）纯 Rust 原生框架：winit + wgpu + vello + parley + taffy，无 WebView、无 HTML/CSS、无 Node 运行时。已实现邀请码/邀请链接入网页、一页条款说明与实时版本确认、主窗口（运行状态/可用积分/明日可用/今日贡献/贡献开关/明细/退出并撤销授权）、深浅主题持久化与后台服务桥接；`meow-edge-gui` 可直接编译运行于 Windows/macOS/Linux（三平台安装包与自动更新签名留待发布工程）。用户不再接触终端；后台常驻由阶段 1 的用户级服务负责（见 §2 解耦说明与 §7）。
 
 ### 阶段 3：运营完善
 
@@ -114,17 +114,18 @@ GUI 采用 **fenestra**（`/Volumes/ext-data/projects/fenestra`）纯 Rust 原�
 框架选型：**fenestra 0.41.0**（MIT OR Apache-2.0，rust-version 1.88，edition 2024，`/Volumes/ext-data/projects/fenestra`）。以 `fenestra` facade crate 为单一入口（`pub use fenestra_core::*`、`fenestra_kit`、`fenestra_shell::WindowOptions`），本地联调可通过 `[patch.crates-io] fenestra = { path = "/Volumes/ext-data/projects/fenestra/fenestra" }` 指向该 checkout，发布构建使用 crates.io `fenestra = "0.41"`。
 
 - **工程结构**：新增 `crates/meow-edge-gui`（`meow-edge-gui` 二进制，或由 `meow-app` 的 `gui` feature 拉起），只依赖 `fenestra`、`meow-iroh::onboarding` 与轻量 HTTP 客户端；不引入 Tauri/WebView/Node。
-- **应用模型**：Elm 式 `App` trait（`update`/`view`，`update_with -> Cmd<Msg>`、`init_cmd`、`subscriptions`、`windows`）。`Cmd::task` 在后台线程调用 `meow iroh-join`、读取 `~/.meow/edge.json` 与查询本地回环状态接口并通过 `Proxy<Msg>` 回传；`Sub::every` 周期轮询状态（运行中/暂停/异常、今日贡献、累计积分、明日可用）；`App::windows` 管理主窗口与明细/申诉次级窗口。主题由 `Theme` 从单一强调色生成，深浅色切换一次完成。
-- **控件映射**：`otp_input`（6 位邀请码）、`qrcode` 生成像素后经 `image_rgba8`/`image_from_data` 绘制扫码入网二维码、`stat_card`/`status`/`badge_dot` 呈现状态与三个数字、`switch`/`button`/`card`/`toast`/`data_table` 承载暂停/明细/退出并撤销授权，`WindowOptions::icon` 设置 RGBA8 窗口图标；`fenestra/1` JSON 描述格式可用于快速迭代页面草图（`fenestra render` / `fenestra preview`）。
+- **应用模型**：Elm 式 `App` trait（`update`/`view`，`update_with -> Cmd<Msg>`、`init_cmd`、`subscriptions`、`windows`）。`Cmd::task` 在后台线程调用 `meow iroh-join`、读取 `~/.meow/edge.json` 与查询本地回环状态接口并通过 `Proxy<Msg>` 回传；`Sub::every` 3s 周期轮询状态（运行中/暂停/异常、今日贡献、明日可用、可用积分）与钱包汇总；主窗口与明细页作为同一窗口内的 `Screen` 切换。主题由 `Theme` 从单一强调色生成，深浅色切换一次完成并持久化到 `~/.meow/gui-prefs.json`（0600）。
+- **控件映射**：`text_input`（邀请码或完整邀请链接，配「粘贴」「清空」按钮，平台地址默认折叠在「修改」后）、`switch`（贡献开关）、自绘等宽指标卡（可用积分/明日可用/今日贡献，`card` 容器 + `accent_text` 主数字）、`button`（Primary/Secondary/Ghost/Danger，主操作与强确认用 `ControlSize::Lg`）、`hyperlink`（打开平台条款网页）、`modal`（退出并撤销授权二次确认）、`scroll_y`（小窗口滚动容错）、`badge_dot`/状态行与 live 横幅承载运行状态和就近错误提示，`WindowOptions::icon` 设置 RGBA8 窗口图标；`fenestra/1` JSON 描述格式可用于快速迭代页面草图（`fenestra render` / `fenestra preview`）。
 - **服务解耦与平台边界**：常驻由阶段 1 用户级服务（systemd user / launchd / Windows 计划任务）独立承担，GUI 关闭不影响服务；GUI 只经 `127.0.0.1` 带令牌接口读写状态，不直接持有 edge 密钥。fenestra 的 `App::menu()` 仅 macOS 通过 muda 附着、托盘图标处于 deferred 状态，故阶段 2 不依赖托盘或原生菜单栏；若后续产品确需托盘，可作为独立 `tray-icon` 增强叠加，不改 GUI 的 `App` 状态机。
 - **验证能力**：利用 `fenestra-shell` 的无头渲染（`render_element`/`render_app`、`Harness` + `SyntheticEvent`、`by::role(..).name(..)` 语义查询与无障碍树断言）在 CI 无显示器的环境下验证入网页、条款页、主窗口与交互消息，并做 golden PNG 比对；中文/CJK 字形与完整玻璃效果需在真实窗口确认（无头路径仅嵌入拉丁字体、固定 reduced motion）。
 
 ### 阶段 2 落地记录（2026-12-23）
 
 - 依赖：按确认采用本地 path 依赖 `fenestra = { path = "/Volumes/ext-data/projects/fenestra/fenestra" }`（0.41.0）；UI 代码模式参考 `/Volumes/ext-data/projects/wechat-ui/native`（`Model`/`Msg`/`App`、自绘顶栏与 `Harness` 无头验证）。
-- `crates/meow-edge-gui`（新）：`types.rs`（`Screen`/`LocalConfig`/`WalletInfo`）、`bridge.rs`（`Bridge` trait 与 `RealBridge`：读写 `~/.meow/edge.json`、调用 join/钱包/自助撤销 API、发本地控制命令）、`qr.rs`（`qrcode` → `image_rgba8`）、`views.rs`（入网/条款/主窗口/明细、全中文人话文案、隐私一行说明）、`ui.rs`（`Cmd::task` 异步桥接、`Sub::every` 3s 刷新、人话错误映射、错误分区持久化、busy 防重复、邀请链接自动回填平台地址与归一化）、`tests/shell.rs`（`Harness` 驱动的四页/深色/错误态 PNG + 语义断言、布局与完整流程）。
+- `crates/meow-edge-gui`（新）：`types.rs`（`Screen`/`LocalConfig`/`WalletInfo`/`JoinTerms`）、`bridge.rs`（`Bridge` trait 与 `RealBridge`：读写 `~/.meow/edge.json` 与 `~/.meow/gui-prefs.json`、调用 join/join terms/钱包/自助撤销 API、发本地控制命令、读取系统剪贴板、打开外部链接）、`clipboard.rs`（跨平台剪贴板文本读取，不记录内容）、`prefs.rs`（主题偏好 0600 原子写入）、`views.rs`（入网/条款/主窗口/明细、全中文人话文案、隐私一行说明、等宽指标卡与可用/冻结/余额说明）、`ui.rs`（`Cmd::task` 异步桥接、`Sub::every` 3s 刷新、人话错误映射、错误分区持久化、busy 防重复、邀请链接自动回填平台地址与归一化、主题切换持久化）、`tests/shell.rs`（`Harness` 驱动的 14 项测试与 12 张无头 PNG：四页、深色、错误态、加载态、最小窗口 680×480、退出确认弹窗，含语义、布局与完整流程断言）。
 - `meow-iroh::control`（新）：无监听端口的本地 0700 目录/0600 文件 IPC（`edge-status.json` / `edge-command.json`），专用 OS 线程 1s 轮询 `pause`/`resume`/`stop`，`edge::run` 集成暂停拒流、`wait_stop` 优雅停机与转发字节统计；`meow app` 新增 `iroh-edge-control <status|pause|resume|stop>`。
 - 只读钱包令牌：`JoinResponse.wallet_token`（`wlt-<36 hex>`，仅存 SHA-256、每次 join 轮换）；公开路由 `GET /api/v1/billing/wallet/summary` 与 `POST /api/v1/billing/wallet/revoke` 仅凭该 token 访问本人 `provider:<owner>` 汇总与撤销本人 edge 授权，无需 admin token；`EdgeConfigFile` 增 `wallet_token`（旧文件默认空）。
 - 阶段 2 交互加固（2026-12-23）：`meow-iroh::service` 承载用户级 edge 服务安装/卸载（CLI 与 GUI 共用），GUI 入网后自动安装并启动服务、失败不误报入网失败并可「启动服务」重试；`RealBridge` 对完整邀请链接忽略表单平台地址避免误判不匹配，暂停/恢复命令等待状态快照确认；「退出并撤销授权」改为确认弹窗（`modal`）并卸载服务；各页面错误按来源分区持久化（钱包失败仅由钱包成功清除），所有提示/错误使用 live 语义并就近内联；内容列居中限宽 720px、三张统计卡片等宽铺满、页脚贴底、输入框铺满左列并具可访问名称。GUI 经 `MEOW_EDGE_BIN`、同目录 `meow` 或 `PATH` 定位后台服务程序。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `meow-billing`/`meow-iroh`/`meow-edge-gui`/`meow-controller`/`meow-app` 测试全部通过。无头 PNG 已确认布局与数值卡片；测试用系统字体可渲染中文，真实窗口仍需确认中文字形与玻璃效果。
-- 未包含：三平台安装包（`.exe`/`.dmg`/`.deb`）、自动更新签名与托盘图标（fenestra tray 仍为 deferred，常驻由用户级服务承担）。
+- 阶段 2 批次 B 与视觉加固（2026-12-23）：新增公开 `GET /api/v1/billing/join/terms` 返回当前协议/条款版本，同意页实时展示「本次同意将记录的版本」并在查询失败时给出提示；主界面卡片改为「可用积分（主）/ 明日可用（冻结中）/ 今日贡献」，累计获得与账户余额解释移到说明行与明细页；邀请码输入框全宽并配「粘贴」「清空」，平台地址默认折叠；查看明细/退出并撤销授权降权为描边/幽灵按钮（危险实底仅保留在退出确认弹窗，确认按钮用 Lg）；主按钮/同意按钮加宽到 Lg 并把主题强调色推到 `accents.step(10)`、加深 hover/active，次级文案与横幅统一使用 Medium 字重以满足 APCA/WCAG 对比度；移除二维码控件与 `qrcode` 依赖，隐私提示固定页脚、成功/错误提示全部就近内联并带 live 语义；明细页压缩间距使默认 860×700 窗口无需滚动即可看全；无头快照补充加载态、最小窗口与深色明细。
+- 未包含：三平台安装包（`.exe`/`.dmg`/`.deb`）、自动更新签名与托盘图标（fenestra tray 仍为 deferred，常驻由用户级服务承担）；真实窗口的中文字形/玻璃效果、系统剪贴板工具与外部浏览器打开未实机验证；顶栏保留手动「刷新」按钮，未显示相对更新时间。
