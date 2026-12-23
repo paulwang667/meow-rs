@@ -2721,3 +2721,33 @@ async fn wallet_summary_and_self_revoke_are_scoped_to_owner() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn join_terms_are_public_and_report_the_current_versions() {
+    let f = fixture(Arc::new(StaticAuditSource::default()));
+    let (status, terms, raw) =
+        call(&f.router, "GET", "/api/v1/billing/join/terms", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(terms["agreement_version"], "residential-edge-v1");
+    assert_eq!(terms["terms_version"], "residential-use-v1");
+    assert!(!raw.contains("token"));
+
+    // The reported terms version follows the live compliance policy, so the
+    // consent screen cannot show a stale compile-time label.
+    let (status, _, _) = call(
+        &f.router,
+        "PUT",
+        "/api/v1/billing/compliance/policy",
+        Some("admin-token"),
+        Some(json!({
+            "require_verification": false,
+            "terms_version": "residential-use-v2",
+            "blocked_domains": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, terms, _) = call(&f.router, "GET", "/api/v1/billing/join/terms", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(terms["terms_version"], "residential-use-v2");
+}

@@ -28,7 +28,8 @@ use crate::ledger::Ledger;
 use crate::model::{BillingError, BillingEvent, EntryKind};
 use crate::onboarding::{
     complete_join, hash_invite_code, invite_audit_diff, issue_invite, revoke_invite, InviteError,
-    InviteStore, JoinRequest, NewInvite, WalletScope, WALLET_TOKEN_PREFIX,
+    InviteStore, JoinRequest, NewInvite, WalletScope, CURRENT_EDGE_AGREEMENT_VERSION,
+    WALLET_TOKEN_PREFIX,
 };
 use crate::pricing::{BILLABLE_OUTCOME, MIN_BILLABLE_BYTES};
 use crate::rates::{NewRateCard, PricingError, PricingSnapshot, ProviderQuality, RateCard};
@@ -1991,10 +1992,28 @@ async fn post_join(
     }
 }
 
+/// Public read-only view of the consent versions a join would record. The
+/// desktop consent screen fetches this before the user clicks agree, so the
+/// version shown to the user is the real one the server will store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JoinTerms {
+    pub agreement_version: String,
+    pub terms_version: String,
+}
+
+/// `GET /api/v1/billing/join/terms` — current agreement and terms versions.
+async fn get_join_terms(State(state): State<BillingApiState>) -> Json<JoinTerms> {
+    Json(JoinTerms {
+        agreement_version: CURRENT_EDGE_AGREEMENT_VERSION.to_owned(),
+        terms_version: state.authenticity.policy().terms_version,
+    })
+}
+
 /// Public join router, merged without the RBAC Bearer middleware.
 pub fn billing_join_router(state: BillingApiState) -> Router {
     Router::new()
         .route("/api/v1/billing/join", post(post_join))
+        .route("/api/v1/billing/join/terms", get(get_join_terms))
         .route("/api/v1/billing/wallet/summary", get(get_wallet_summary))
         .route("/api/v1/billing/wallet/revoke", post(post_wallet_revoke))
         .with_state(state)
