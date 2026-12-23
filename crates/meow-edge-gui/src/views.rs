@@ -6,6 +6,7 @@
 
 use fenestra::prelude::*;
 
+use crate::brand;
 use crate::design::*;
 use crate::icons;
 use crate::types::Screen;
@@ -86,23 +87,7 @@ fn top_bar(m: &Model) -> Element<Msg> {
         .shrink0()
         .themed(|t, s| s.bg(t.surface).border_bottom(1.0, t.border_subtle))
         .children([
-            row().gap(SP2).items_center().children([
-                row()
-                    .w(28.0)
-                    .h(28.0)
-                    .items_center()
-                    .justify_center()
-                    .shrink0()
-                    .themed(|t, s| {
-                        s.rounded(t.radius.sm)
-                            .bg(t.accent_bg)
-                            .border(1.0, t.accent_border)
-                    })
-                    .children([icons::tint(icons::share_2::<Msg>(), |t| t.accent_text)]),
-                text("喵节点 · 闲置网络贡献")
-                    .size(TextSize::Sm)
-                    .weight(Weight::Semibold),
-            ]),
+            brand::lockup::<Msg>(),
             row().gap(SP2).items_center().children([
                 Element::<Msg>::from(
                     icon_button(toggle_icon)
@@ -467,6 +452,7 @@ fn main_view(m: &Model) -> Element<Msg> {
         row()
             .w_full()
             .surface(Surface::Card)
+            .themed(card_style)
             .p(CARD_PAD)
             .justify_between()
             .items_center()

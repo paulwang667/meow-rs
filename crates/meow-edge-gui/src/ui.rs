@@ -654,26 +654,7 @@ impl App for Model {
     }
 
     fn theme(&self) -> Theme {
-        let mode = if self.dark_mode {
-            Mode::Dark
-        } else {
-            Mode::Light
-        };
-        let mut theme = Theme::from_accent(150.0, mode);
-        // Solid accent fills (primary buttons, switches) carry white labels:
-        // step 9 of the accent ramp is too light for 4.5:1, so shift the
-        // solid role one step deeper and keep hover/active at least as dark.
-        let solid = theme.accents.step(10);
-        let [r, g, b, a] = solid.components;
-        theme.accent = solid;
-        if mode == Mode::Light {
-            theme.accent_hover = theme.accents.step(11);
-            theme.accent_active = theme.accents.step(12);
-        } else {
-            theme.accent_hover = Color::new([r * 0.9, g * 0.9, b * 0.9, a]);
-            theme.accent_active = Color::new([r * 0.8, g * 0.8, b * 0.8, a]);
-        }
-        crate::design::refined_theme(theme)
+        crate::design::app_theme(self.dark_mode)
     }
 
     fn view(&self) -> Element<Msg> {

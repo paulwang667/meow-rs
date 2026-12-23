@@ -9,6 +9,7 @@ use fenestra::shell::Harness;
 use meow_edge_gui::bridge::Bridge;
 use meow_edge_gui::types::{JoinTerms, LocalConfig, Screen, WalletInfo};
 use meow_edge_gui::ui::{Busy, Model, Msg};
+use meow_edge_gui::{brand, design};
 
 const INVITE: &str = "inv-0123456789abcdef0123456789abcdef0123";
 const INVITE_URL: &str = "https://cp.example.com/join/inv-0123456789abcdef0123456789abcdef0123";
@@ -216,7 +217,7 @@ fn fill_controller(h: &mut Harness<Model>) {
 fn harness(bridge: Arc<dyn Bridge>) -> Harness<Model> {
     Harness::new(
         Model::with_bridge(bridge),
-        Theme::from_accent(150.0, Mode::Light),
+        design::app_theme(false),
         (860, 700),
     )
 }
@@ -253,8 +254,8 @@ fn live_nodes(h: &Harness<Model>) -> usize {
 
 #[test]
 fn renders_all_screens_headlessly() {
-    let light = Theme::from_accent(150.0, Mode::Light);
-    let dark = Theme::from_accent(150.0, Mode::Dark);
+    let light = design::app_theme(false);
+    let dark = design::app_theme(true);
     let terms = sample_terms();
 
     render_fixture(
@@ -556,11 +557,7 @@ fn bootstrap_reads_existing_edge_config_and_shows_wallet() {
 
 #[test]
 fn top_bar_shows_relative_update_time_instead_of_a_refresh_button() {
-    let mut h = Harness::new(
-        joined_model(false),
-        Theme::from_accent(150.0, Mode::Light),
-        (860, 700),
-    );
+    let mut h = Harness::new(joined_model(false), design::app_theme(false), (860, 700));
     assert!(has(&h, "更新于 0 秒前"));
     assert!(!has(&h, "刷新"));
     h.update(Msg::Tick);
@@ -587,14 +584,14 @@ fn top_bar_shows_relative_update_time_instead_of_a_refresh_button() {
     // Before the first refresh resolves the top bar says it is updating.
     let mut loading = Model::with_bridge(Arc::new(FakeBridge::with_joined()));
     loading.bootstrap();
-    let h = Harness::new(loading, Theme::from_accent(150.0, Mode::Light), (860, 700));
+    let h = Harness::new(loading, design::app_theme(false), (860, 700));
     assert!(has(&h, "正在更新…"));
     assert!(!has(&h, "更新于"));
 }
 
 #[test]
 fn main_layout_balances_whitespace_and_never_clips_when_scrolled() {
-    let theme = Theme::from_accent(150.0, Mode::Light);
+    let theme = design::app_theme(false);
     let h = Harness::new(joined_model(false), theme.clone(), (860, 700));
     let top = h.get(&by::id("top-bar")).rect;
     let footer = h.get(&by::id("footer")).rect;
@@ -623,11 +620,7 @@ fn main_layout_balances_whitespace_and_never_clips_when_scrolled() {
 
 #[test]
 fn wallet_cards_prioritise_available_and_explain_the_numbers() {
-    let h = Harness::new(
-        joined_model(false),
-        Theme::from_accent(150.0, Mode::Light),
-        (860, 700),
-    );
+    let h = Harness::new(joined_model(false), design::app_theme(false), (860, 700));
     assert!(has(&h, "可用积分"));
     assert!(has(&h, "明日可用"));
     assert!(has(&h, "今日贡献"));
@@ -643,7 +636,7 @@ fn wallet_cards_prioritise_available_and_explain_the_numbers() {
 
 #[test]
 fn empty_and_unreadable_wallet_states_explain_what_is_missing() {
-    let theme = Theme::from_accent(150.0, Mode::Light);
+    let theme = design::app_theme(false);
 
     // A brand-new wallet names the zero state instead of repeating the card
     // labels, and explains how points will arrive rather than printing a
@@ -889,11 +882,7 @@ fn icons_keep_accessible_names_and_inputs_mark_their_own_errors() {
     assert!(!invite.invalid);
 
     // Labeled icon actions remain buttons with their visible names.
-    let h = Harness::new(
-        joined_model(false),
-        Theme::from_accent(150.0, Mode::Light),
-        (860, 700),
-    );
+    let h = Harness::new(joined_model(false), design::app_theme(false), (860, 700));
     for name in ["查看明细", "退出并撤销授权"] {
         assert!(
             h.query(&by::role(Semantics::Button).name(name)).is_some(),
@@ -908,11 +897,7 @@ fn icons_keep_accessible_names_and_inputs_mark_their_own_errors() {
     let with_terms = joined_model_with(false, |cfg| {
         cfg.tos_url = Some("https://cp.example.com/terms".into());
     });
-    let mut h = Harness::new(
-        with_terms,
-        Theme::from_accent(150.0, Mode::Light),
-        (860, 700),
-    );
+    let mut h = Harness::new(with_terms, design::app_theme(false), (860, 700));
     h.update(Msg::GoDetails);
     assert!(h
         .query(&by::role(Semantics::Link).name("打开平台条款网页"))
@@ -1097,7 +1082,7 @@ fn service_failure_after_join_can_be_retried() {
 
 #[test]
 fn status_hints_explain_paused_and_connecting_states() {
-    let theme = Theme::from_accent(150.0, Mode::Light);
+    let theme = design::app_theme(false);
 
     // Paused by the user: the switch is off and the status line says how to
     // resume, so the quiet state never reads as missing data or a failure.
@@ -1159,11 +1144,7 @@ fn main_without_service_disables_switch_and_offers_start() {
 
 #[test]
 fn layout_is_centred_pinned_to_bottom_and_equal_width() {
-    let h = Harness::new(
-        joined_model(false),
-        Theme::from_accent(150.0, Mode::Light),
-        (860, 700),
-    );
+    let h = Harness::new(joined_model(false), design::app_theme(false), (860, 700));
 
     // Content column is capped at 720px and centred in the 860px window.
     let details = h.get(&by::role(Semantics::Button).name("查看明细")).rect;
@@ -1195,11 +1176,7 @@ fn layout_is_centred_pinned_to_bottom_and_equal_width() {
     assert!(third < 640.0, "third card overflows content width: {third}");
 
     // At the minimum window size the content keeps a 24px gutter.
-    let h = Harness::new(
-        joined_model(false),
-        Theme::from_accent(150.0, Mode::Light),
-        (680, 480),
-    );
+    let h = Harness::new(joined_model(false), design::app_theme(false), (680, 480));
     let details = h.get(&by::role(Semantics::Button).name("查看明细")).rect;
     assert!((details.x0 - 24.0).abs() < 0.6, "min x0={}", details.x0);
     let footer = h.get(&by::id("footer")).rect;
@@ -1217,7 +1194,7 @@ fn layout_is_centred_pinned_to_bottom_and_equal_width() {
 fn loading_uses_skeletons_announces_progress_and_reserves_layout() {
     let mut model = Model::with_bridge(Arc::new(FakeBridge::with_joined()));
     model.bootstrap();
-    let mut h = Harness::new(model, Theme::from_accent(150.0, Mode::Light), (860, 700));
+    let mut h = Harness::new(model, design::app_theme(false), (860, 700));
     // Unknown numbers are skeletons, never misleading dashes or zeros, and the
     // wait is announced once for the whole row.
     assert_eq!(h.get_all(&by::label("—")).len(), 0);
@@ -1243,7 +1220,7 @@ fn loading_uses_skeletons_announces_progress_and_reserves_layout() {
     // Details rows use skeletons too while their values are still unknown.
     let mut model = Model::with_bridge(Arc::new(FakeBridge::with_joined()));
     model.bootstrap();
-    let mut h = Harness::new(model, Theme::from_accent(150.0, Mode::Light), (860, 700));
+    let mut h = Harness::new(model, design::app_theme(false), (860, 700));
     h.update(Msg::GoDetails);
     for label in [
         "可用积分：正在读取",
@@ -1287,7 +1264,7 @@ fn frames_match(a: &[u8], b: &[u8]) -> bool {
 
 #[test]
 fn screen_changes_fade_and_rise_under_real_motion() {
-    let theme = Theme::from_accent(150.0, Mode::Light);
+    let theme = design::app_theme(false);
     let mut h = Harness::new(joined_model(false), theme.clone(), (860, 700));
     h.set_reduced_motion(false);
     // Let the initial screen's own entrance settle before changing screens.
@@ -1330,4 +1307,128 @@ fn screen_changes_fade_and_rise_under_real_motion() {
     let frames = h.film(3, 80);
     assert!(frames_match(frames[0].as_raw(), frames[1].as_raw()));
     assert!(frames_match(frames[1].as_raw(), frames[2].as_raw()));
+}
+
+/// Straight-alpha pixel lookup and channel luminance for icon assertions.
+fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let idx = ((y * width + x) * 4) as usize;
+    [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+}
+
+fn luma(px: [u8; 3]) -> f32 {
+    0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2])
+}
+
+#[test]
+fn brand_icon_and_lockup_carry_the_product_mark() {
+    // The generated window icon is a rounded, opaque accent-gradient tile
+    // with the white connected-nodes mark, smooth at any requested size.
+    let (w, h, rgba) = brand::app_icon(64);
+    assert_eq!((w, h), (64, 64));
+    assert_eq!(rgba.len(), 64 * 64 * 4);
+    assert_eq!(
+        pixel(&rgba, w, 0, 0)[3],
+        0,
+        "rounded corners stay transparent"
+    );
+    assert_eq!(pixel(&rgba, w, 32, 4)[3], 255, "the tile body is opaque");
+    let opaque = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+    assert!(opaque > 3500, "tile covers its rounded square ({opaque})");
+    let ink = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[3] > 200 && p[0] > 235 && p[1] > 235 && p[2] > 235)
+        .count();
+    assert!(ink > 200, "the white mark is painted ({ink} px)");
+    let top_left = pixel(&rgba, w, 14, 14);
+    let bottom_right = pixel(&rgba, w, 50, 50);
+    assert_eq!(top_left[3], 255);
+    assert_eq!(bottom_right[3], 255);
+    assert!(
+        luma([top_left[0], top_left[1], top_left[2]])
+            > luma([bottom_right[0], bottom_right[1], bottom_right[2]]) + 5.0,
+        "the tile grades from a lighter top-left to a deeper bottom-right"
+    );
+    let (w32, h32, rgba32) = brand::app_icon(32);
+    assert_eq!((w32, h32), (32, 32));
+    assert_eq!(rgba32.len(), 32 * 32 * 4);
+    assert_eq!(pixel(&rgba32, w32, 0, 0)[3], 0);
+
+    // The lockup sits in the top bar at the narrowest window without
+    // colliding with the theme toggle and freshness text.
+    let h = Harness::new(joined_model(false), design::app_theme(false), (680, 480));
+    let lockup = h.get(&by::id("brand-lockup")).rect;
+    let mark = h.get(&by::id("brand-mark")).rect;
+    assert!((mark.width() - 28.0).abs() < 0.5);
+    assert!((mark.height() - 28.0).abs() < 0.5);
+    assert!(lockup.x0 >= 0.0 && lockup.x1 < 680.0);
+    let toggle = h.get(&by::label("切换深色模式")).rect;
+    assert!(
+        lockup.x1 + 8.0 <= toggle.x0,
+        "lockup ends at {} before the toggle at {}",
+        lockup.x1,
+        toggle.x0
+    );
+    let name = h.get(&by::label(brand::NAME)).rect;
+    assert!(name.x0 >= mark.x1, "the wordmark follows the mark");
+    assert!(h.query(&by::label(brand::TAGLINE)).is_some());
+}
+
+#[test]
+fn cards_and_primary_actions_carry_refined_micro_shadows() {
+    let light = design::refined_theme(design::app_theme(false));
+    let dark = design::refined_theme(design::app_theme(true));
+    let light_layers = design::card_shadows(&light);
+    let dark_layers = design::card_shadows(&dark);
+    assert_eq!(light_layers.len(), 2, "contact + ambient layers");
+    assert_eq!(dark_layers.len(), 2);
+
+    // The wide ambient layer offsets further, blurs wider and tucks its edge
+    // in (negative spread) than the tight contact layer.
+    let contact = light_layers
+        .iter()
+        .min_by(|a, b| a.blur.total_cmp(&b.blur))
+        .expect("contact layer");
+    let ambient = light_layers
+        .iter()
+        .max_by(|a, b| a.blur.total_cmp(&b.blur))
+        .expect("ambient layer");
+    assert!(ambient.blur > contact.blur * 3.0);
+    assert!(ambient.dy > contact.dy);
+    assert!(ambient.spread < 0.0);
+    assert!(contact.dx == 0.0 && contact.dy > 0.0);
+
+    // Layers carry the theme's cool shadow hue rather than pure black, and
+    // dark mode deepens them so cards still lift off the dark page.
+    let tint = light.shadow_tint();
+    assert_eq!(light_layers[0].color.components[0], tint.components[0]);
+    assert!(
+        dark_layers[0].color.components[3] > light_layers[0].color.components[3] * 2.0,
+        "dark mode strengthens the contact shadow"
+    );
+
+    // The primary card keeps the neutral rest plus one accent-tinted spill.
+    let accent_layers = design::accent_shadows(&light);
+    assert_eq!(accent_layers.len(), light_layers.len() + 1);
+    let spill = accent_layers[0];
+    assert!(spill.color.components[3] > 0.0);
+    assert!(
+        spill.color.components[1] > spill.color.components[0],
+        "accent spill is green-dominant like the accent"
+    );
+    assert!(
+        design::accent_shadows(&dark)[0].color.components[3] > accent_layers[0].color.components[3]
+    );
+
+    // Surfaces resolved through card_style drop the stock token shadow in
+    // favour of these layers; dark cards also gain the inner top sheen.
+    let styled = design::card_style(&light, Style::default());
+    assert!(styled.shadow_token.is_none());
+    assert_eq!(styled.shadows, light_layers);
+    assert!(styled.highlight_top.is_none());
+    let styled_dark = design::card_style(&dark, Style::default());
+    assert!(styled_dark.shadow_token.is_none());
+    assert_eq!(styled_dark.shadows, dark_layers);
+    assert!(styled_dark.highlight_top.is_some());
 }

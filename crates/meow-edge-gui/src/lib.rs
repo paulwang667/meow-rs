@@ -1,6 +1,7 @@
 //! Pure-Rust desktop control panel for residential edge contributors,
 //! built on the fenestra native GUI framework.
 
+pub mod brand;
 pub mod bridge;
 pub mod clipboard;
 pub mod design;
@@ -15,10 +16,10 @@ use ui::Model;
 
 /// Open the desktop control panel.
 pub fn run() {
-    fenestra::run(
-        Model::new(),
-        WindowOptions::titled("喵节点 · 闲置网络贡献")
-            .with_size(860.0, 700.0)
-            .with_min_size(680.0, 480.0),
-    );
+    let (icon_w, icon_h, icon_rgba) = brand::app_icon(64);
+    let options = WindowOptions::titled(format!("{} · {}", brand::NAME, brand::TAGLINE))
+        .with_size(860.0, 700.0)
+        .with_min_size(680.0, 480.0)
+        .with_icon(icon_w, icon_h, icon_rgba);
+    fenestra::run(Model::new(), options);
 }

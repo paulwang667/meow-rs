@@ -81,15 +81,91 @@ pub fn blend(fg: Color, bg: Color, share: f32) -> Color {
     ])
 }
 
+/// Resting ambient shadow under a card: a tight contact layer plus a wide
+/// soft plume, both tinted by the theme's shadow hue rather than flat black.
+/// Light mode keeps them barely-there; dark mode deepens them so the raised
+/// surface still separates from the page without a heavier border.
+pub fn card_shadows(t: &Theme) -> Vec<Shadow> {
+    let tint = t.shadow_tint();
+    match t.mode {
+        Mode::Light => vec![
+            Shadow {
+                dx: 0.0,
+                dy: 1.0,
+                blur: 2.0,
+                spread: 0.0,
+                color: tint.with_alpha(0.05),
+            },
+            Shadow {
+                dx: 0.0,
+                dy: 5.0,
+                blur: 14.0,
+                spread: -3.0,
+                color: tint.with_alpha(0.055),
+            },
+        ],
+        Mode::Dark => vec![
+            Shadow {
+                dx: 0.0,
+                dy: 1.0,
+                blur: 2.0,
+                spread: 0.0,
+                color: tint.with_alpha(0.34),
+            },
+            Shadow {
+                dx: 0.0,
+                dy: 6.0,
+                blur: 18.0,
+                spread: -4.0,
+                color: tint.with_alpha(0.24),
+            },
+        ],
+    }
+}
+
+/// Elevation for the single accent-carrying card: the same resting layers as
+/// every other card plus a whisper of accent spill beneath it, so the primary
+/// metric reads as the focal surface without a louder frame.
+pub fn accent_shadows(t: &Theme) -> Vec<Shadow> {
+    let glow = if t.mode == Mode::Dark { 0.20 } else { 0.12 };
+    let mut layers = vec![Shadow {
+        dx: 0.0,
+        dy: 5.0,
+        blur: 16.0,
+        spread: -3.0,
+        color: t.accent.with_alpha(glow),
+    }];
+    layers.extend(card_shadows(t));
+    layers
+}
+
+/// Applies the refined resting elevation to a card already resolved from
+/// [`Surface::Card`]: replaces the stock token shadow with [`card_shadows`]
+/// and adds a faint inner top sheen in dark mode, where the lighter surface
+/// edge benefits from a crafted highlight.
+pub fn card_style(t: &Theme, s: Style) -> Style {
+    let mut s = s;
+    s.shadow_token = None;
+    s.shadows = card_shadows(t);
+    if t.mode == Mode::Dark {
+        s.highlight_top = Some(Color::new([1.0, 1.0, 1.0, 0.045]));
+    }
+    s
+}
+
 /// A card surface with explicit padding and child gap.
 pub fn panel<Msg>(pad: f32, gap: f32) -> Element<Msg> {
-    col().surface(Surface::Card).p(pad).gap(gap)
+    col()
+        .surface(Surface::Card)
+        .themed(card_style)
+        .p(pad)
+        .gap(gap)
 }
 
 /// The one accent-carrying card (the available-points headline): a whisper of
-/// the accent over the raised surface, an accent-tinted hairline and the same
-/// resting shadow as every other card, so hierarchy comes from tone instead
-/// of a louder border.
+/// the accent over the raised surface, an accent-tinted hairline and an
+/// accent-kissed resting shadow, so hierarchy comes from tone and light
+/// instead of a louder border.
 pub fn accent_panel<Msg>(pad: f32, gap: f32) -> Element<Msg> {
     col().p(pad).gap(gap).themed(|t, s| {
         let (fill_share, edge_share) = if t.mode == Mode::Dark {
@@ -97,10 +173,16 @@ pub fn accent_panel<Msg>(pad: f32, gap: f32) -> Element<Msg> {
         } else {
             (0.045, 0.22)
         };
-        s.bg(blend(t.accent, t.surface_raised, fill_share))
+        let mut s = s
+            .bg(blend(t.accent, t.surface_raised, fill_share))
             .rounded(t.radius.lg)
-            .border(1.0, blend(t.accent, t.surface_raised, edge_share))
-            .shadow(ShadowToken::Sm)
+            .border(1.0, blend(t.accent, t.surface_raised, edge_share));
+        s.shadow_token = None;
+        s.shadows = accent_shadows(t);
+        if t.mode == Mode::Dark {
+            s.highlight_top = Some(t.on_accent.with_alpha(0.06));
+        }
+        s
     })
 }
 
@@ -159,6 +241,27 @@ pub fn refined_theme(mut theme: Theme) -> Theme {
     theme
 }
 
+/// The complete app theme for a light/dark choice: the accent-solid shift
+/// (primary fills keep white labels by using ramp step 10 and deeper)
+/// followed by [`refined_theme`]. The runtime and the snapshot harness both
+/// resolve through this one function so rendered fixtures match the real
+/// window.
+pub fn app_theme(dark: bool) -> Theme {
+    let mode = if dark { Mode::Dark } else { Mode::Light };
+    let mut theme = Theme::from_accent(150.0, mode);
+    let solid = theme.accents.step(10);
+    let [r, g, b, a] = solid.components;
+    theme.accent = solid;
+    if mode == Mode::Light {
+        theme.accent_hover = theme.accents.step(11);
+        theme.accent_active = theme.accents.step(12);
+    } else {
+        theme.accent_hover = Color::new([r * 0.9, g * 0.9, b * 0.9, a]);
+        theme.accent_active = Color::new([r * 0.8, g * 0.8, b * 0.8, a]);
+    }
+    refined_theme(theme)
+}
+
 /// Label colour for an [`IconAction`], matching the kit's text button.
 fn action_label_color(t: &Theme, variant: ButtonVariant, disabled: bool) -> Color {
     match variant {
@@ -202,16 +305,19 @@ fn style_action_variant<Msg>(el: Element<Msg>, variant: ButtonVariant) -> Elemen
         ButtonVariant::Primary => el
             .themed(|t: &Theme, s| s.bg(t.accent).highlight_top(t.on_accent.with_alpha(0.14)))
             .hover_themed(|t, s| s.bg(t.accent_hover))
-            .active_themed(|t, s| s.bg(t.accent_active)),
+            .active_themed(|t, s| s.bg(t.accent_active))
+            .shadow(ShadowToken::Xs),
         ButtonVariant::Danger => el
             .themed(|t: &Theme, s| {
                 s.bg(t.danger.solid)
                     .highlight_top(t.on_accent.with_alpha(0.14))
             })
             .hover_themed(|t, s| s.bg(t.danger.solid_hover))
-            .active_themed(|t, s| s.bg(t.danger.solid_active)),
+            .active_themed(|t, s| s.bg(t.danger.solid_active))
+            .shadow(ShadowToken::Xs),
         ButtonVariant::Secondary => el
             .themed(|t: &Theme, s| s.bg(t.surface_raised).border(1.0, t.border))
+            .shadow(ShadowToken::Xs)
             .state_layer(|t| t.text),
         ButtonVariant::Ghost => el
             .themed(|t: &Theme, s| s.bg(t.text.with_alpha(0.0)))
