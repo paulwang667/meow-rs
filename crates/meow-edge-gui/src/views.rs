@@ -32,7 +32,11 @@ pub fn view(m: &Model) -> Element<Msg> {
     // min-height wrapper still lets it scroll from the top at small sizes.
     let content = if m.screen == Screen::Details {
         // The dense details page always starts at the top and scrolls.
-        col().w_full().py(PAGE_PAD_Y).children([body])
+        col()
+            .w_full()
+            .pt(TOP_BAR_H + PAGE_PAD_Y)
+            .pb(FOOTER_H + PAGE_PAD_Y)
+            .children([body])
     } else {
         // Two zero-basis spacers split any spare height evenly and collapse
         // to zero when the body is taller than the viewport, so short screens
@@ -40,7 +44,8 @@ pub fn view(m: &Model) -> Element<Msg> {
         col()
             .w_full()
             .min_h(Length::Pct(100.0))
-            .py(PAGE_PAD_Y)
+            .pt(TOP_BAR_H + PAGE_PAD_Y)
+            .pb(FOOTER_H + PAGE_PAD_Y)
             .children([spacer(), body, spacer()])
     };
     let scroller = col()
@@ -57,15 +62,16 @@ pub fn view(m: &Model) -> Element<Msg> {
         .overflow_hidden()
         .themed(|t, s| s.bg(t.bg))
         .children([
+            // The scroller fills the window so content flows beneath both
+            // frosted bars; the bars paint last (and sit last in Tab order).
             row()
                 .w_full()
                 .grow()
                 .justify_center()
                 .overflow_hidden()
                 .px(PAGE_GUTTER)
-                .pt(TOP_BAR_H)
                 .children([scroller]),
-            footer(m),
+            footer(m).absolute().bottom(0.0).left(0.0),
             // The bar paints over the reserved strip but sits last in tree
             // order, so Tab reaches the screen's own controls before the theme
             // utility; a new screen always starts scrolled to the top.
@@ -91,7 +97,7 @@ fn top_bar(m: &Model) -> Element<Msg> {
         .items_center()
         .justify_between()
         .shrink0()
-        .themed(|t, s| s.bg(t.surface).border_bottom(1.0, t.border_subtle))
+        .themed(|t, s| glass_chrome(t, s).border_bottom(1.0, t.border_subtle))
         .children([
             brand::lockup::<Msg>(),
             row().gap(SP2).items_center().children([
@@ -115,12 +121,12 @@ fn footer(m: &Model) -> Element<Msg> {
     row()
         .id("footer")
         .w_full()
+        .h(FOOTER_H)
         .px(SP5)
-        .py(SP3)
         .gap(SP2)
         .items_center()
         .shrink0()
-        .themed(|t, s| s.bg(t.surface).border_top(1.0, t.border_subtle))
+        .themed(|t, s| glass_chrome(t, s).border_top(1.0, t.border_subtle))
         .children([
             icons::tint(icons::lock::<Msg>(), secondary_ink),
             secondary_text(PRIVACY_LINE),

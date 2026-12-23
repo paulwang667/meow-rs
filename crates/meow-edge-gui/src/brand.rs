@@ -146,6 +146,50 @@ pub fn app_icon(edge: u32) -> (u32, u32, Vec<u8>) {
     (n, n, rgba)
 }
 
+/// Monochrome connected-nodes glyph for the system tray at `edge` px.
+///
+/// macOS treats it as a template image: only the alpha channel is read, so
+/// the mark is black on transparent and the system tints it for the menu bar
+/// (dark bar → white glyph, light bar → black). The node motif is larger than
+/// the window tile's so it stays legible at menu-bar sizes.
+pub fn tray_glyph(edge: u32) -> (u32, u32, Vec<u8>) {
+    let n = edge.max(1);
+    let nodes = [
+        (47.0_f32, 17.0_f32),
+        (17.0_f32, 32.0_f32),
+        (47.0_f32, 47.0_f32),
+    ];
+    let node_r = 7.4_f32;
+    let link_r = 3.2_f32;
+    let subsamples = 4_u32;
+    let total = (subsamples * subsamples) as f32;
+    let mut rgba = vec![0_u8; (n as usize) * (n as usize) * 4];
+    for py in 0..n {
+        for px in 0..n {
+            let mut covered = 0.0_f32;
+            for sy in 0..subsamples {
+                for sx in 0..subsamples {
+                    let x = (px as f32 + (sx as f32 + 0.5) / subsamples as f32) / n as f32 * 64.0;
+                    let y = (py as f32 + (sy as f32 + 0.5) / subsamples as f32) / n as f32 * 64.0;
+                    let in_glyph = nodes
+                        .iter()
+                        .any(|&(nx, ny)| (x - nx).powi(2) + (y - ny).powi(2) <= node_r * node_r)
+                        || segment_distance(x, y, nodes[1], nodes[0]) <= link_r
+                        || segment_distance(x, y, nodes[1], nodes[2]) <= link_r;
+                    if in_glyph {
+                        covered += 1.0;
+                    }
+                }
+            }
+            if covered > 0.0 {
+                let idx = ((py as usize) * (n as usize) + (px as usize)) * 4;
+                rgba[idx + 3] = ((covered / total) * 255.0).round() as u8;
+            }
+        }
+    }
+    (n, n, rgba)
+}
+
 fn segment_distance(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
     let (ax, ay) = a;
     let (bx, by) = b;

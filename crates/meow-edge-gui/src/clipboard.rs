@@ -1,47 +1,18 @@
-//! Small OS clipboard reader for the "粘贴" button, using platform tools
-//! so the GUI stays free of extra native dependencies.
-
-use std::process::Command;
+//! System clipboard reader for the "粘贴" button.
+//!
+//! Uses arboard (the same cross-platform clipboard backend fenestra uses) so
+//! macOS, Windows and Linux desktops no longer depend on external CLI tools
+//! (`pbpaste`, PowerShell, `xclip`, …) being installed. Never logs contents.
 
 /// Read text from the system clipboard. Never logs clipboard contents.
+///
+/// An empty clipboard is `Ok("")` so the UI can tell the user there is no
+/// text to paste, distinct from a clipboard that could not be read at all.
 pub fn read_text() -> Result<String, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let output = Command::new("pbpaste")
-            .output()
-            .map_err(|e| format!("cannot run pbpaste: {e}"))?;
-        if !output.status.success() {
-            return Err("pbpaste failed".into());
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
-            .output()
-            .map_err(|e| format!("cannot run powershell: {e}"))?;
-        if !output.status.success() {
-            return Err("Get-Clipboard failed".into());
-        }
-        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let candidates: [(&str, &[&str]); 3] = [
-            ("wl-paste", &["--no-newline"]),
-            ("xclip", &["-selection", "clipboard", "-o"]),
-            ("xsel", &["--clipboard", "--output"]),
-        ];
-        for (program, args) in candidates {
-            match Command::new(program).args(args).output() {
-                Ok(output) if output.status.success() => {
-                    return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-                }
-                Ok(_) => continue,
-                Err(_) => continue,
-            }
-        }
-        Err("no clipboard tool available".into())
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
+    match clipboard.get_text() {
+        Ok(text) => Ok(text),
+        Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
+        Err(err) => Err(format!("clipboard: {err}")),
     }
 }

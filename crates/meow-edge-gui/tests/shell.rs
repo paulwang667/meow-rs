@@ -1355,6 +1355,30 @@ fn brand_icon_and_lockup_carry_the_product_mark() {
     assert_eq!(rgba32.len(), 32 * 32 * 4);
     assert_eq!(pixel(&rgba32, w32, 0, 0)[3], 0);
 
+    // The tray glyph is a transparent-background monochrome mark for the
+    // menu bar (macOS reads only its alpha channel as a template image).
+    let (tw, th, tray) = brand::tray_glyph(32);
+    assert_eq!((tw, th), (32, 32));
+    assert_eq!(tray.len(), 32 * 32 * 4);
+    assert_eq!(pixel(&tray, tw, 0, 0)[3], 0, "tray background is clear");
+    let tray_ink = tray
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[3] > 128)
+        .count();
+    assert!(
+        tray_ink > 40 && tray_ink < 500,
+        "compact tray glyph ({tray_ink} px)"
+    );
+    assert!(
+        tray.as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0),
+        "template glyph carries alpha only"
+    );
+
     // The lockup sits in the top bar at the narrowest window without
     // colliding with the theme toggle and freshness text.
     let h = Harness::new(joined_model(false), design::app_theme(false), (680, 480));
@@ -1590,4 +1614,93 @@ fn screen_changes_reset_scroll_to_the_top() {
         h.run_effects();
     }
     assert_eq!(h.frame().scroll_offset(id), 0.0);
+}
+
+#[test]
+fn tray_state_mirrors_service_status_and_window_visibility() {
+    // Running and connected: pause is offered and the window can be hidden.
+    let h = Harness::new(joined_model(false), design::app_theme(false), (860, 700));
+    let state = h.app().tray_state();
+    assert_eq!(state.status, "运行中 · 正在贡献");
+    assert_eq!(state.toggle_label, "暂停贡献");
+    assert!(state.toggle_enabled);
+    assert!(state.hide_enabled);
+
+    // Paused: the menu offers resume instead.
+    let mut model = joined_model(false);
+    let mut status = sample_status();
+    status.paused = true;
+    model.edge_status = Some(status);
+    let state = model.tray_state();
+    assert_eq!(state.status, "已暂停");
+    assert_eq!(state.toggle_label, "继续贡献");
+    assert!(state.toggle_enabled);
+
+    // Showing up without a connection keeps the label honest.
+    let mut model = joined_model(false);
+    let mut status = sample_status();
+    status.connected = false;
+    model.edge_status = Some(status);
+    assert_eq!(model.tray_state().status, "运行中 · 正在连接");
+
+    // Stopped, missing, still-checking and pre-join states all disable the
+    // toggle (nothing to pause when the service is not running).
+    let mut model = joined_model(false);
+    let mut status = sample_status();
+    status.running = false;
+    model.edge_status = Some(status);
+    let state = model.tray_state();
+    assert_eq!(state.status, "后台服务已停止");
+    assert!(!state.toggle_enabled);
+
+    let mut model = joined_model(false);
+    model.edge_status = None;
+    model.status_checked = true;
+    let state = model.tray_state();
+    assert_eq!(state.status, "后台服务未运行");
+    assert!(!state.toggle_enabled);
+
+    let mut model = joined_model(false);
+    model.edge_status = None;
+    model.status_checked = false;
+    assert_eq!(model.tray_state().status, "正在检查状态…");
+
+    let mut model = joined_model(false);
+    model.waiting_service = true;
+    model.edge_status = None;
+    assert_eq!(model.tray_state().status, "正在启动服务…");
+
+    let model = Model::with_bridge(Arc::new(FakeBridge::default()));
+    assert_eq!(model.tray_state().status, "尚未入网");
+    assert!(!model.tray_state().toggle_enabled);
+
+    // Hiding to the tray and restoring from it drive App::main_visible and
+    // the menu's own hide item; the service is untouched.
+    let mut h = Harness::new(joined_model(false), design::app_theme(false), (860, 700));
+    assert!(h.app().main_visible());
+    h.update(Msg::TrayHide);
+    assert!(!h.app().main_visible());
+    assert!(!h.app().tray_state().hide_enabled);
+    h.update(Msg::TrayShow);
+    assert!(h.app().main_visible());
+    assert!(h.app().tray_state().hide_enabled);
+
+    // The tray's pause action goes through the same busy-guarded path as
+    // the in-app switch, so a second click while busy is ignored and the
+    // menu disables its toggle until the command settles.
+    h.update(Msg::TogglePause);
+    assert_eq!(h.app().busy, Some(Busy::Toggle));
+    assert!(!h.app().tray_state().toggle_enabled);
+    h.update(Msg::TogglePause);
+    assert_eq!(h.app().busy, Some(Busy::Toggle));
+
+    // The frosted window chrome declares a translucent tint and a real
+    // backdrop blur rather than an opaque surface.
+    let fill = design::chrome_fill(&design::app_theme(false));
+    assert!(
+        fill.components[3] > 0.6 && fill.components[3] < 1.0,
+        "chrome tint stays translucent: {:?}",
+        fill.components
+    );
+    const { assert!(design::CHROME_BLUR > 0.0) };
 }

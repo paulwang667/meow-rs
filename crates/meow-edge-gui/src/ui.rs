@@ -63,6 +63,14 @@ pub enum Msg {
     OptOutDone(Result<(), String>),
     OpenTos(String),
     OpenTosDone(Result<(), String>),
+    /// Build the tray icon once the event loop is running.
+    InitTray,
+    /// Restore the main window from the tray.
+    TrayShow,
+    /// Hide the main window to the tray; the background service keeps running.
+    TrayHide,
+    /// Quit the control panel; the background service keeps running.
+    TrayQuit,
 }
 
 pub struct Model {
@@ -122,6 +130,13 @@ pub struct Model {
     /// Changes on every screen change so the content scroller resets to the
     /// top instead of carrying the previous screen's offset over.
     pub nav_seq: u64,
+    /// Whether the live window should install a system tray icon. Production
+    /// launches enable it on macOS/Windows; headless harnesses keep it off.
+    pub tray_enabled: bool,
+    /// Set once the tray install (or its one failed attempt) has run.
+    pub tray_ready: bool,
+    /// Mirrors `App::main_visible`; the tray can hide and restore the window.
+    pub window_visible: bool,
 }
 
 impl Default for Model {
@@ -131,9 +146,12 @@ impl Default for Model {
 }
 
 impl Model {
-    /// Production model: reads `~/.meow/edge.json` on startup.
+    /// Production model: reads `~/.meow/edge.json` on startup and attaches
+    /// the system tray on platforms that support it.
     pub fn new() -> Self {
-        Self::with_bridge(Arc::new(RealBridge))
+        let mut model = Self::with_bridge(Arc::new(RealBridge));
+        model.tray_enabled = cfg!(any(target_os = "macos", target_os = "windows"));
+        model
     }
 
     /// Offline-injectable model for headless verification.
@@ -167,6 +185,9 @@ impl Model {
             join_focus: 1,
             logout_focus: 0,
             nav_seq: 1,
+            tray_enabled: false,
+            tray_ready: false,
+            window_visible: true,
         }
     }
 
@@ -317,7 +338,12 @@ fn normalize_bare_code(input: &str) -> Option<String> {
 impl App for Model {
     type Msg = Msg;
 
-    fn init(&mut self, _proxy: Proxy<Msg>) {
+    fn init(&mut self, proxy: Proxy<Msg>) {
+        // Register the tray click/menu handlers before the runner claims the
+        // process-wide muda menu hook (only when a tray will be created).
+        if self.tray_enabled {
+            crate::tray::install_handlers(proxy);
+        }
         self.bootstrap();
     }
 
@@ -332,6 +358,44 @@ impl App for Model {
     }
 
     fn update_with(&mut self, msg: Msg) -> Cmd<Msg> {
+        let cmd = self.handle(msg);
+        self.sync_tray();
+        cmd
+    }
+
+    fn subscriptions(&self) -> Vec<Sub<Msg>> {
+        let mut subs = Vec::new();
+        if matches!(self.screen, Screen::Main | Screen::Details) {
+            subs.push(Sub::every("refresh", Duration::from_secs(3), || {
+                Msg::Refresh
+            }));
+            subs.push(Sub::every("clock", Duration::from_secs(1), || Msg::Tick));
+        }
+        if self.tray_enabled && !self.tray_ready {
+            // tray-icon on macOS must be built once the event loop is
+            // running, so defer creation to the first tick.
+            subs.push(Sub::every("tray-init", Duration::from_millis(150), || {
+                Msg::InitTray
+            }));
+        }
+        subs
+    }
+
+    fn main_visible(&self) -> bool {
+        self.window_visible
+    }
+
+    fn theme(&self) -> Theme {
+        crate::design::app_theme(self.dark_mode)
+    }
+
+    fn view(&self) -> Element<Msg> {
+        views::view(self)
+    }
+}
+
+impl Model {
+    fn handle(&mut self, msg: Msg) -> Cmd<Msg> {
         match msg {
             Msg::ToggleTheme => {
                 self.dark_mode = !self.dark_mode;
@@ -685,25 +749,85 @@ impl App for Model {
                     Some("没能打开浏览器，请手动把条款链接复制到浏览器打开。".into());
                 Cmd::none()
             }
+            Msg::InitTray => {
+                if !self.tray_ready {
+                    self.tray_ready = true;
+                    if self.tray_enabled {
+                        if let Err(err) = crate::tray::install(&self.tray_state()) {
+                            eprintln!("meow-edge-gui: system tray unavailable: {err}");
+                        }
+                    }
+                }
+                Cmd::none()
+            }
+            Msg::TrayShow => {
+                self.window_visible = true;
+                Cmd::none()
+            }
+            Msg::TrayHide => {
+                self.window_visible = false;
+                Cmd::none()
+            }
+            Msg::TrayQuit => std::process::exit(0),
         }
     }
 
-    fn subscriptions(&self) -> Vec<Sub<Msg>> {
-        if matches!(self.screen, Screen::Main | Screen::Details) {
-            vec![
-                Sub::every("refresh", Duration::from_secs(3), || Msg::Refresh),
-                Sub::every("clock", Duration::from_secs(1), || Msg::Tick),
-            ]
-        } else {
-            Vec::new()
+    /// Push the current status/selection into the live tray menu (no-op when
+    /// the tray is not installed, e.g. in headless tests or on Linux).
+    fn sync_tray(&self) {
+        if self.tray_ready {
+            crate::tray::sync(&self.tray_state());
         }
     }
 
-    fn theme(&self) -> Theme {
-        crate::design::app_theme(self.dark_mode)
+    /// The tray menu content for the current model state.
+    pub fn tray_state(&self) -> crate::tray::TrayState {
+        let toggle_enabled = self.config.is_some()
+            && self.busy.is_none()
+            && self
+                .edge_status
+                .as_ref()
+                .is_some_and(|status| status.running);
+        let paused = self
+            .edge_status
+            .as_ref()
+            .is_some_and(|status| status.paused);
+        crate::tray::TrayState {
+            status: self.tray_status_line(),
+            toggle_label: if paused {
+                "继续贡献"
+            } else {
+                "暂停贡献"
+            }
+            .into(),
+            toggle_enabled,
+            hide_enabled: self.window_visible,
+        }
     }
 
-    fn view(&self) -> Element<Msg> {
-        views::view(self)
+    /// Plain-language state row for the tray (never exposes identifiers).
+    fn tray_status_line(&self) -> String {
+        if self.config.is_none() {
+            return "尚未入网".into();
+        }
+        if let Some(status) = &self.edge_status {
+            if !status.running {
+                return "后台服务已停止".into();
+            }
+            if status.paused {
+                return "已暂停".into();
+            }
+            if status.connected {
+                return "运行中 · 正在贡献".into();
+            }
+            return "运行中 · 正在连接".into();
+        }
+        if self.waiting_service {
+            return "正在启动服务…".into();
+        }
+        if !self.status_checked {
+            return "正在检查状态…".into();
+        }
+        "后台服务未运行".into()
     }
 }

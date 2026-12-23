@@ -12,6 +12,26 @@ pub const PAGE_MAX_W: f32 = 720.0;
 /// can sit after the content in tree order (and therefore in the Tab order)
 /// while still painting at the top of the window.
 pub const TOP_BAR_H: f32 = 48.0;
+/// Height of the fixed footer bar. Content reserves both bars so it can flow
+/// beneath the translucent chrome while staying reachable at rest.
+pub const FOOTER_H: f32 = 46.0;
+/// Backdrop blur radius (logical px) shared by the frosted window chrome.
+pub const CHROME_BLUR: f32 = 18.0;
+
+/// Translucent frosted fill for the top bar and footer: mostly opaque so
+/// labels stay legible over scrolled content, with a real backdrop blur
+/// behind it and the glass sheen/vibrancy optics.
+pub fn chrome_fill(t: &Theme) -> Color {
+    Material::popover().tint(t.surface)
+}
+
+/// Shared style hook for the frosted window chrome.
+pub fn glass_chrome(t: &Theme, s: Style) -> Style {
+    s.bg(chrome_fill(t))
+        .backdrop_blur(CHROME_BLUR)
+        .sheen(Sheen::glass())
+        .adaptive_tint(AdaptiveTint::glass())
+}
 /// Horizontal gutter between the window edge and the body.
 pub const PAGE_GUTTER: f32 = SP6;
 /// Vertical padding of the scrollable body.

@@ -7,6 +7,7 @@ pub mod clipboard;
 pub mod design;
 pub mod icons;
 pub mod prefs;
+pub mod tray;
 pub mod types;
 pub mod ui;
 pub mod views;

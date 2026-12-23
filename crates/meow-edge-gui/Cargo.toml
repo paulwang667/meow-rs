@@ -6,8 +6,12 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+arboard = "3"
 fenestra = { path = "/Volumes/ext-data/projects/fenestra/fenestra" }
 meow-iroh = { workspace = true }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+tray-icon = "0.24"
