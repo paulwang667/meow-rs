@@ -1,0 +1,14 @@
+[package]
+name = "meow-edge-gui"
+description = "Pure-Rust fenestra desktop control panel for residential edge contributors"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+fenestra = { path = "/Volumes/ext-data/projects/fenestra/fenestra" }
+meow-iroh = { workspace = true }
+qrcode = "0.14"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+serde = { workspace = true }
+serde_json = { workspace = true }

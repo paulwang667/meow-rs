@@ -1,0 +1,212 @@
+//! Bridge between the fenestra GUI and the local edge / controller.
+//!
+//! All network work happens on `Cmd::task` worker threads, never on the UI
+//! thread. Secrets are read from `~/.meow/edge.json` (0600) and never logged
+//! or rendered.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::types::{LocalConfig, WalletInfo};
+
+/// Injectable bridge so headless UI tests can drive the full flow offline.
+pub trait Bridge: Send + Sync {
+    fn load_config(&self) -> Option<LocalConfig>;
+    fn fetch_wallet(&self, cfg: &LocalConfig) -> Result<WalletInfo, String>;
+    fn read_status(&self) -> Option<meow_iroh::EdgeStatus>;
+    fn send_command(&self, cmd: meow_iroh::ControlCommand) -> Result<(), String>;
+    fn join(
+        &self,
+        invite: &str,
+        controller: &str,
+        owner_consent: &str,
+    ) -> Result<LocalConfig, String>;
+    fn revoke(&self, cfg: &LocalConfig) -> Result<(), String>;
+}
+
+/// Default edge configuration path (`~/.meow/edge.json`).
+pub fn edge_config_path() -> PathBuf {
+    meow_iroh::default_control_dir().join("edge.json")
+}
+
+fn edge_key_path() -> PathBuf {
+    meow_iroh::default_control_dir().join("edge.key")
+}
+
+fn http_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("HTTP client unavailable: {e}"))
+}
+
+fn config_from_file(cfg: &meow_iroh::EdgeConfigFile) -> LocalConfig {
+    LocalConfig {
+        controller_url: cfg.controller_url.clone(),
+        edge_id: cfg.edge_id.clone(),
+        owner_id: cfg.owner_id.clone(),
+        subject_id: cfg.subject_id.clone(),
+        wallet_token: cfg.wallet_token.clone(),
+        gateway_id: cfg.gateway_id.clone(),
+        consent_text: cfg.consent_text.clone(),
+        tos_url: cfg.tos_url.clone(),
+    }
+}
+
+/// Production bridge: local 0600 files + controller HTTPS APIs.
+pub struct RealBridge;
+
+impl RealBridge {
+    fn probe_egress_ip() -> Option<String> {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .ok()?;
+        let ip = client
+            .get(meow_iroh::DEFAULT_EGRESS_URL)
+            .send()
+            .ok()?
+            .text()
+            .ok()?
+            .trim()
+            .to_owned();
+        ip.parse::<std::net::IpAddr>().ok()?;
+        Some(ip)
+    }
+}
+
+impl Bridge for RealBridge {
+    fn load_config(&self) -> Option<LocalConfig> {
+        let cfg = meow_iroh::load_edge_config_file(&edge_config_path()).ok()?;
+        Some(config_from_file(&cfg))
+    }
+
+    fn fetch_wallet(&self, cfg: &LocalConfig) -> Result<WalletInfo, String> {
+        let url = format!(
+            "{}/api/v1/billing/wallet/summary",
+            cfg.controller_url.trim_end_matches('/')
+        );
+        let resp = http_client()?
+            .get(&url)
+            .bearer_auth(&cfg.wallet_token)
+            .send()
+            .map_err(|e| format!("无法连接积分服务：{e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("积分查询失败（HTTP {}）", resp.status().as_u16()));
+        }
+        resp.json::<WalletInfo>()
+            .map_err(|e| format!("积分响应解析失败：{e}"))
+    }
+
+    fn read_status(&self) -> Option<meow_iroh::EdgeStatus> {
+        meow_iroh::read_status()
+    }
+
+    fn send_command(&self, cmd: meow_iroh::ControlCommand) -> Result<(), String> {
+        meow_iroh::send_command(cmd).map(|_| ())
+    }
+
+    fn join(
+        &self,
+        invite: &str,
+        controller: &str,
+        owner_consent: &str,
+    ) -> Result<LocalConfig, String> {
+        let (controller_url, invite_code) = meow_iroh::parse_invite_arg(invite, Some(controller))?;
+        let key_path = edge_key_path();
+        let endpoint_id = meow_iroh::endpoint_id_from_key(&key_path)
+            .map_err(|e| e.to_string())?
+            .to_string();
+        let egress_ip = Self::probe_egress_ip();
+        let joined = meow_iroh::join_invite(
+            &controller_url,
+            &invite_code,
+            &endpoint_id,
+            egress_ip.as_deref(),
+            owner_consent,
+            None,
+        )?;
+        let bootstrap = &joined["bootstrap"];
+        let file_cfg = meow_iroh::EdgeConfigFile {
+            version: meow_iroh::EDGE_CONFIG_VERSION,
+            gateway_id: bootstrap["gateway_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            key_path,
+            relay_urls: bootstrap["relay_urls"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            controller_url: controller_url.clone(),
+            edge_id: joined["edge_id"].as_str().unwrap_or_default().to_owned(),
+            report_token: joined["report_token"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            wallet_token: joined["wallet_token"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            owner_id: joined["owner_id"].as_str().unwrap_or_default().to_owned(),
+            subject_id: joined["subject_id"].as_str().unwrap_or_default().to_owned(),
+            agreement_version: joined["agreement_version"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            terms_version: joined["terms_version"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            egress_probe_url: None,
+            ca_cert_pem: None,
+            tos_url: bootstrap["tos_url"].as_str().map(str::to_owned),
+            consent_text: bootstrap["consent_text"].as_str().map(str::to_owned),
+        };
+        if file_cfg.gateway_id.is_empty() || file_cfg.report_token.is_empty() {
+            return Err("入网响应缺少必要字段".into());
+        }
+        let local = config_from_file(&file_cfg);
+        meow_iroh::save_edge_config_file(&edge_config_path(), &file_cfg)?;
+        Ok(local)
+    }
+
+    fn revoke(&self, cfg: &LocalConfig) -> Result<(), String> {
+        let url = format!(
+            "{}/api/v1/billing/wallet/revoke",
+            cfg.controller_url.trim_end_matches('/')
+        );
+        let resp = http_client()?
+            .post(&url)
+            .bearer_auth(&cfg.wallet_token)
+            .json(&json!({"edge_id": cfg.edge_id, "reason": "user opted out"}))
+            .send()
+            .map_err(|e| format!("撤销授权失败：{e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("撤销授权被拒绝（HTTP {}）", resp.status().as_u16()));
+        }
+        let _ = meow_iroh::send_command(meow_iroh::ControlCommand::Stop);
+        let _ = std::fs::remove_file(edge_config_path());
+        Ok(())
+    }
+}
+
+/// Helper for tests: parse a `WalletSummary` JSON payload without HTTP.
+pub fn wallet_info_from_json(value: &Value) -> Result<WalletInfo, String> {
+    serde_json::from_value(value.clone()).map_err(|e| format!("invalid wallet summary: {e}"))
+}
+
+/// Check a private file path has mode 0600 on unix (used in tests).
+#[cfg(unix)]
+pub fn is_private(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o777 == 0o600)
+        .unwrap_or(false)
+}
