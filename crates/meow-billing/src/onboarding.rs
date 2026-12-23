@@ -25,6 +25,7 @@ use crate::authenticity::EdgeEligibilityView;
 /// Mirrors `meow-control-plane::ownership::CURRENT_AGREEMENT_VERSION`.
 pub const CURRENT_EDGE_AGREEMENT_VERSION: &str = "residential-edge-v1";
 pub const INVITE_CODE_PREFIX: &str = "inv-";
+pub const WALLET_TOKEN_PREFIX: &str = "wlt-";
 pub const INVITE_CODE_BYTES: usize = 18;
 pub const DEFAULT_INVITE_TTL_SECS: u64 = 3600;
 pub const MAX_INVITE_TTL_SECS: u64 = 30 * 86_400;
@@ -53,6 +54,11 @@ pub fn generate_invite_code() -> String {
 /// Generate a per-edge egress reporting token (`rpt-<36 lowercase hex>`).
 pub fn generate_report_token() -> String {
     generate_secret_code("rpt-")
+}
+
+/// Generate a read-only wallet token for the desktop GUI (`wlt-<36 hex>`).
+pub fn generate_wallet_token() -> String {
+    generate_secret_code(WALLET_TOKEN_PREFIX)
 }
 
 /// SHA-256 digest of an invite code, hex-encoded. The only form persisted.
@@ -162,6 +168,9 @@ pub struct Invite {
     pub joined_edges: Vec<String>,
     #[serde(default)]
     pub report_tokens: Vec<ReportToken>,
+    /// Hash of the read-only wallet token handed to the desktop GUI on join.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet_token_hash: Option<String>,
 }
 
 impl Invite {
@@ -173,6 +182,13 @@ impl Invite {
 /// Redacted invite view returned by admin listing (never includes a code).
 pub type InviteView = Invite;
 
+/// Scope granted by a read-only wallet token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletScope {
+    pub owner_id: String,
+    pub subject_id: String,
+}
+
 /// Durable invite storage hook. The controller persists to
 /// `billing.invites_file` (0700 dir / 0600 file / atomic rewrite).
 pub trait InviteStore: Send + Sync {
@@ -180,6 +196,21 @@ pub trait InviteStore: Send + Sync {
     fn get(&self, code_hash: &str) -> Option<Invite>;
     fn update(&self, invite: Invite) -> Result<(), String>;
     fn list(&self) -> Vec<Invite>;
+
+    /// Resolve a read-only wallet token digest to its owner/subject scope.
+    /// A revoked invite immediately invalidates its wallet token.
+    fn wallet_scope(&self, token_hash: &str) -> Option<WalletScope> {
+        self.list()
+            .into_iter()
+            .find(|invite| {
+                invite.revoked_ts_ms.is_none()
+                    && invite.wallet_token_hash.as_deref() == Some(token_hash)
+            })
+            .map(|invite| WalletScope {
+                owner_id: invite.owner_id,
+                subject_id: invite.subject_id,
+            })
+    }
 
     /// Verify a per-edge egress report token digest is bound to `edge_id`.
     fn verify_report_token(&self, token_hash: &str, edge_id: &str) -> bool {
@@ -273,6 +304,8 @@ pub struct JoinResponse {
     pub bootstrap: InviteBootstrap,
     /// Per-edge token authorizing only egress IP reports (never ingest reserve/finalize).
     pub report_token: String,
+    /// Read-only token for the desktop GUI wallet summary (rotated on rejoin).
+    pub wallet_token: String,
     pub edge: Option<EdgeEligibilityView>,
     pub already_joined: bool,
 }
@@ -378,6 +411,7 @@ pub fn issue_invite(
         revoked_reason: None,
         joined_edges: Vec::new(),
         report_tokens: Vec::new(),
+        wallet_token_hash: None,
     };
     store.insert(invite.clone()).map_err(InviteError::Storage)?;
     Ok((code, invite))
@@ -570,6 +604,10 @@ pub fn complete_join(
         token_hash: hash_invite_code(&report_token),
         edge_id: req.endpoint_id.clone(),
     });
+    // Rotate the read-only wallet token on every join; only its digest is
+    // persisted, so the plaintext lives solely in the local edge.json.
+    let wallet_token = generate_wallet_token();
+    invite.wallet_token_hash = Some(hash_invite_code(&wallet_token));
     if !already_joined {
         invite.uses = invite.uses.saturating_add(1);
         invite.joined_edges.push(req.endpoint_id.clone());
@@ -600,6 +638,7 @@ pub fn complete_join(
         terms_version,
         bootstrap: invite.bootstrap,
         report_token,
+        wallet_token,
         edge: edge_view,
         already_joined,
     })

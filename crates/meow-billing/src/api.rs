@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, Request, StatusCode};
+use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -25,10 +25,10 @@ use crate::authenticity::{
     EligibilityEvent, EligibilityStatus, TermsAcceptance,
 };
 use crate::ledger::Ledger;
-use crate::model::{BillingError, BillingEvent};
+use crate::model::{BillingError, BillingEvent, EntryKind};
 use crate::onboarding::{
-    complete_join, invite_audit_diff, issue_invite, revoke_invite, InviteError, InviteStore,
-    JoinRequest, NewInvite,
+    complete_join, hash_invite_code, invite_audit_diff, issue_invite, revoke_invite, InviteError,
+    InviteStore, JoinRequest, NewInvite, WalletScope, WALLET_TOKEN_PREFIX,
 };
 use crate::pricing::{BILLABLE_OUTCOME, MIN_BILLABLE_BYTES};
 use crate::rates::{NewRateCard, PricingError, PricingSnapshot, ProviderQuality, RateCard};
@@ -1995,7 +1995,133 @@ async fn post_join(
 pub fn billing_join_router(state: BillingApiState) -> Router {
     Router::new()
         .route("/api/v1/billing/join", post(post_join))
+        .route("/api/v1/billing/wallet/summary", get(get_wallet_summary))
+        .route("/api/v1/billing/wallet/revoke", post(post_wallet_revoke))
         .with_state(state)
+}
+
+fn wallet_scope_from_headers(headers: &HeaderMap, state: &BillingApiState) -> Option<WalletScope> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let token = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))?
+        .trim();
+    if !token.starts_with(WALLET_TOKEN_PREFIX) {
+        return None;
+    }
+    state.invites.wallet_scope(&hash_invite_code(token))
+}
+
+/// Read-only wallet summary for the desktop GUI, scoped by `wallet_token`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WalletSummary {
+    pub owner_id: String,
+    pub subject_id: String,
+    pub account_id: String,
+    pub today_contributed: i64,
+    pub total_earned: i64,
+    pub balance: i64,
+    pub hold: i64,
+    pub pending: i64,
+    pub available: i64,
+    pub entry_count: usize,
+}
+
+async fn get_wallet_summary(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+) -> Result<Json<WalletSummary>, ApiError> {
+    let scope = wallet_scope_from_headers(&headers, &state)
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    let account_id = format!("provider:{}", scope.owner_id);
+    let today = utc_day(now_ms());
+    let mut summary = WalletSummary {
+        owner_id: scope.owner_id,
+        subject_id: scope.subject_id,
+        account_id: account_id.clone(),
+        today_contributed: 0,
+        total_earned: 0,
+        balance: 0,
+        hold: 0,
+        pending: 0,
+        available: 0,
+        entry_count: 0,
+    };
+    if let Some((_, snap)) = state.ledger.account(&account_id) {
+        summary.balance = snap.balance;
+        summary.hold = snap.hold;
+        summary.pending = snap.pending;
+        summary.available = snap.available;
+        let entries = state.ledger.entries(&account_id, None, None);
+        summary.entry_count = entries.len();
+        for entry in entries {
+            if entry.kind == EntryKind::Credit {
+                summary.total_earned = summary.total_earned.saturating_add(entry.amount);
+                if utc_day(entry.ts_ms) == today {
+                    summary.today_contributed =
+                        summary.today_contributed.saturating_add(entry.amount);
+                }
+            }
+        }
+    }
+    Ok(Json(summary))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WalletRevokeRequest {
+    edge_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// Self-service revoke of this user's own edge authorization (no admin token).
+async fn post_wallet_revoke(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+    Json(body): Json<WalletRevokeRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let scope = wallet_scope_from_headers(&headers, &state)
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    let owner = state
+        .ownership
+        .get(&body.edge_id)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "edge not found"))?;
+    if owner.owner_id != scope.owner_id {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "edge belongs to another owner",
+        ));
+    }
+    let reason = body.reason.as_deref().unwrap_or("user opted out");
+    match state
+        .ownership
+        .revoke(&body.edge_id, &scope.owner_id, reason, now_ms())
+    {
+        Ok(view) => {
+            audit_to(
+                &state.audit,
+                &format!("wallet:{}", scope.owner_id),
+                "billing.wallet.revoke",
+                &body.edge_id,
+                "ok",
+                Some(json!({ "owner_id": view.owner_id, "active": view.active })),
+            );
+            Ok(Json(json!({ "edge": view })))
+        }
+        Err(err) => {
+            let api_err = ownership_error(&err);
+            audit_to(
+                &state.audit,
+                &format!("wallet:{}", scope.owner_id),
+                "billing.wallet.revoke",
+                &body.edge_id,
+                api_err.1,
+                None,
+            );
+            Err(api_err)
+        }
+    }
 }
 
 /// `POST /api/v1/billing/invites` — admin issues a one-time invite code.

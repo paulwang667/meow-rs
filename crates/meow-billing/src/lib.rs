@@ -33,11 +33,11 @@ pub use model::{
     LedgerEntry, OwnerType, ReconcileDiff, Reservation, Settlement,
 };
 pub use onboarding::{
-    complete_join, generate_invite_code, generate_report_token, hash_invite_code,
-    invite_audit_diff, issue_invite, revoke_invite, Invite, InviteBootstrap, InviteError,
-    InviteStore, JoinRequest, JoinResponse, MemoryInviteStore, NewInvite, ReportToken,
-    CURRENT_EDGE_AGREEMENT_VERSION, DEFAULT_INVITE_TTL_SECS, JOIN_ACTOR, MAX_INVITE_TTL_SECS,
-    MAX_INVITE_USES, MAX_RELAY_URLS,
+    complete_join, generate_invite_code, generate_report_token, generate_wallet_token,
+    hash_invite_code, invite_audit_diff, issue_invite, revoke_invite, Invite, InviteBootstrap,
+    InviteError, InviteStore, JoinRequest, JoinResponse, MemoryInviteStore, NewInvite, ReportToken,
+    WalletScope, CURRENT_EDGE_AGREEMENT_VERSION, DEFAULT_INVITE_TTL_SECS, JOIN_ACTOR,
+    MAX_INVITE_TTL_SECS, MAX_INVITE_USES, MAX_RELAY_URLS, WALLET_TOKEN_PREFIX,
 };
 pub use pricing::{
     default_reserve_points, is_billable, points, settlement_amounts, BILLABLE_OUTCOME,

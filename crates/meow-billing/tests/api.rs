@@ -2571,3 +2571,153 @@ async fn onboarding_invite_issue_join_and_revoke_flow() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(bad["error"], "invalid_invite_request");
 }
+
+#[tokio::test]
+async fn wallet_summary_and_self_revoke_are_scoped_to_owner() {
+    let f = fixture(Arc::new(StaticAuditSource::default()));
+    let edge = "a".repeat(64);
+    let other_edge = "b".repeat(64);
+    let (status, issued, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/invites",
+        Some("admin-token"),
+        Some(json!({
+            "owner_id": "owner-wallet",
+            "subject_id": "subject-wallet",
+            "bootstrap": { "gateway_id": "c".repeat(64) },
+            "max_uses": 2
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let code = issued["invite_code"].as_str().unwrap();
+    let (status, joined, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/join",
+        None,
+        Some(json!({
+            "invite_code": code,
+            "endpoint_id": edge,
+            "owner_consent": "self-owned",
+            "accepts_tos": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let wallet_token = joined["wallet_token"].as_str().unwrap().to_owned();
+    assert!(wallet_token.starts_with("wlt-") && wallet_token.len() == 40);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    f.ledger.link_edge(&edge, "owner-wallet");
+    f.ledger.reserve_default("trace-wallet", CRED, 10).unwrap();
+    f.ledger
+        .finalize(&meow_billing::BillingEvent {
+            trace_id: "trace-wallet".into(),
+            start_ts_ms: now - 1000,
+            end_ts_ms: now,
+            credential_hash: CRED.into(),
+            edge_id: edge.clone(),
+            outcome: "established".into(),
+            bytes_out: 5 * MIB as u64,
+            bytes_in: 5 * MIB as u64,
+            billable_bytes: 10 * MIB as u64,
+        })
+        .unwrap()
+        .expect("billable settlement");
+
+    let (status, _, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/wallet/summary",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/wallet/summary",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, summary, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/wallet/summary",
+        Some(&wallet_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(summary["owner_id"], "owner-wallet");
+    assert_eq!(summary["subject_id"], "subject-wallet");
+    assert_eq!(summary["account_id"], "provider:owner-wallet");
+    assert!(summary["total_earned"].as_i64().unwrap() > 0);
+    assert_eq!(summary["today_contributed"], summary["total_earned"]);
+    assert_eq!(summary["balance"], summary["total_earned"]);
+    assert_eq!(summary["pending"], summary["total_earned"]);
+    assert_eq!(summary["available"], 0);
+
+    // Self-service revoke cannot touch another owner's edge.
+    f.ownership
+        .bind_internal(
+            &other_edge,
+            "owner-other",
+            "residential-edge-v1",
+            "admin",
+            1,
+        )
+        .unwrap();
+    let (status, forbidden, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/wallet/revoke",
+        Some(&wallet_token),
+        Some(json!({"edge_id": other_edge})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(forbidden["error"], "edge belongs to another owner");
+
+    let (status, revoked, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/wallet/revoke",
+        Some(&wallet_token),
+        Some(json!({"edge_id": edge, "reason": "user opted out"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revoked["edge"]["active"], false);
+
+    // Revoking the invite also invalidates its wallet token.
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        &format!(
+            "/api/v1/billing/invites/{}/revoke",
+            issued["code_hash"].as_str().unwrap()
+        ),
+        Some("admin-token"),
+        Some(json!({"reason": "cancelled"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/wallet/summary",
+        Some(&wallet_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
