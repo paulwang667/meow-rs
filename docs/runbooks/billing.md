@@ -124,6 +124,6 @@
 
 ### 阶段 2 GUI 与本地控制（fenestra）
 
-- 启动 `meow-edge-gui`（纯 Rust fenestra 原生窗口，无 WebView），首次打开输入邀请码/链接并点一次「同意并开启」；已有 `~/.meow/edge.json` 时自动进入主窗口，显示「今日贡献 / 累计积分 / 明日可用」与贡献开关、明细、退出并撤销授权。
+- 启动 `meow-edge-gui`（纯 Rust fenestra 原生窗口，无 WebView），首次打开粘贴邀请码或完整邀请链接（链接会自动回填服务平台地址并归一化大小写）→ 阅读说明 → 点一次「同意并开启」；入网写出 `~/.meow/edge.json` 后自动安装/刷新当前用户级后台服务（macOS LaunchAgent `io.github.meow-rs.edge` / Linux `systemd --user` 的 `meow-edge.service` / Windows `meow-edge` 登录计划任务，均无需管理员权限），服务未就绪或未运行时主界面给出状态并用「启动服务」重试；已有 `~/.meow/edge.json` 时直接进入主窗口，显示「今日贡献 / 累计积分 / 明日可用」与贡献开关、明细；「退出并撤销授权」需在确认弹窗二次确认，成功后停止并卸载后台服务、清除本机配置。
 - 本地控制不监听端口：`~/.meow/edge-status.json`（0600）由 edge 每秒刷新，`~/.meow/edge-command.json`（0600）承载 `pause`/`resume`/`stop`；可用 `meow iroh-edge-control status|pause|resume|stop` 检查或操作；关闭 GUI 窗口不影响后台服务。
 - join 响应中的 `wallet_token`（`wlt-...`，仅存 SHA-256，重连轮换）写入 `~/.meow/edge.json`，仅供 GUI 调用 `GET /api/v1/billing/wallet/summary`（只读本人 provider 账户汇总）与 `POST /api/v1/billing/wallet/revoke`（自助撤销本人 edge 授权，不能操作他人 edge）。撤销邀请码会立即使其 `wallet_token` 失效。
