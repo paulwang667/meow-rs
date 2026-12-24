@@ -41,3 +41,31 @@ test('write actions call the existing gateway endpoints with encoded path segmen
   assert.match(script, /api\("\/api\/iroh\/edges\/" \+ encodeURIComponent\(rid\), \{ method: "DELETE" \}\)/);
   assert.match(script, /\/api\/iroh\/sticky\/" \+ encodeURIComponent\(group\)/);
 });
+
+test('tabs and confirmation dialog implement the accessibility contract', () => {
+  assert.match(html, /id="tabs"[^>]*role="tablist"/);
+  for (const tab of ['overview', 'edges', 'sticky', 'audit', 'meters', 'alerts', 'egress']) {
+    assert.match(
+      html,
+      new RegExp(`role="tab"[^>]*id="tab-${tab}"[^>]*aria-controls="panel-${tab}"[^>]*aria-selected="(true|false)"`),
+      `tab ${tab} missing role/aria-controls/aria-selected`,
+    );
+    assert.match(
+      html,
+      new RegExp(`id="panel-${tab}"[^>]*role="tabpanel"[^>]*aria-labelledby="tab-${tab}"`),
+      `panel ${tab} missing role/aria-labelledby`,
+    );
+  }
+  assert.match(script, /setAttribute\("aria-selected"/);
+  assert.match(script, /ArrowRight/);
+  assert.match(script, /e\.key !== "Tab"/);
+  assert.match(script, /previous\.isConnected/);
+  assert.match(html, /role="dialog" aria-modal="true" aria-labelledby="modal-title"/);
+});
+
+test('console renders the full admission list and acknowledges alerts by id', () => {
+  assert.match(script, /admission: "\/api\/iroh\/admission"/);
+  assert.match(script, /\/api\/iroh\/alerts\/" \+ encodeURIComponent\(String\(aid\)\) \+ "\/ack"/);
+  assert.match(script, /admission_enabled !== false/);
+  assert.doesNotMatch(html, /准入名单全量不在现有 API 中暴露/);
+});

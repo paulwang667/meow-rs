@@ -239,6 +239,7 @@ every other API route):
 
 ```bash
 curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/edges
+curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/admission
 curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/sticky
 curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/audit
 curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/meters
@@ -251,6 +252,10 @@ curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/alerts
   `endpoint_id`, self-observed `egress_ip`, `connected_secs` and live
   `active_streams` (P1-2). `enabled: false` means no gateway is configured in
   this process (no `type: iroh` proxy was parsed).
+- `GET /api/iroh/admission` — the full admission list including registered
+  edges that are currently offline: `endpoint_id`, `label`, `token_required`
+  (SEC-01), and `connected`. `admission_enabled: false` means accept-any mode
+  and the list is empty.
 - `GET /api/iroh/sticky` — every live `residential-pool`'s `targeting`, TTL,
   `retry_max`, `sticky_strict`, `(credential, session) → edge` bindings with
   `expires_in_ms`, and per-edge breaker state. Built from the tunnel's current
@@ -262,11 +267,20 @@ curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/alerts
 - `GET /api/iroh/egress` — each edge's self-observed public IP, observation and
   change timestamps, drift count, and other edges sharing the same IP.
 - `GET /api/iroh/alerts` — bounded alert log: `edge_offline`, `exit_drift`,
-  `duplicate_exit`, `breaker_open`, `high_relay_ratio`.
+  `duplicate_exit`, `breaker_open`, `high_relay_ratio`, `sticky_fail_closed`,
+  `quota_exceeded`, `auth_banned`, `billing_backpressure`,
+  `billing_unavailable`. Each entry carries a process-stable `id` and an
+  `acked` flag. `POST /api/iroh/alerts/{id}/ack` acknowledges one alert
+  (404 once evicted); acknowledgement is in-memory and resets on restart.
 
 The GET views are pure snapshots: they never refresh a sliding TTL or re-pick
 an edge. ROUTE-01 adds write endpoints (all inheriting the controller's Bearer
-policy; none persist to the config file — a restart falls back to YAML):
+policy). Admission add/revoke persists to the runtime admission state file —
+`MEOW_IROH_ADMISSION_FILE`, defaulting to `~/.meow/gateway-admission.json`
+(0600, SHA-256 token digests only, never cleartext tokens) — so both survive a
+restart and config reloads; a recorded revoke outranks the YAML declaration
+until the operator re-admits the edge. The YAML config is never rewritten.
+Kick and sticky invalidation remain process-only:
 
 ```bash
 curl -X POST -H "Authorization: Bearer $SECRET" -H 'Content-Type: application/json' \
@@ -275,6 +289,7 @@ curl -X POST -H "Authorization: Bearer $SECRET" -H 'Content-Type: application/js
 curl -X POST -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/edges/<full-id>/kick
 curl -X DELETE -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/edges/<full-id>
 curl -X DELETE -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/sticky/residential/acme/s123
+curl -X POST -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/alerts/1/ack
 ```
 
 Builds without the `iroh` feature do not register these routes (404).
@@ -291,15 +306,17 @@ query parameter). With no controller secret configured it enters directly and
 shows a "无鉴权模式" chip.
 
 Tabs: 概览 (gateway id, admission mode, relay URLs, KPI cards, latest alerts),
-节点 (live edges merged with egress and breaker state; add-admission form,
+节点 (live edges merged with the full admission list — offline admitted nodes
+stay visible and revocable — plus egress/breaker state; add-admission form,
 Kick, revoke), 会话绑定 (per-pool sticky bindings with TTL countdown and
 invalidate, breaker table), 审计 (client-side filter over the audit ring),
 计量 (per-credential bytes/quota bars + CSV/JSON export), 告警 (decoded alert
-kinds, read-only), 出口 (egress observation, drift and duplicate exits).
-Destructive actions go through a confirm dialog; every write is the same
-runtime-only mutation the REST endpoints expose (not persisted to YAML). The
-full admission allow-list and alert acknowledgement have no API yet, so the
-console does not show them.
+kinds with per-alert acknowledgement and unacknowledged counts), 出口 (egress
+observation, drift and duplicate exits). Destructive actions go through a
+confirm dialog with focus trap and focus restore; tabs expose
+`role="tab"`/`aria-selected` with arrow-key navigation. Admission add/revoke is
+the same persisted mutation the REST endpoints perform (never rewrites YAML);
+Kick and sticky invalidation are process-only.
 
 REST and console coverage:
 

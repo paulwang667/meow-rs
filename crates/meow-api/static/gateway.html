@@ -690,6 +690,14 @@ a:hover {
   font-weight: 650;
 }
 
+.tabs [role="tab"]:focus-visible {
+  outline-offset: -2px;
+}
+
+tr.acked td {
+  opacity: 0.55;
+}
+
 .tab-badge {
   min-width: 18px;
   padding: 1px 6px;
@@ -1373,19 +1381,19 @@ th.right {
         <button class="btn ghost" id="btn-key" data-action="change-key">更换密钥</button>
       </div>
     </div>
-    <nav class="tabs" id="tabs" aria-label="控制台分区">
-      <button data-action="tab" data-tab="overview" class="active">概览</button>
-      <button data-action="tab" data-tab="edges">节点 <span class="tab-badge" id="tb-edges"></span></button>
-      <button data-action="tab" data-tab="sticky">会话绑定 <span class="tab-badge" id="tb-sticky"></span></button>
-      <button data-action="tab" data-tab="audit">审计 <span class="tab-badge" id="tb-audit"></span></button>
-      <button data-action="tab" data-tab="meters">计量 <span class="tab-badge" id="tb-meters"></span></button>
-      <button data-action="tab" data-tab="alerts">告警 <span class="tab-badge" id="tb-alerts"></span></button>
-      <button data-action="tab" data-tab="egress">出口 <span class="tab-badge" id="tb-egress"></span></button>
+    <nav class="tabs" id="tabs" role="tablist" aria-label="控制台分区">
+      <button type="button" role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true" tabindex="0" data-action="tab" data-tab="overview" class="active">概览</button>
+      <button type="button" role="tab" id="tab-edges" aria-controls="panel-edges" aria-selected="false" tabindex="-1" data-action="tab" data-tab="edges">节点 <span class="tab-badge" id="tb-edges"></span></button>
+      <button type="button" role="tab" id="tab-sticky" aria-controls="panel-sticky" aria-selected="false" tabindex="-1" data-action="tab" data-tab="sticky">会话绑定 <span class="tab-badge" id="tb-sticky"></span></button>
+      <button type="button" role="tab" id="tab-audit" aria-controls="panel-audit" aria-selected="false" tabindex="-1" data-action="tab" data-tab="audit">审计 <span class="tab-badge" id="tb-audit"></span></button>
+      <button type="button" role="tab" id="tab-meters" aria-controls="panel-meters" aria-selected="false" tabindex="-1" data-action="tab" data-tab="meters">计量 <span class="tab-badge" id="tb-meters"></span></button>
+      <button type="button" role="tab" id="tab-alerts" aria-controls="panel-alerts" aria-selected="false" tabindex="-1" data-action="tab" data-tab="alerts">告警 <span class="tab-badge" id="tb-alerts"></span></button>
+      <button type="button" role="tab" id="tab-egress" aria-controls="panel-egress" aria-selected="false" tabindex="-1" data-action="tab" data-tab="egress">出口 <span class="tab-badge" id="tb-egress"></span></button>
     </nav>
   </header>
 
   <main>
-    <section class="panel" id="panel-overview">
+    <section class="panel" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" tabindex="-1">
       <div class="page-head">
         <div class="eyebrow">概览</div>
         <h2 class="page-title">网关实时状态</h2>
@@ -1398,15 +1406,15 @@ th.right {
         <div class="card" id="ov-alerts"></div>
       </div>
       <div class="card note">
-        <b>运维提示：</b>本页所有写操作（准入、Kick、撤销、失效绑定）只作用于当前进程内存，<b>不会回写 YAML 配置文件</b>，重启后以配置文件为准。配置重载不会从准入名单中驱逐已被移除的节点，需重启网关。审计与告警为进程内环形缓冲，重启清空；鉴权沿用控制器密钥，无独立 RBAC。
+        <b>运维提示：</b>准入与撤销会写入本地准入状态文件（<span class="mono">MEOW_IROH_ADMISSION_FILE</span>，默认 <span class="mono">~/.meow/gateway-admission.json</span>），重启与配置重载后保持，<b>不会回写 YAML 配置文件</b>；被撤销的 YAML 节点需在控制台重新添加准入才会恢复。Kick 与失效绑定仅作用于当前进程。审计、计量、告警（含确认状态）为进程内数据，重启清空；鉴权沿用控制器密钥，无独立 RBAC。
       </div>
     </section>
 
-    <section class="panel hidden" id="panel-edges">
+    <section class="panel hidden" id="panel-edges" role="tabpanel" aria-labelledby="tab-edges" tabindex="-1">
       <div class="page-head">
         <div class="eyebrow">节点</div>
         <h2 class="page-title">在线节点与准入</h2>
-        <p class="page-desc">查看当前已连接的 edge，添加或撤销准入，必要时断开连接；写操作只作用于当前进程内存。</p>
+        <p class="page-desc">合并展示在线连接与完整准入名单（含已准入未连接的节点）；可添加或撤销准入、断开连接。运行时准入改动持久化到本地状态文件，重启与配置重载后保持。</p>
       </div>
       <div class="toolbar">
         <input id="edge-search" class="search" placeholder="按 endpoint id 或出口地址筛选" autocomplete="off" spellcheck="false">
@@ -1430,7 +1438,7 @@ th.right {
             <input id="allow-token" name="token" type="password" placeholder="留空 = 旧版无 token 准入" autocomplete="new-password">
           </label>
         </div>
-        <p class="hint">Token 仅保存 SHA-256 摘要，明文不会留存或回显；准入仅作用于当前进程内存，不写入 YAML，重启后以配置文件为准。</p>
+        <p class="hint">Token 仅保存 SHA-256 摘要，明文不会留存或回显；准入写入本地状态文件并在重启/配置重载后保持，不回写 YAML。</p>
         <div class="form-actions">
           <button type="submit" class="btn primary">确认准入</button>
           <button type="button" class="btn" data-action="allow-cancel">取消</button>
@@ -1439,15 +1447,15 @@ th.right {
       <div class="table-wrap">
         <table>
           <thead><tr>
-            <th>节点 Endpoint</th><th>出口地址</th><th>连接时长</th><th class="right">活跃流</th><th>熔断</th><th>操作</th>
+            <th>节点 Endpoint</th><th>标签</th><th>状态</th><th>出口地址</th><th>连接时长</th><th class="right">活跃流</th><th>熔断</th><th>操作</th>
           </tr></thead>
           <tbody id="edges-rows"></tbody>
         </table>
       </div>
-      <p class="hint">仅显示当前在线节点；准入名单全量不在现有 API 中暴露。Kick 只断开连接并允许自动重连，撤销准入会同时移除白名单并断开连接。</p>
+      <p class="hint">列表合并在线连接（<span class="mono">/api/iroh/edges</span>）与完整准入名单（<span class="mono">/api/iroh/admission</span>）；已准入未连接的节点同样显示并可撤销。Kick 只断开连接并允许自动重连；撤销准入会移除白名单、断开连接并写入本地状态文件（<span class="mono">MEOW_IROH_ADMISSION_FILE</span>，默认 <span class="mono">~/.meow/gateway-admission.json</span>），不回写 YAML。被撤销的 YAML 节点在重新添加准入前不会随重启或配置重载恢复。</p>
     </section>
 
-    <section class="panel hidden" id="panel-sticky">
+    <section class="panel hidden" id="panel-sticky" role="tabpanel" aria-labelledby="tab-sticky" tabindex="-1">
       <div class="page-head">
         <div class="eyebrow">会话绑定</div>
         <h2 class="page-title">粘性会话与熔断器</h2>
@@ -1456,7 +1464,7 @@ th.right {
       <div id="sticky-body"></div>
     </section>
 
-    <section class="panel hidden" id="panel-audit">
+    <section class="panel hidden" id="panel-audit" role="tabpanel" aria-labelledby="tab-audit" tabindex="-1">
       <div class="page-head">
         <div class="eyebrow">审计</div>
         <h2 class="page-title">连接审计</h2>
@@ -1489,7 +1497,7 @@ th.right {
       <p class="hint">审计是进程内环形缓冲，最多保留 2048 条、重启清空；只记录目标地址与端口、时间、转发量与结果，不保存传输内容。列表显示最新 300 条筛选结果。</p>
     </section>
 
-    <section class="panel hidden" id="panel-meters">
+    <section class="panel hidden" id="panel-meters" role="tabpanel" aria-labelledby="tab-meters" tabindex="-1">
       <div class="page-head">
         <div class="eyebrow">计量</div>
         <h2 class="page-title">凭证计量与配额</h2>
@@ -1511,17 +1519,18 @@ th.right {
       <p class="hint">计数为进程内累计（重启清零）；配额为网关当前生效值，未设置配额显示「不限」。</p>
     </section>
 
-    <section class="panel hidden" id="panel-alerts">
+    <section class="panel hidden" id="panel-alerts" role="tabpanel" aria-labelledby="tab-alerts" tabindex="-1">
       <div class="page-head">
         <div class="eyebrow">告警</div>
         <h2 class="page-title">告警事件</h2>
-        <p class="page-desc">节点离线、出口漂移、重复出口、熔断、配额与计费异常等事件，按最新时间倒序展示。</p>
+        <p class="page-desc">节点离线、出口漂移、重复出口、熔断、配额与计费异常等事件，按最新时间倒序展示；可逐条确认。</p>
       </div>
+      <div class="toolbar"><span id="alerts-summary" class="muted"></span></div>
       <div class="table-wrap" id="alerts-body"></div>
-      <p class="hint">告警仅保留在进程内存中，重启清空；当前没有确认或静默接口，本页只读展示。</p>
+      <p class="hint">告警仅保留在进程内存中（进程内环形缓冲），重启清空；可逐条确认，用于区分已处理与待跟进事件，确认状态同样只在当前进程内保留、重启后重置。</p>
     </section>
 
-    <section class="panel hidden" id="panel-egress">
+    <section class="panel hidden" id="panel-egress" role="tabpanel" aria-labelledby="tab-egress" tabindex="-1">
       <div class="page-head">
         <div class="eyebrow">出口</div>
         <h2 class="page-title">出口观测</h2>
@@ -1556,7 +1565,7 @@ th.right {
     tab: "overview",
     auto: true,
     loading: false,
-    data: { edges: null, sticky: null, audit: null, export: null, alerts: null, egress: null },
+    data: { edges: null, admission: null, sticky: null, audit: null, export: null, alerts: null, egress: null },
     fetchedAt: {},
     edgeFilter: "",
     auditFilter: { credential: "", outcome: "", edge: "", q: "" },
@@ -1657,26 +1666,53 @@ th.right {
   function confirmDialog(opts) {
     return new Promise(function (resolve) {
       var root = $("modal-root");
+      var previous = document.activeElement;
       var danger = !!opts.danger;
       root.innerHTML =
-        '<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true">' +
-        "<h3>" + esc(opts.title) + "</h3><p>" + esc(opts.body) + "</p>" +
+        '<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1">' +
+        '<h3 id="modal-title">' + esc(opts.title) + "</h3><p>" + esc(opts.body) + "</p>" +
         '<div class="modal-actions">' +
         '<button type="button" class="btn" data-modal="cancel">\u53d6\u6d88</button>' +
         '<button type="button" class="btn ' + (danger ? "danger" : "primary") + '" data-modal="ok">' + esc(opts.label || "\u786e\u8ba4") + "</button>" +
         "</div></div></div>";
+      var modal = root.querySelector(".modal");
+      var cancelBtn = root.querySelector('[data-modal="cancel"]');
+      var okBtn = root.querySelector('[data-modal="ok"]');
+      function focusables() {
+        if (!modal) return [];
+        var nodes = modal.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+        return Array.prototype.slice.call(nodes).filter(function (el) { return !el.disabled; });
+      }
       function close(ok) {
         root.innerHTML = "";
-        document.removeEventListener("keydown", onKey);
+        document.removeEventListener("keydown", onKey, true);
+        if (previous && previous.isConnected && typeof previous.focus === "function") {
+          try { previous.focus(); } catch (e) { /* ignore */ }
+        }
         resolve(ok);
       }
-      function onKey(e) { if (e.key === "Escape") close(false); }
-      document.addEventListener("keydown", onKey);
-      root.querySelector('[data-modal="cancel"]').onclick = function () { close(false); };
-      root.querySelector('[data-modal="ok"]').onclick = function () { close(true); };
+      function onKey(e) {
+        if (e.key === "Escape") { e.preventDefault(); close(false); return; }
+        if (e.key !== "Tab") return;
+        var items = focusables();
+        if (items.length === 0) { e.preventDefault(); return; }
+        var first = items[0];
+        var last = items[items.length - 1];
+        var active = document.activeElement;
+        if (e.shiftKey) {
+          if (active === first || !modal.contains(active)) { e.preventDefault(); last.focus(); }
+        } else if (active === last || !modal.contains(active)) {
+          e.preventDefault(); first.focus();
+        }
+      }
+      document.addEventListener("keydown", onKey, true);
+      cancelBtn.onclick = function () { close(false); };
+      okBtn.onclick = function () { close(true); };
       root.querySelector(".modal-backdrop").addEventListener("click", function (e) {
         if (e.target === e.currentTarget) close(false);
       });
+      // Destructive confirmations open with focus on the safe choice.
+      try { (danger ? cancelBtn : okBtn).focus(); } catch (e) { /* ignore */ }
     });
   }
 
@@ -1749,6 +1785,7 @@ th.right {
 
   var FETCH_PATHS = {
     edges: "/api/iroh/edges",
+    admission: "/api/iroh/admission",
     sticky: "/api/iroh/sticky",
     audit: "/api/iroh/audit",
     export: "/api/iroh/meters/export?format=json",
@@ -1790,6 +1827,7 @@ th.right {
   // ── render: overview ──────────────────────────────────────────
   function renderOverview() {
     var edges = state.data.edges;
+    var admission = state.data.admission || {};
     var sticky = state.data.sticky || {};
     var alerts = state.data.alerts || {};
     var egress = state.data.egress || {};
@@ -1809,6 +1847,8 @@ th.right {
     var groups = safeArray(sticky.groups);
     var bindingTotal = groups.reduce(function (sum, g) { return sum + safeArray(g.bindings).length; }, 0);
     var alertList = safeArray(alerts.alerts);
+    var admissionList = safeArray(admission.entries);
+    var unackedAlerts = alertList.filter(function (a) { return !a.acked; }).length;
     var egressList = safeArray(egress.egress);
     var driftCount = egressList.filter(function (e) { return (Number(e.changes) || 0) > 0; }).length;
     var dupCount = egressList.filter(function (e) { return safeArray(e.duplicate_of).length > 0; }).length;
@@ -1818,11 +1858,14 @@ th.right {
       ? '<div class="banner danger"><div><b>\u5f53\u524d\u8fdb\u7a0b\u672a\u914d\u7f6e iroh \u7f51\u5173</b>\uff08\u914d\u7f6e\u4e2d\u6ca1\u6709 <span class="mono">type: iroh</span> \u4ee3\u7406\uff09\uff0c\u65e0\u6cd5\u63a5\u53d7\u8282\u70b9\u63a5\u5165\u3002\u4ecd\u53ef\u67e5\u770b\u5ba1\u8ba1\u3001\u8ba1\u91cf\u4e0e\u544a\u8b66\u7684\u8fdb\u7a0b\u5185\u5feb\u7167\u3002</div></div>'
       : "";
 
+    var admissionSub = admission.admission_enabled === false
+      ? "\u5f00\u653e\u6a21\u5f0f\uff08\u65e0\u767d\u540d\u5355\uff09"
+      : "\u51c6\u5165\u540d\u5355 " + admissionList.length + " \u6761";
     stats.innerHTML =
-      statCard("\u5728\u7ebf\u8282\u70b9", edgeList.length, "", "\u7f51\u5173\u5b9e\u65f6\u6ce8\u518c\u8868", true) +
+      statCard("\u5728\u7ebf\u8282\u70b9", edgeList.length, "", admissionSub, true) +
       statCard("\u6d3b\u8dc3\u6d41", activeTotal, activeTotal > 0 ? "accent" : "", "\u5f53\u524d\u96a7\u9053\u4e2d\u7684\u6d41\u6570") +
       statCard("\u4f1a\u8bdd\u7ed1\u5b9a", bindingTotal, "", groups.length + " \u4e2a pool \u7ec4") +
-      statCard("\u8fd1\u671f\u544a\u8b66", alertList.length, alertList.length > 0 ? "warn" : "", "\u8fdb\u7a0b\u5185\u73af\u5f62\u7f13\u51b2") +
+      statCard("\u5f85\u786e\u8ba4\u544a\u8b66", unackedAlerts, unackedAlerts > 0 ? "warn" : "", "\u5171 " + alertList.length + " \u6761") +
       statCard("\u51fa\u53e3\u5f02\u5e38", driftCount + dupCount, (driftCount + dupCount) > 0 ? "warn" : "", "\u6f02\u79fb " + driftCount + " / \u91cd\u590d " + dupCount);
 
     var relayHtml = safeArray(edges.relay_urls).length
@@ -1849,7 +1892,9 @@ th.right {
         ? '<div class="empty small">\u6682\u65e0\u544a\u8b66</div>'
         : '<div class="table-wrap"><table><tbody>' + latest.map(function (a) {
             var d = decodeAlert(a.kind);
-            return "<tr><td>" + badge(d.level, d.title) + "</td><td>" + esc(d.detail) + '</td><td class="muted mono nowrap">' + esc(fmtShortTime(a.ts_ms)) + "</td></tr>";
+            return "<tr" + (a.acked ? ' class="acked"' : "") + "><td>" + badge(d.level, d.title) +
+              (a.acked ? ' <span class="muted">\u5df2\u786e\u8ba4</span>' : "") +
+              "</td><td>" + esc(d.detail) + '</td><td class="muted mono nowrap">' + esc(fmtShortTime(a.ts_ms)) + "</td></tr>";
           }).join("") + "</tbody></table></div>");
 
     void egressList;
@@ -1884,6 +1929,9 @@ th.right {
   function renderEdgesRows() {
     var edges = state.data.edges || {};
     var edgeList = safeArray(edges.edges);
+    var admission = state.data.admission || {};
+    var admissionList = safeArray(admission.entries);
+    var revokeAvailable = admission.admission_enabled !== false;
     var sticky = state.data.sticky || {};
     var egress = state.data.egress || {};
     var filter = state.edgeFilter.trim().toLowerCase();
@@ -1897,24 +1945,56 @@ th.right {
     var egressMap = {};
     safeArray(egress.egress).forEach(function (e) { egressMap[e.endpoint_id] = e; });
 
-    var list = edgeList.filter(function (e) {
-      if (!filter) return true;
-      return String(e.endpoint_id || "").toLowerCase().indexOf(filter) >= 0 ||
-        String(e.egress_ip || "").toLowerCase().indexOf(filter) >= 0;
+    // Merge the live registry with the full admission list: admitted edges
+    // stay visible (and revocable) while offline.
+    var liveMap = {};
+    edgeList.forEach(function (e) { liveMap[e.endpoint_id] = e; });
+    var rowMap = {};
+    var order = [];
+    admissionList.forEach(function (a) {
+      var id = String(a.endpoint_id || "");
+      if (!id || rowMap[id]) return;
+      rowMap[id] = { id: id, adm: a, live: liveMap[id] || null };
+      order.push(id);
     });
-    $("edges-summary").textContent = "\u663e\u793a " + list.length + " / \u5171 " + edgeList.length + " \u4e2a\u8282\u70b9";
+    edgeList.forEach(function (e) {
+      var id = String(e.endpoint_id || "");
+      if (!id || rowMap[id]) return;
+      rowMap[id] = { id: id, adm: null, live: e };
+      order.push(id);
+    });
+    var rows = order.map(function (id) { return rowMap[id]; });
+    rows.sort(function (a, b) {
+      if (!!a.live !== !!b.live) return a.live ? -1 : 1;
+      return a.id.localeCompare(b.id);
+    });
 
-    if (list.length === 0) {
-      $("edges-rows").innerHTML = emptyRow(6, edgeList.length === 0 ? "\u5f53\u524d\u6ca1\u6709\u5df2\u8fde\u63a5\u7684\u8282\u70b9" : "\u6ca1\u6709\u5339\u914d\u7684\u8282\u70b9");
+    var onlineCount = rows.filter(function (r) { return r.live; }).length;
+    var filtered = rows.filter(function (r) {
+      if (!filter) return true;
+      var label = r.adm && r.adm.label ? r.adm.label : "";
+      return r.id.toLowerCase().indexOf(filter) >= 0 ||
+        String(label).toLowerCase().indexOf(filter) >= 0 ||
+        String((r.live && r.live.egress_ip) || "").toLowerCase().indexOf(filter) >= 0;
+    });
+    $("edges-summary").textContent = "\u5728\u7ebf " + onlineCount + " / \u5171 " + rows.length + " \u4e2a\u8282\u70b9" +
+      (filter ? " \u00b7 \u7b5b\u9009\u540e " + filtered.length + " \u4e2a" : "");
+
+    if (filtered.length === 0) {
+      $("edges-rows").innerHTML = emptyRow(8, rows.length === 0 ? "\u5f53\u524d\u6ca1\u6709\u5728\u7ebf\u8282\u70b9\uff0c\u51c6\u5165\u540d\u5355\u4e5f\u4e3a\u7a7a" : "\u6ca1\u6709\u5339\u914d\u7684\u8282\u70b9");
       return;
     }
-    $("edges-rows").innerHTML = list.map(function (e) {
-      var id = String(e.endpoint_id || "");
+    $("edges-rows").innerHTML = filtered.map(function (row) {
+      var id = row.id;
+      var adm = row.adm;
+      var live = row.live;
       var eg = egressMap[id] || {};
       var badges = [];
-      if ((Number(eg.changes) || 0) > 0) badges.push(badge("warn", "\u6f02\u79fb " + eg.changes + " \u6b21"));
-      if (safeArray(eg.duplicate_of).length > 0) badges.push(badge("danger", "\u91cd\u590d\u51fa\u53e3"));
-      var breaker = breakerMap[id];
+      if (live) {
+        if ((Number(eg.changes) || 0) > 0) badges.push(badge("warn", "\u6f02\u79fb " + eg.changes + " \u6b21"));
+        if (safeArray(eg.duplicate_of).length > 0) badges.push(badge("danger", "\u91cd\u590d\u51fa\u53e3"));
+      }
+      var breaker = live ? breakerMap[id] : null;
       var breakerHtml = "\u2014";
       if (breaker) {
         var phase = breaker.phase === "open" ? "\u6253\u5f00" : breaker.phase === "half_open" ? "\u534a\u5f00" : "\u6b63\u5e38";
@@ -1924,18 +2004,30 @@ th.right {
           : (breaker.failures ? ' <span class="muted">\u5931\u8d25 ' + esc(breaker.failures) + "</span>" : "");
         breakerHtml = badge(level, phase + " " + (breaker.phase || "")) + extra;
       }
+      var labelCell = '<span class="muted">\u2014</span>';
+      if (adm && adm.label) {
+        labelCell = esc(adm.label) + (adm.token_required ? ' <span class="badge info">token</span>' : "");
+      }
+      var statusCell = live ? badge("ok", "\u5728\u7ebf") : badge("neutral", "\u51c6\u5165\u672a\u8fde\u63a5");
+      var actions = "";
+      if (live) {
+        actions += '<button type="button" class="btn sm" data-action="kick" data-id="' + esc(id) + '">Kick</button>';
+      }
+      if (revokeAvailable) {
+        actions += '<button type="button" class="btn sm danger" data-action="revoke" data-id="' + esc(id) + '">\u64a4\u9500\u51c6\u5165</button>';
+      }
+      if (!actions) actions = '<span class="muted">\u2014</span>';
       return "<tr>" +
         '<td><span class="mono" title="' + esc(id) + '">' + esc(shortId(id)) + "</span> " +
           '<button type="button" class="btn link" data-action="copy" data-copy="' + esc(id) + '">\u590d\u5236</button></td>' +
-        "<td>" + (e.egress_ip ? '<span class="mono">' + esc(e.egress_ip) + "</span>" : '<span class="muted">\u2014</span>') +
+        "<td>" + labelCell + "</td>" +
+        "<td>" + statusCell + "</td>" +
+        "<td>" + (live && live.egress_ip ? '<span class="mono">' + esc(live.egress_ip) + "</span>" : '<span class="muted">\u2014</span>') +
           (badges.length ? " " + badges.join(" ") : "") + "</td>" +
-        "<td>" + esc(fmtDuration(e.connected_secs)) + "</td>" +
-        '<td class="right">' + esc(e.active_streams == null ? 0 : e.active_streams) + "</td>" +
+        "<td>" + (live ? esc(fmtDuration(live.connected_secs)) : '<span class="muted">\u2014</span>') + "</td>" +
+        '<td class="right">' + (live ? esc(live.active_streams == null ? 0 : live.active_streams) : '<span class="muted">\u2014</span>') + "</td>" +
         "<td>" + breakerHtml + "</td>" +
-        '<td class="actions">' +
-          '<button type="button" class="btn sm" data-action="kick" data-id="' + esc(id) + '">Kick</button>' +
-          '<button type="button" class="btn sm danger" data-action="revoke" data-id="' + esc(id) + '">\u64a4\u9500\u51c6\u5165</button>' +
-        "</td></tr>";
+        '<td class="actions">' + actions + "</td></tr>";
     }).join("");
   }
 
@@ -2137,19 +2229,29 @@ th.right {
   function renderAlerts() {
     var alerts = state.data.alerts;
     var box = $("alerts-body");
+    var summary = $("alerts-summary");
     if (!alerts) {
+      if (summary) summary.textContent = "\u52a0\u8f7d\u4e2d\u2026";
       box.innerHTML = '<div class="empty">\u6b63\u5728\u8bfb\u53d6\u5feb\u7167\u2026</div>';
       return;
     }
     var list = safeArray(alerts.alerts).slice().sort(function (a, b) { return (b.ts_ms || 0) - (a.ts_ms || 0); });
+    var unacked = list.filter(function (a) { return !a.acked; }).length;
+    if (summary) summary.textContent = "\u5f85\u786e\u8ba4 " + unacked + " / \u5171 " + list.length + " \u6761";
     if (list.length === 0) {
       box.innerHTML = '<div class="empty">\u6682\u65e0\u544a\u8b66</div>';
       return;
     }
-    box.innerHTML = '<table><thead><tr><th>\u65f6\u95f4</th><th>\u7ea7\u522b</th><th>\u4e8b\u4ef6</th><th>\u8be6\u60c5</th><th>trace</th></tr></thead><tbody>' +
+    box.innerHTML = '<table><thead><tr><th>\u65f6\u95f4</th><th>\u7ea7\u522b</th><th>\u4e8b\u4ef6</th><th>\u8be6\u60c5</th><th>trace</th><th>\u64cd\u4f5c</th></tr></thead><tbody>' +
       list.map(function (a) {
         var d = decodeAlert(a.kind);
-        return "<tr>" +
+        var hasId = typeof a.id === "number" && isFinite(a.id);
+        var action = !hasId
+          ? '<span class="muted">\u2014</span>'
+          : (a.acked
+            ? '<span class="badge neutral">\u5df2\u786e\u8ba4</span>'
+            : '<button type="button" class="btn sm" data-action="ack-alert" data-id="' + esc(a.id) + '">\u786e\u8ba4</button>');
+        return "<tr" + (a.acked ? ' class="acked"' : "") + ">" +
           "<td>" + esc(fmtTime(a.ts_ms)) + "</td>" +
           "<td>" + badge(d.level, d.level === "danger" ? "\u9519\u8bef" : d.level === "warn" ? "\u8b66\u544a" : "\u4fe1\u606f") + "</td>" +
           "<td>" + esc(d.title) + "</td>" +
@@ -2157,6 +2259,7 @@ th.right {
           '<td>' + (a.trace_id
             ? '<button type="button" class="btn link" data-action="copy" data-copy="' + esc(a.trace_id) + '">' + esc(shortId(a.trace_id)) + "</button>"
             : '<span class="muted">\u2014</span>') + "</td>" +
+          '<td class="actions">' + action + "</td>" +
           "</tr>";
       }).join("") + "</tbody></table>";
   }
@@ -2215,7 +2318,7 @@ th.right {
     setBadge("tb-sticky", bindings);
     setBadge("tb-audit", safeArray(audit.events).length);
     setBadge("tb-meters", safeArray(state.data.export).length);
-    setBadge("tb-alerts", safeArray(alerts.alerts).length);
+    setBadge("tb-alerts", safeArray(alerts.alerts).filter(function (a) { return !a.acked; }).length);
     setBadge("tb-egress", safeArray(egress.egress).length);
   }
 
@@ -2240,7 +2343,10 @@ th.right {
     state.tab = tab;
     var buttons = document.querySelectorAll("#tabs [data-tab]");
     for (var i = 0; i < buttons.length; i += 1) {
-      buttons[i].classList.toggle("active", buttons[i].dataset.tab === tab);
+      var active = buttons[i].dataset.tab === tab;
+      buttons[i].classList.toggle("active", active);
+      buttons[i].setAttribute("aria-selected", active ? "true" : "false");
+      buttons[i].setAttribute("tabindex", active ? "0" : "-1");
     }
     var panels = document.querySelectorAll("main .panel");
     for (var j = 0; j < panels.length; j += 1) {
@@ -2369,6 +2475,22 @@ th.right {
     }
     if (action === "export") { return exportMeters(btn.dataset.format || "csv"); }
 
+    if (action === "ack-alert") {
+      var aid = Number(btn.dataset.id);
+      if (!isFinite(aid)) return Promise.resolve();
+      btn.disabled = true;
+      return api("/api/iroh/alerts/" + encodeURIComponent(String(aid)) + "/ack", { method: "POST" })
+        .then(function (res) {
+          toast(res && res.message ? res.message : "\u5df2\u786e\u8ba4", "success");
+          return refreshAll().then(function () { return true; });
+        })
+        .catch(function (err) {
+          btn.disabled = false;
+          if (err instanceof AuthError) { onUnauthorized(); return false; }
+          toast(err.message || "\u786e\u8ba4\u5931\u8d25", "error");
+          return false;
+        });
+    }
     if (action === "kick") {
       var kid = btn.dataset.id || "";
       return confirmDialog({
@@ -2387,7 +2509,7 @@ th.right {
       var rid = btn.dataset.id || "";
       return confirmDialog({
         title: "\u64a4\u9500\u8282\u70b9\u51c6\u5165\uff1f",
-        body: "\u5c06\u79fb\u9664 " + shortId(rid) + " \u7684\u51c6\u5165\u540d\u5355\u5e76\u65ad\u5f00\u5f53\u524d\u8fde\u63a5\uff0c\u8282\u70b9\u5c06\u65e0\u6cd5\u518d\u63a5\u5165\uff0c\u76f4\u5230\u91cd\u65b0\u6dfb\u52a0\u6216\u91cd\u542f\u7f51\u5173\uff08\u8fd0\u884c\u65f6\u6539\u52a8\u4e0d\u5199\u5165 YAML\uff09\u3002",
+        body: "\u5c06\u79fb\u9664 " + shortId(rid) + " \u7684\u51c6\u5165\u540d\u5355\u5e76\u65ad\u5f00\u5f53\u524d\u8fde\u63a5\uff1b\u64a4\u9500\u4f1a\u5199\u5165\u672c\u5730\u51c6\u5165\u72b6\u6001\u6587\u4ef6\uff0c\u91cd\u542f\u4e0e\u914d\u7f6e\u91cd\u8f7d\u540e\u4ecd\u7136\u751f\u6548\uff0c\u9700\u5728\u63a7\u5236\u53f0\u91cd\u65b0\u6dfb\u52a0\u51c6\u5165\u624d\u4f1a\u6062\u590d\uff08\u4e0d\u5199\u56de YAML\uff09\u3002",
         label: "\u64a4\u9500\u51c6\u5165",
         danger: true,
       }).then(function (ok) {
@@ -2456,6 +2578,24 @@ th.right {
       savedTheme = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
     }
     applyTheme(savedTheme);
+
+    document.addEventListener("keydown", function (e) {
+      var t = e.target;
+      if (!t || !t.closest) return;
+      var tab = t.closest('#tabs [role="tab"]');
+      if (!tab) return;
+      var tabs = Array.prototype.slice.call(document.querySelectorAll('#tabs [role="tab"]'));
+      var idx = tabs.indexOf(tab);
+      var next = null;
+      if (e.key === "ArrowRight") next = (idx + 1) % tabs.length;
+      else if (e.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = tabs.length - 1;
+      if (next == null) return;
+      e.preventDefault();
+      switchTab(tabs[next].dataset.tab);
+      try { tabs[next].focus(); } catch (err) { /* ignore */ }
+    });
 
     document.addEventListener("click", function (e) {
       var target = e.target;
