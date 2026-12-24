@@ -41,6 +41,7 @@ test('pairing, refresh, logout and terms flows are wired', () => {
   assert.match(script, /accountPath\("refresh"\), \{ method: "POST", token: "" \}/);
   assert.match(script, /accountPath\("logout"\)/);
   assert.match(script, /accountPath\("terms\/accept"\)/);
+  assert.match(script, /payload\.must_accept_terms != null/);
   assert.match(script, /state\.termsBlocked = termsMissing \|\| !!\(\s*state\.me && state\.me\.must_accept_terms\s*\)/);
   assert.match(script, /"terms_required": "请先同意当前平台条款"/);
   assert.match(script, /"invalid_pairing_code": "配对码无效、已使用或已过期"/);
@@ -51,6 +52,8 @@ test('calls only user-scoped account and wallet endpoints with encoded segments'
     'walletPath("summary")',
     'walletPath("edges")',
     'walletPath("entries") + "?limit=" + encodeURIComponent(state.limit)',
+    'accountPath("wallet") + "?limit=" + encodeURIComponent(state.limit)',
+    'accountPath("credentials")',
     'accountPath("me")',
     'accountPath("terms")',
     'accountPath("devices")',
@@ -69,6 +72,16 @@ test('calls only user-scoped account and wallet endpoints with encoded segments'
   for (const forbidden of ['billing/invites', 'billing/accounts', 'billing/edges', 'billing/risk', 'billing/compliance', 'billing/reports', 'billing/rates']) {
     assert.ok(!script.includes(forbidden), `portal references operator API ${forbidden}`);
   }
+});
+
+test('unified subject wallet and self-service consumer credentials are wired', () => {
+  assert.match(html, /id="unified-summary"/);
+  assert.match(html, /id="account-credentials"/);
+  assert.match(html, /id="credential-form"/);
+  assert.match(script, /renderUnifiedSummary/);
+  assert.match(script, /e\.side === "consumer"/);
+  assert.match(script, /form\.id === "credential-form"/);
+  assert.match(script, /"credential_subject_conflict":/);
 });
 
 test('tabs support keyboard navigation and dialogs trap focus', () => {

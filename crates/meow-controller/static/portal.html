@@ -1504,9 +1504,10 @@ th.right {
     <section class="panel hidden" id="panel-ledger" role="tabpanel">
       <div class="page-head">
         <div class="eyebrow">积分流水</div>
-        <h2 class="page-title">贡献与结算明细</h2>
-        <p class="page-desc">按时间倒序展示积分账户流水；待成熟积分会在信任冻结期结束后转为可用积分。积分仅限平台内使用，不可转让或兑换现金。</p>
+        <h2 class="page-title">贡献与消费统一明细</h2>
+        <p class="page-desc">按主体标识聚合贡献与消费两个账户的流水；待成熟积分会在信任冻结期结束后转为可用积分。积分仅限平台内使用，不可转让或兑换现金。</p>
       </div>
+      <div class="card" id="unified-summary"></div>
       <div class="toolbar">
         <label class="muted" for="ledger-limit">显示条数</label>
         <select id="ledger-limit" class="search ledger-limit" aria-label="显示条数">
@@ -1592,6 +1593,7 @@ th.right {
         <div class="card form-card" id="account-contacts"></div>
       </div>
       <div class="card" id="account-devices"></div>
+      <div class="card" id="account-credentials"></div>
       <div class="card" id="account-session"></div>
     </section>
 
@@ -1692,7 +1694,13 @@ th.right {
     "invalid_wallet_token": "旧钱包令牌无效或已轮换",
     "device_not_found": "设备凭证不存在或已撤销",
     "invalid_appeal": "申诉内容无效",
-    "appeal_limit_reached": "申诉工单数量已达上限"
+    "appeal_limit_reached": "申诉工单数量已达上限",
+    "invalid_credential_hash": "消费凭证标识格式无效（须以 cred_ 开头）",
+    "invalid_label": "凭证备注过长或含非法字符",
+    "credential_subject_conflict": "该消费凭证已关联其他主体，无法绑定",
+    "credential_conflict": "消费凭证绑定冲突",
+    "credential_limit_reached": "消费凭证数量已达上限",
+    "credential_bind_failed": "消费凭证绑定失败，请稍后重试"
   };
 
   var state = {
@@ -1708,6 +1716,8 @@ th.right {
     summary: null,
     edges: null,
     entries: null,
+    unified: null,
+    credentials: null,
     me: null,
     terms: null,
     devices: null,
@@ -2006,6 +2016,10 @@ th.right {
         .then(function (payload) {
           state.token = payload.access_token;
           state.accessExpiresAt = Date.now() + (Number(payload.expires_in_ms) || 900000);
+          if (payload.must_accept_terms != null) {
+            state.termsBlocked = !!payload.must_accept_terms;
+            updateModeChip();
+          }
           storageSet(sessionStorage, TOKEN_KEY, state.token);
           return state.token;
         });
@@ -2041,6 +2055,8 @@ th.right {
       summary: walletPath("summary"),
       edges: walletPath("edges"),
       entries: walletPath("entries") + "?limit=" + encodeURIComponent(state.limit),
+      unified: accountPath("wallet") + "?limit=" + encodeURIComponent(state.limit),
+      credentials: accountPath("credentials"),
       me: accountPath("me"),
       terms: accountPath("terms"),
       devices: accountPath("devices"),
@@ -2064,12 +2080,20 @@ th.right {
           if (key === "summary") state.summary = payload;
           else if (key === "edges") state.edges = payload;
           else if (key === "entries") state.entries = payload;
+          else if (key === "unified") state.unified = payload;
+          else if (key === "credentials") state.credentials = payload;
           else if (key === "me") state.me = payload;
           else if (key === "terms") state.terms = payload;
           else if (key === "devices") state.devices = payload;
           else state.appeals = payload;
           return null;
-        }).catch(function (err) { return { key: key, err: err }; });
+        }).catch(function (err) {
+          if ((key === "unified" || key === "credentials") && err.status === 404) {
+            state[key] = null;
+            return null;
+          }
+          return { key: key, err: err };
+        });
       }));
     }).then(function (results) {
       state.loading = false;
@@ -2106,6 +2130,8 @@ th.right {
     state.summary = null;
     state.edges = null;
     state.entries = null;
+    state.unified = null;
+    state.credentials = null;
     state.me = null;
     state.devices = null;
     state.appeals = null;
@@ -2214,16 +2240,38 @@ th.right {
     return status + '<span class="cell-sub"><span class="badges">' + badges + "</span></span>";
   }
 
+  function renderUnifiedSummary() {
+    var el = $("unified-summary");
+    if (!el) return;
+    var u = state.unified;
+    if (!u) {
+      el.className = "card hidden";
+      el.innerHTML = "";
+      return;
+    }
+    el.className = "card";
+    var providers = safeArray(u.providers);
+    var consumers = safeArray(u.consumers);
+    var contributed = providers.reduce(function (acc, p) { return acc + (Number(p.available) || 0); }, 0);
+    var spending = consumers.reduce(function (acc, c) { return acc + (Number(c.available) || 0); }, 0);
+    el.innerHTML = "<h3>同一主体统一余额</h3>" +
+      kv("贡献可用积分", '<b class="mono amount-pos">' + esc(fmtSigned(contributed)) + "</b>") +
+      kv("消费可用积分", '<b class="mono">' + esc(fmtSigned(spending)) + "</b>") +
+      kv("合计可用积分", '<b class="mono">' + esc(fmtSigned(Number(u.total_available) || 0)) + "</b>") +
+      kv("已绑定消费凭证", String(consumers.length) + " 条");
+  }
+
   function renderLedger() {
     var summary = $("ledger-summary");
     var tbody = $("ledger-rows");
     if (!tbody) return;
+    renderUnifiedSummary();
     if (state.billingDisabled) {
       summary.textContent = "";
       tbody.innerHTML = '<tr><td colspan="7"><div class="empty">计费模块未启用</div></td></tr>';
       return;
     }
-    var payload = state.entries;
+    var payload = state.unified || state.entries;
     if (!payload) {
       summary.textContent = "";
       tbody.innerHTML = '<tr><td colspan="7"><div class="empty">加载中\u2026</div></td></tr>';
@@ -2240,12 +2288,13 @@ th.right {
       var amount = Number(e.amount) || 0;
       var amountCell = '<b class="mono ' + (amount >= 0 ? "amount-pos" : "amount-neg") + '">' + esc(fmtSigned(amount)) + "</b>";
       var kindLabel = KIND_TEXT[e.kind] || e.kind || "\u2014";
+      var sideTag = e.side === "consumer" ? badge("warn", "消费") : (e.side === "provider" ? badge("ok", "贡献") : "");
       var stateCell = e.state === "pending"
         ? badge("warn", "待成熟") + (e.mature_ts_ms ? '<span class="cell-sub">' + esc(fmtDay(e.mature_ts_ms)) + " 成熟</span>" : "")
         : badge("ok", "已生效");
       return "<tr>" +
         '<td class="nowrap">' + esc(fmtTime(e.ts_ms)) + "</td>" +
-        "<td>" + badge("info", kindLabel) + "</td>" +
+        "<td>" + badge("info", kindLabel) + (sideTag ? " " + sideTag : "") + "</td>" +
         '<td class="right">' + amountCell + "</td>" +
         "<td>" + stateCell + "</td>" +
         '<td><span class="mono" title="' + esc(e.edge_id || "") + '">' + esc(e.edge_id ? shortId(e.edge_id) : "\u2014") + "</span></td>" +
@@ -2333,8 +2382,9 @@ th.right {
     var info = $("account-info");
     var contactsCard = $("account-contacts");
     var devicesCard = $("account-devices");
+    var credentialsCard = $("account-credentials");
     var sessionCard = $("account-session");
-    if (!info || !contactsCard || !devicesCard || !sessionCard) return;
+    if (!info || !contactsCard || !devicesCard || !credentialsCard || !sessionCard) return;
     var me = state.me;
     var summary = state.summary || {};
     info.innerHTML = "<h3>账号标识</h3>" +
@@ -2380,6 +2430,26 @@ th.right {
     devicesCard.innerHTML = "<div class=\"card-head\"><h3>设备凭证</h3><span class=\"hint\">" + devices.length + " 条</span></div>" +
       "<p class=\"hint\">解绑设备凭证后，该设备将无法继续签发配对码或读取账号数据；不撤销已结算积分。</p>" +
       '<div class="table-wrap"><table><thead><tr><th>凭证</th><th>关联设备</th><th>签发时间</th><th>状态</th><th>操作</th></tr></thead><tbody>' + deviceRows + "</tbody></table></div>";
+
+    var creds = safeArray(state.credentials && state.credentials.credentials);
+    var credRows = creds.length
+      ? creds.map(function (c) {
+          return "<tr>" +
+            '<td><span class="mono" title="' + esc(c.credential_hash) + '">' + esc(c.credential_hash) + "</span></td>" +
+            "<td>" + esc(c.label || "\u2014") + "</td>" +
+            "<td>" + (c.source === "self_issued" ? badge("info", "自助签发") : badge("neutral", "已绑定")) + "</td>" +
+            "<td>" + (c.subject_linked ? badge("ok", "已关联主体") : badge("warn", "待关联")) + "</td>" +
+            "</tr>";
+        }).join("")
+      : '<tr><td colspan="4"><div class="empty small">暂无消费凭证；留空签发新的 cred_ 标识，或绑定平台已签发的标识</div></td></tr>';
+    credentialsCard.innerHTML = "<div class=\"card-head\"><h3>消费凭证</h3><span class=\"hint\">" + creds.length + " 条</span></div>" +
+      "<p class=\"hint\">消费凭证以不可逆的 <span class=\"mono\">cred_</span> 标识绑定到当前主体，使贡献与消费在同一视图呈现，并让自交易不计分自动生效；积分仅限平台内使用，不可提现。</p>" +
+      '<div class="table-wrap"><table><thead><tr><th>凭证标识</th><th>备注</th><th>来源</th><th>主体绑定</th></tr></thead><tbody>' + credRows + "</tbody></table></div>" +
+      '<form id="credential-form" class="form-grid" style="margin-top:14px">' +
+      '<label>备注<input id="credential-label" name="label" type="text" placeholder="选填，如：日常使用" maxlength="64" autocomplete="off"></label>' +
+      '<label>绑定已有凭证（选填）<input id="credential-hash" name="credential_hash" type="text" placeholder="cred_... 留空则自助签发" autocomplete="off" spellcheck="false"></label>' +
+      '<div class="form-actions full" style="margin-top:0"><button type="submit" class="btn primary"' + (state.termsBlocked ? " disabled" : "") + '>自助签发 / 绑定</button></div></form>' +
+      '<div id="credential-error" class="form-error"></div>';
 
     sessionCard.innerHTML = "<h3>会话与账号操作</h3>" +
       "<p class=\"hint\">当前浏览器已配对，访问令牌仅存本标签页会话，刷新令牌由 HttpOnly Cookie 保存。退出配对只结束当前会话，不会解绑设备。</p>" +
@@ -2709,6 +2779,25 @@ th.right {
       if (form.id === "contact-form") {
         e.preventDefault();
         addContact($("contact-channel").value, $("contact-value").value.trim(), $("contact-error"));
+        return;
+      }
+      if (form.id === "credential-form") {
+        e.preventDefault();
+        var label = ($("credential-label") || {}).value.trim();
+        var hash = ($("credential-hash") || {}).value.trim();
+        var errorEl = $("credential-error");
+        accountApi(accountPath("credentials"), {
+          method: "POST",
+          body: { label: label, credential_hash: hash || undefined }
+        }).then(function () {
+          errorEl.textContent = "";
+          if ($("credential-hash")) $("credential-hash").value = "";
+          toast(hash ? "消费凭证已绑定" : "消费凭证已自助签发", "success");
+          return refreshAll();
+        }).catch(function (err) {
+          if (err instanceof AuthError) { onUnauthorized(); return; }
+          errorEl.textContent = err.message || "操作失败";
+        });
         return;
       }
       if (form.id === "appeal-form") {
