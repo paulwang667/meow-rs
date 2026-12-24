@@ -219,13 +219,13 @@ proxies:
 |---|---|---|---|
 | `GET` | `/api/v1/billing/ingest/consumer-credentials` | ingest token | 新增 |
 | `POST` | `/api/v1/billing/ingest/reserve` | ingest token | 扩展：活跃凭证授权集二次校验 |
-| `POST` | `/api/v1/account/transfers` | `acc-` + 条款 | 新增 |
+| `POST` | `/api/v1/account/transfers` | `acc-` + 条款 | 已实现（P0-2） |
 | `GET` | `/api/v1/account/connection` | `acc-` + 条款 | 新增 |
 | `GET` | `/api/v1/account/usage` | `acc-` + 条款 | 新增 |
 | `POST` | `/api/v1/account/credentials` | `acc-` + 条款 | 扩展：一次性返回 `proxy_user`/`proxy_pass` |
 | `POST` | `/api/v1/account/credentials/{credential_hash}/rotate` | `acc-` + 条款 | 新增 |
 | `DELETE` | `/api/v1/account/credentials/{credential_hash}` | `acc-` + 条款 | 新增 |
-| `GET` | `/api/v1/account/wallet` | `acc-` + 条款 | 扩展：划转双向分录与 `counterparty` |
+| `GET` | `/api/v1/account/wallet` | `acc-` + 条款 | 扩展：划转双向分录与 `counterparty`（已实现 P0-2） |
 
 ## 9. 安全、隐私与错误码
 
@@ -309,7 +309,7 @@ billing:
 
 ## 12. 实施顺序与后续依赖
 
-**实施顺序**：P0-2 账本划转（纯 backend，无外部依赖） → P0-1 授权同步 + 入站鉴权（依赖账号库字段 + ingest 端点） → P0-3 配置/用量接口与 `/portal` 界面 → 端到端验收（§10 场景 1–8）→ 通过 `billing.consumption.enabled` 灰度放量。
+**实施顺序**：P0-2 账本划转 + 消费配置注入（**已实施**，纯 backend，无外部依赖；配置落点见 `docs/specs/consumption-config-change-note.md`） → P0-1 授权同步 + 入站鉴权（待实施，依赖账号库字段 + ingest 端点） → P0-3 配置/用量接口与 `/portal` 界面（待实施） → 端到端验收（§10 场景 1–8）→ 通过 `billing.consumption.enabled` 灰度放量。
 
 **上线前仍为物理待办**：生产 FQDN/TLS 证书（`docs/specs/launch-readiness-checklist.md` SEC-04）、`portal_endpoint` 正式域名与端口、条款补充表述的法务复核；不依赖访谈会议排期。
 

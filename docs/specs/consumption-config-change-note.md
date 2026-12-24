@@ -1,10 +1,10 @@
 # P0 消费闭环配置口径变更说明（同步开发）
 
-Status: 已定稿，待实施 — 对应 `docs/specs/consumption-loop-design.md`（Accepted，提交 `38e36441`）
+Status: 已定稿，P0-2 已实施 — 对应 `docs/specs/consumption-loop-design.md`（Accepted，提交 `38e36441`）
 Date: 2026-12-24
 受众：控制器 / 账本 / 网关 / 门户研发、运维
 
-> **重要提示**：本文件是**设计规格与配置口径变更**，不是已合入的代码变更。当前 `meow-billing` / `meow-controller` / `meow-iroh` 中尚不存在下表新增配置项；实施时按本说明落地。
+> **实施进度**：控制器侧 `billing.account.max_consumer_credentials` 与 `billing.consumption.*`（除网关环境变量 `MEOW_BILLING_AUTH_*` 外）、`POST /api/v1/account/transfers` 与 `Ledger::transfer` 已落地；P0-1 授权同步/入站鉴权与 P0-3 连接配置/用量界面待实施。
 
 ## 1. 变更摘要
 
@@ -43,8 +43,8 @@ billing:
 |---|---|---|---|---|
 | `billing.account.max_consumer_credentials` | `usize` | `10` | Q11 | 控制器 `AccountConfig`；`POST /api/v1/account/credentials` 签发/绑定时校验，启动时加载 |
 | `billing.consumption.enabled` | `bool` | `true` | Q12 | 控制器 + 网关；`false` 时拒绝新划转与消费拨号（`503 consumption_disabled`），贡献侧、账号查询与凭证吊销不受影响 |
-| `billing.consumption.max_per_tx` | `u64`（分） | `10000` | Q1 | 控制器 → `Ledger::transfer` 策略，启动时加载 |
-| `billing.consumption.max_per_day` | `u64`（分） | `50000` | Q1 | 同上，按 UTC 日累计 |
+| `billing.consumption.max_per_tx` | `i64`（分） | `10000` | Q1 | 控制器 → `Ledger::transfer` 策略，启动时加载 |
+| `billing.consumption.max_per_day` | `i64`（分） | `50000` | Q1 | 同上，按 UTC 日累计 |
 | `billing.consumption.fee_bps` | `u16` | `0` | Q2 | 同上，`fee = amount * fee_bps / 10000` 向下取整 |
 | `billing.consumption.auth_refresh_interval_ms` | `u64` | `5000` | Q4 | 网关 `RemoteBillingConfig`；启动加载，下限 1000 ms 防止击穿 ingest |
 | `billing.consumption.auth_fail_closed` | `bool` | `false` | Q5 | 网关 `RemoteBillingConfig`；`false` 保留上一版快照并告警，`true` 同步失败即拒绝消费拨号 |
@@ -57,7 +57,7 @@ billing:
 
 规格 §11 用一棵 YAML 树表达全部口径，但**实际配置载体不同**，实施时按组件拆分，不要把 `consumption` 整块直接塞进某一个文件：
 
-### 3.1 控制器：`crates/meow-controller/src/config.rs`
+### 3.1 控制器：`crates/meow-controller/src/config.rs`（已实施）
 
 - 配置文件为 **JSON**，且 `ControllerConfig` / `BillingRuntimeConfig` / `AccountConfig` 均为 `#[serde(deny_unknown_fields)]`，未知键启动即报错。
 - `AccountConfig`（第 332 行）新增：
@@ -67,7 +67,7 @@ billing:
   ```
   同时把 `meow-billing/src/account_api.rs:891` 的 `MAX_CONSUMER_CREDENTIALS` 改为读取配置值，保留常量作为默认来源以兼容旧调用方。
 - `BillingRuntimeConfig`（第 258 行）新增 `#[serde(default)] pub consumption: ConsumptionConfig`，新增结构体 `ConsumptionConfig`（同样 `deny_unknown_fields`），字段为 `enabled`、`max_per_tx`、`max_per_day`、`fee_bps`、`portal_endpoint`、`portal_port`；同时把 `max_consumer_credentials` 传入 `account_api` 的签发/绑定路径。
-- `ControllerConfig::validate()`（第 495 行）追加 §2 的启动校验。
+- `BillingRuntimeConfig::validate()` 追加 §2 的启动校验（`max_per_tx > 0`、`max_per_day >= max_per_tx`、`fee_bps < 10000`、`max_consumer_credentials > 0`），并通过 `ControllerConfig::validate()` 生效。
 - 控制器 JSON 示例（省略号表示既有字段）：
   ```json
   {
@@ -90,7 +90,7 @@ billing:
   }
   ```
 
-### 3.2 远端网关：`crates/meow-iroh/src/remote_billing.rs`
+### 3.2 远端网关：`crates/meow-iroh/src/remote_billing.rs`（待 P0-1 实施）
 
 - `RemoteBillingConfig` 由 `from_env()` 通过 `MEOW_BILLING_*` 环境变量装配（第 52–61 行、第 200–240 行），**不是 YAML 配置文件**。
 - 新增两个环境变量与字段（建议沿用现有命名风格）：
@@ -130,7 +130,7 @@ billing:
 
 | 阶段 | 模块 | 主要改动 | 验收 |
 |---|---|---|---|
-| **P0-2 账本划转** | `meow-billing` + `meow-controller` | `EntryKind::Transfer`/`TransferFee`、`Ledger::transfer`、`POST /api/v1/account/transfers`、消费配置注入与启动校验 | `transfer_atomic_conservation_and_idempotency`、`transfer_rejects_pending_and_hold`、`transfer_still_blocks_self_trade`；限额与 `fee_bps` 生效 |
+| **P0-2 账本划转（已完成）** | `meow-billing` + `meow-controller` | `EntryKind::Transfer`/`TransferFee`、`Ledger::transfer`（单 WAL 帧、按 `xfer:` 幂等）、`POST /api/v1/account/transfers`、消费配置注入与启动校验、`wallet` 合并流水 `counterparty` | `transfer_atomic_conservation_and_idempotency_and_wal_replay`、`transfer_rejects_pending_until_maturity`、`transfer_does_not_consume_source_hold`、`transfer_enforces_limits_and_suspended_accounts`、`transfer_api_requires_same_subject_and_writes_wallet_entries`、`transfer_still_blocks_self_trade_points`、`consumption_switch_and_policy_are_configurable`、`consumption_config_defaults_and_validation` |
 | **P0-1 授权同步与入站鉴权** | `meow-billing` + `meow-controller` + `meow-iroh` + `meow-listener` | `ConsumerCredential` 扩展、`GET /api/v1/billing/ingest/consumer-credentials`、`sync_gateway_authorization`、`ConsumerAuthProvider`、`MEOW_BILLING_AUTH_*`、`reserve` 二次校验 | `consumer_credential_auth_sync_and_revocation`、`gateway_uses_authorized_credential_hash_not_local_digest`；吊销后进程内立即拒绝、远端最迟 1 个同步周期收敛 |
 | **P0-3 配置与用量** | `meow-controller/static/portal.html` + `account_api` | `GET /api/v1/account/connection`、`GET /api/v1/account/usage`、凭证轮换/吊销、`max_consumer_credentials` 接入、一次性密码弹窗与 Clash/Mihomo 片段 | 规格 §10 端到端场景 1–8；前端静态测试与无头浏览器实测；390px 六分区无横向溢出 |
 
