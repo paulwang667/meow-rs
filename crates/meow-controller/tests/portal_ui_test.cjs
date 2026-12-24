@@ -11,48 +11,76 @@ test('inline script parses', () => {
   assert.doesNotThrow(() => new vm.Script(script));
 });
 
-test('shell ships every contributor panel and an empty token input', () => {
+test('shell ships six complementary panels and a pairing gate without OTP or password inputs', () => {
   assert.match(html, /<title>喵节点 · 贡献者门户<\/title>/);
-  for (const tab of ['overview', 'devices', 'ledger']) {
+  for (const tab of ['pair', 'ledger', 'eligibility', 'devices', 'account', 'appeals']) {
     assert.match(html, new RegExp(`data-tab="${tab}"`), `missing tab ${tab}`);
     assert.match(html, new RegExp(`id="panel-${tab}"`), `missing panel ${tab}`);
+    assert.match(html, new RegExp(`aria-controls="panel-${tab}"`), `missing aria-controls for ${tab}`);
   }
-  assert.match(html, /<input id="gate-token" type="password"[^>]*>/);
+  assert.doesNotMatch(html, /data-tab="overview"|id="panel-overview"/);
+  assert.match(html, /<input id="gate-token" type="text"[^>]*>/);
   assert.doesNotMatch(html, /<input id="gate-token"[^>]*value=/);
-  // The desktop token comes from the join flow; the portal only accepts wlt- tokens.
-  assert.match(script, /indexOf\("wlt-"\) !== 0/);
+  assert.doesNotMatch(html, /type="password"|otp\/|account\/otp/i);
+  assert.doesNotMatch(script, /account\/otp|type:\s*"password"/i);
+  // Gate accepts pair- codes and legacy dev-/wlt- device credentials.
+  assert.match(script, /value\.indexOf\("pair-"\) !== 0 && value\.indexOf\("dev-"\) !== 0 && value\.indexOf\("wlt-"\) !== 0/);
 });
 
-test('wallet token travels only in a Bearer header from sessionStorage', () => {
+test('access token lives in sessionStorage and travels only in a Bearer header', () => {
   assert.match(script, /sessionStorage/);
-  assert.match(script, /"Authorization"\] = "Bearer " \+ state\.token/);
-  // Never persist the token to localStorage or place it in a URL/query.
+  assert.match(script, /if \(token\) headers\["Authorization"\] = "Bearer " \+ token;/);
+  assert.match(script, /credentials: "same-origin"/);
   assert.doesNotMatch(script, /storageSet\(localStorage,\s*TOKEN_KEY/);
   assert.doesNotMatch(script, /[?&]token=/);
-  assert.doesNotMatch(script, /state\.token\s*\+/);
+});
+
+test('pairing, refresh, logout and terms flows are wired', () => {
+  assert.match(script, /accountPath\("pair"\)/);
+  assert.match(script, /accountPath\("pairing-codes"\), \{ method: "POST", body: \{\} \}/);
+  assert.match(script, /accountPath\("refresh"\), \{ method: "POST", token: "" \}/);
+  assert.match(script, /accountPath\("logout"\)/);
+  assert.match(script, /accountPath\("terms\/accept"\)/);
+  assert.match(script, /state\.termsBlocked = termsMissing \|\| !!\(\s*state\.me && state\.me\.must_accept_terms\s*\)/);
+  assert.match(script, /"terms_required": "请先同意当前平台条款"/);
+  assert.match(script, /"invalid_pairing_code": "配对码无效、已使用或已过期"/);
+});
+
+test('calls only user-scoped account and wallet endpoints with encoded segments', () => {
+  for (const call of [
+    'walletPath("summary")',
+    'walletPath("edges")',
+    'walletPath("entries") + "?limit=" + encodeURIComponent(state.limit)',
+    'accountPath("me")',
+    'accountPath("terms")',
+    'accountPath("devices")',
+    'accountPath("appeals")',
+    'accountPath("contacts")',
+    'accountPath("claim")',
+    'accountPath("close")',
+    'accountPath("contacts") + "/" + encodeURIComponent(contactId)',
+    'accountPath("devices") + "/" + encodeURIComponent(deviceId)',
+  ]) {
+    assert.ok(script.includes(call), `missing ${call}`);
+  }
+  // No edge revocation entry and no operator-only surfaces in the portal.
+  assert.doesNotMatch(script, /walletPath\("revoke"\)/);
+  assert.doesNotMatch(html, /撤销授权/);
+  for (const forbidden of ['billing/invites', 'billing/accounts', 'billing/edges', 'billing/risk', 'billing/compliance', 'billing/reports', 'billing/rates']) {
+    assert.ok(!script.includes(forbidden), `portal references operator API ${forbidden}`);
+  }
+});
+
+test('tabs support keyboard navigation and dialogs trap focus', () => {
+  assert.match(html, /role="tablist"/);
+  assert.match(script, /e\.key === "ArrowRight"/);
+  assert.match(script, /e\.key === "ArrowLeft"/);
+  assert.match(script, /function trapTab\(container, e\)/);
+  assert.match(script, /if \(e\.key !== "Tab"\) return;/);
 });
 
 test('page loads no external assets and uses no inline event handlers', () => {
   assert.doesNotMatch(html, /<script[^>]+src=/i);
   assert.doesNotMatch(html, /<link[^>]+rel="stylesheet"[^>]+href="https?:/i);
   assert.doesNotMatch(html, /\son(?:click|submit|change|input)=/i);
-});
-
-test('calls only wallet-scoped billing endpoints with encoded segments', () => {
-  assert.match(script, /function walletPath\(suffix\) \{\s*return "\/api\/v1\/billing\/wallet\/" \+ suffix;/);
-  for (const call of ['walletPath("summary")', 'walletPath("edges")', 'walletPath("entries")', 'walletPath("revoke")']) {
-    assert.ok(script.includes(call), `missing ${call}`);
-  }
-  assert.match(script, /walletPath\("entries"\) \+ "\?limit=" \+ encodeURIComponent\(state\.limit\)/);
-  assert.match(script, /api\(walletPath\("revoke"\), \{ method: "POST", body: body \}\)/);
-  // Operator-only surfaces must never be referenced by the portal shell.
-  for (const forbidden of ['billing/invites', 'billing/accounts', 'billing/edges', 'billing/risk', 'billing/compliance', 'billing/reports', 'billing/rates']) {
-    assert.ok(!script.includes(forbidden), `portal references operator API ${forbidden}`);
-  }
-});
-
-test('billing errors are surfaced from the API error field', () => {
-  assert.match(script, /payload\.error \|\| payload\.message/);
-  assert.match(script, /"edge belongs to another owner": "该设备不属于当前令牌对应的账户"/);
-  assert.match(script, /令牌无效或已失效/);
 });

@@ -1429,16 +1429,16 @@ th.right {
       <span class="divider" aria-hidden="true"></span>
       <span class="tag">贡献者门户</span>
     </div>
-    <h1>查看你的设备与积分</h1>
-    <p>输入设备加入时生成的钱包令牌（<span class="mono">wlt-</span> 开头），查看当前积分、贡献流水、已绑定设备与授权状态。</p>
-    <label>钱包令牌
-      <input id="gate-token" type="password" autocomplete="off" placeholder="wlt-..." spellcheck="false">
+    <h1>用配对码进入你的账号</h1>
+    <p>在已授权的桌面客户端或浏览器中生成一次性配对码，粘贴到此处即可跨机查看积分流水、合规资格与设备。无需注册、验证码或密码。</p>
+    <label>配对码或设备凭证
+      <input id="gate-token" type="text" autocomplete="off" placeholder="pair-... 或 dev-... / wlt-..." spellcheck="false">
     </label>
     <div id="gate-error" class="form-error"></div>
-    <button type="submit" class="btn primary block">进入门户</button>
+    <button type="submit" class="btn primary block">配对并进入</button>
     <div class="gate-foot">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>
-      <span>令牌只读，仅保存在当前标签页会话中，只通过 Authorization 请求头发送，不会写入 URL 或本地存储。</span>
+      <span>配对码 10 分钟内有效且仅可使用一次；会话令牌仅存当前标签页会话，刷新令牌仅存 HttpOnly Cookie，不写入 URL 或本地存储。</span>
     </div>
   </form>
   <p class="gate-meta">喵节点 · 贡献者门户</p>
@@ -1456,7 +1456,7 @@ th.right {
         </svg>
         <b>喵节点</b>
         <span class="brand-divider" aria-hidden="true"></span>
-        <span class="brand-tag">贡献者门户 · 我的设备与积分</span>
+        <span class="brand-tag">贡献者门户 · 跨机查账与申诉</span>
       </div>
       <div class="top-actions">
         <span id="mode-chip" class="chip"></span>
@@ -1469,66 +1469,43 @@ th.right {
           <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.65 17.65l1.42 1.42M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.65 6.35l1.42-1.42"/></svg>
           <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
         </button>
-        <button class="btn ghost" id="btn-token" data-action="change-token">更换令牌</button>
+        <button class="btn ghost" id="btn-logout" data-action="logout">退出配对</button>
       </div>
     </div>
     <nav class="tabs" id="tabs" role="tablist" aria-label="门户分区">
-      <button role="tab" aria-selected="true" data-action="tab" data-tab="overview" class="active">概览</button>
-      <button role="tab" aria-selected="false" data-action="tab" data-tab="devices">我的设备 <span class="tab-badge" id="tb-devices"></span></button>
-      <button role="tab" aria-selected="false" data-action="tab" data-tab="ledger">积分流水</button>
+      <button role="tab" aria-selected="true" aria-controls="panel-pair" data-action="tab" data-tab="pair" class="active">跨机配对</button>
+      <button role="tab" aria-selected="false" aria-controls="panel-ledger" data-action="tab" data-tab="ledger">积分流水</button>
+      <button role="tab" aria-selected="false" aria-controls="panel-eligibility" data-action="tab" data-tab="eligibility">合规资格</button>
+      <button role="tab" aria-selected="false" aria-controls="panel-devices" data-action="tab" data-tab="devices">我的设备 <span class="tab-badge" id="tb-devices"></span></button>
+      <button role="tab" aria-selected="false" aria-controls="panel-account" data-action="tab" data-tab="account">账号与安全</button>
+      <button role="tab" aria-selected="false" aria-controls="panel-appeals" data-action="tab" data-tab="appeals">申诉与帮助 <span class="tab-badge" id="tb-appeals"></span></button>
     </nav>
   </header>
 
   <main>
-    <section class="panel" id="panel-overview" role="tabpanel">
+    <div id="terms-banner" class="banner hidden"></div>
+    <div id="billing-banner" class="banner danger hidden">当前控制器未启用计费模块（<span class="mono">/api/v1/billing/*</span> 不可用），流水与设备数据暂时无法加载。</div>
+
+    <section class="panel" id="panel-pair" role="tabpanel">
       <div class="page-head">
-        <div class="eyebrow">概览</div>
-        <h2 class="page-title">我的贡献与积分</h2>
-        <p class="page-desc">当前积分、今日与累计贡献、已绑定设备的快照；开启自动刷新时每 15 秒拉取一次。</p>
+        <div class="eyebrow">跨机配对</div>
+        <h2 class="page-title">在设备间安全接入同一账号</h2>
+        <p class="page-desc">已授权设备生成一次性配对码，新设备或浏览器粘贴即可配对；不需要短信验证码、邮箱验证码或密码。</p>
       </div>
-      <div id="ov-banner"></div>
-      <div class="stats" id="ov-stats"></div>
       <div class="grid-2">
-        <div class="card" id="ov-info"></div>
-        <div class="card ov-guide" id="ov-guide"></div>
+        <div class="card" id="pair-issue"></div>
+        <div class="card" id="pair-use"></div>
       </div>
       <div class="card note">
-        <b>范围说明：</b>本页只使用只读钱包令牌调用 <span class="mono">/api/v1/billing/wallet/*</span> 作用域接口，只能看到该令牌所属所有者名下的设备、积分与流水；令牌被平台撤销或邀请失效后会立即不可用。
-      </div>
-    </section>
-
-    <section class="panel hidden" id="panel-devices" role="tabpanel">
-      <div class="page-head">
-        <div class="eyebrow">我的设备</div>
-        <h2 class="page-title">已绑定的边缘设备</h2>
-        <p class="page-desc">这里列出令牌所属所有者名下的设备、授权状态与合规资格。撤销授权后设备会停止贡献，直到重新加入。</p>
-      </div>
-      <div class="toolbar">
-        <span id="devices-summary" class="muted"></span>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>设备</th>
-              <th>状态</th>
-              <th>合规资格</th>
-              <th>出口地址</th>
-              <th>网络</th>
-              <th>接入时间</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody id="device-rows"></tbody>
-        </table>
+        <b>配对码规则：</b>10 分钟有效、一次性使用、同一账号最多 5 个活跃配对码；服务端仅保存 SHA-256 摘要，明文只展示一次。配对成功后签发 15 分钟访问令牌与 HttpOnly 刷新 Cookie，可随时在「账号与安全」退出当前会话。
       </div>
     </section>
 
     <section class="panel hidden" id="panel-ledger" role="tabpanel">
       <div class="page-head">
         <div class="eyebrow">积分流水</div>
-        <h2 class="page-title">贡献与结算流水</h2>
-        <p class="page-desc">按时间倒序展示该积分账户的最近流水；待成熟积分会在信任冻结期结束后转为可用积分。</p>
+        <h2 class="page-title">贡献与结算明细</h2>
+        <p class="page-desc">按时间倒序展示积分账户流水；待成熟积分会在信任冻结期结束后转为可用积分。积分仅限平台内使用，不可转让或兑换现金。</p>
       </div>
       <div class="toolbar">
         <label class="muted" for="ledger-limit">显示条数</label>
@@ -1556,11 +1533,95 @@ th.right {
         </table>
       </div>
     </section>
+
+    <section class="panel hidden" id="panel-eligibility" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">合规资格</div>
+        <h2 class="page-title">设备合规分类与原因</h2>
+        <p class="page-desc">展示每台边缘设备的合格状态、不合格原因与脱敏出口网段（IPv4 /24、IPv6 /64），用于理解资格判定结果。</p>
+      </div>
+      <div class="toolbar"><span id="eligibility-summary" class="muted"></span></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>设备</th>
+              <th>资格</th>
+              <th>原因</th>
+              <th>出口网段</th>
+              <th>网络类型</th>
+              <th>接入时间</th>
+            </tr>
+          </thead>
+          <tbody id="eligibility-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel hidden" id="panel-devices" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">我的设备</div>
+        <h2 class="page-title">同一所有者名下的边缘设备</h2>
+        <p class="page-desc">列出该账号所有者名下的全部边缘设备与授权状态。撤销设备授权请在桌面客户端完成；设备凭证解绑见「账号与安全」。</p>
+      </div>
+      <div class="toolbar"><span id="devices-summary" class="muted"></span></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>设备</th>
+              <th>状态</th>
+              <th>协议版本</th>
+              <th>接入时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="device-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel hidden" id="panel-account" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">账号与安全</div>
+        <h2 class="page-title">账号标识、线索与设备凭证</h2>
+        <p class="page-desc">联系方式仅为可选的通知与人工申诉核验线索，不用于登录；账号由入网自动建立，无需注册。</p>
+      </div>
+      <div class="grid-2">
+        <div class="card" id="account-info"></div>
+        <div class="card form-card" id="account-contacts"></div>
+      </div>
+      <div class="card" id="account-devices"></div>
+      <div class="card" id="account-session"></div>
+    </section>
+
+    <section class="panel hidden" id="panel-appeals" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">申诉与帮助</div>
+        <h2 class="page-title">提交与查看申诉工单</h2>
+        <p class="page-desc">对合规资格、积分流水或设备找回有疑问时，可在此提交工单；人工核验会参考你在「账号与安全」留下的可选联系方式线索。</p>
+      </div>
+      <div class="card form-card" id="appeal-form-card"></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>工单</th>
+              <th>类型</th>
+              <th>状态</th>
+              <th>提交时间</th>
+              <th>处理结论</th>
+            </tr>
+          </thead>
+          <tbody id="appeal-rows"></tbody>
+        </table>
+      </div>
+    </section>
   </main>
 
   <footer class="site-footer">
-    <span>喵节点贡献者门户 · 数据来自 /api/v1/billing/wallet/*</span>
-    <span>令牌仅保存在本标签页会话</span>
+    <span>喵节点 · 贡献者门户 · 配对码接入与互补视图</span>
+    <span>访问令牌仅保存在本标签页会话</span>
   </footer>
 </div>
 
@@ -1574,6 +1635,7 @@ th.right {
   var TOKEN_KEY = "meow-portal-token";
   var THEME_KEY = "meow-portal-theme";
   var POLL_MS = 15000;
+  var TABS = ["pair", "ledger", "eligibility", "devices", "account", "appeals"];
 
   var REASON_TEXT = {
     "datacenter_asn": "机房 / 云网络 ASN",
@@ -1602,24 +1664,55 @@ th.right {
     "mature": "转为可用"
   };
 
+  var APPEAL_KIND_TEXT = {
+    "eligibility": "合规资格",
+    "ledger": "积分流水",
+    "recovery": "设备找回",
+    "other": "其他"
+  };
+
+  var APPEAL_STATUS_TEXT = {
+    "open": "待处理",
+    "resolved": "已结案",
+    "rejected": "未采纳"
+  };
+
+  var CONTACT_CHANNEL_TEXT = { "email": "邮箱", "sms": "手机号" };
+
   var ERROR_TEXT = {
-    "unauthorized": "令牌无效或已失效",
+    "unauthorized": "凭证无效或已失效",
+    "cross_origin_refresh": "跨站刷新请求已拒绝",
+    "invalid_pairing_code": "配对码无效、已使用或已过期",
+    "pairing_code_conflict": "活跃配对码已达上限，请稍后再试",
+    "terms_required": "请先同意当前平台条款",
     "forbidden": "无权执行该操作",
-    "edge not found": "设备不存在",
-    "edge belongs to another owner": "该设备不属于当前令牌对应的账户",
-    "invalid_request": "请求参数无效"
+    "contact_conflict": "该联系方式已关联其他账号",
+    "invalid_contact": "联系方式格式无效",
+    "owner_claim_conflict": "归属冲突，请提交申诉由运营核验",
+    "invalid_wallet_token": "旧钱包令牌无效或已轮换",
+    "device_not_found": "设备凭证不存在或已撤销",
+    "invalid_appeal": "申诉内容无效",
+    "appeal_limit_reached": "申诉工单数量已达上限"
   };
 
   var state = {
     token: "",
+    accessExpiresAt: 0,
+    refreshing: null,
     loading: false,
     billingDisabled: false,
-    tab: "overview",
+    termsBlocked: false,
+    tab: "pair",
     auto: true,
     limit: 50,
     summary: null,
     edges: null,
     entries: null,
+    me: null,
+    terms: null,
+    devices: null,
+    appeals: null,
+    pairCode: null,
     lastFocused: null
   };
 
@@ -1641,7 +1734,11 @@ th.right {
     try { storage.removeItem(key); } catch (e) { /* private mode */ }
   }
 
-  function AuthError(message) { this.name = "AuthError"; this.message = message || "unauthorized"; }
+  function AuthError(message, code) {
+    this.name = "AuthError";
+    this.message = message || "unauthorized";
+    this.code = code || "unauthorized";
+  }
   AuthError.prototype = Object.create(Error.prototype);
 
   function safeArray(value) { return Array.isArray(value) ? value : []; }
@@ -1697,14 +1794,6 @@ th.right {
 
   function badge(tone, text) {
     return '<span class="badge ' + esc(tone || "neutral") + '">' + esc(text) + "</span>";
-  }
-
-  function statCard(label, value, tone, sub, primary) {
-    return '<div class="stat' + (primary ? " primary" : "") + '">' +
-      '<div class="label">' + esc(label) + "</div>" +
-      '<div class="value' + (tone ? " " + tone : "") + '">' + esc(value) + "</div>" +
-      (sub ? '<div class="sub">' + esc(sub) + "</div>" : "") +
-      "</div>";
   }
 
   function kv(label, html) {
@@ -1862,16 +1951,27 @@ th.right {
   function api(path, opts) {
     opts = opts || {};
     var headers = { "Accept": "application/json" };
-    if (state.token) headers["Authorization"] = "Bearer " + state.token;
+    var token = opts.token !== undefined ? opts.token : state.token;
+    if (token) headers["Authorization"] = "Bearer " + token;
     if (opts.body !== undefined) headers["Content-Type"] = "application/json";
     var init = {
       method: opts.method || "GET",
       headers: headers,
+      credentials: "same-origin",
       cache: "no-store",
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined
     };
     return fetch(path, init).then(function (res) {
-      if (res.status === 401) throw new AuthError("unauthorized");
+      if (res.status === 401) {
+        var type = (res.headers && res.headers.get && res.headers.get("content-type")) || "";
+        var parse401 = type.indexOf("json") >= 0
+          ? res.json().catch(function () { return null; })
+          : res.text().catch(function () { return ""; });
+        return parse401.then(function (payload) {
+          var code = payload && typeof payload === "object" ? (payload.error || payload.message || "") : "";
+          throw new AuthError(errorText(code, 401), code || "unauthorized");
+        });
+      }
       var type = (res.headers && res.headers.get && res.headers.get("content-type")) || "";
       var parse = type.indexOf("json") >= 0
         ? res.json().catch(function () { return null; })
@@ -1896,11 +1996,55 @@ th.right {
     return "/api/v1/billing/wallet/" + suffix;
   }
 
+  function accountPath(suffix) {
+    return "/api/v1/account/" + suffix;
+  }
+
+  function refreshSession() {
+    if (!state.refreshing) {
+      state.refreshing = api(accountPath("refresh"), { method: "POST", token: "" })
+        .then(function (payload) {
+          state.token = payload.access_token;
+          state.accessExpiresAt = Date.now() + (Number(payload.expires_in_ms) || 900000);
+          storageSet(sessionStorage, TOKEN_KEY, state.token);
+          return state.token;
+        });
+    }
+    return state.refreshing.then(function (token) { state.refreshing = null; return token; },
+      function (err) { state.refreshing = null; throw err; });
+  }
+
+  function ensureAccess() {
+    if (!state.token) return Promise.reject(new AuthError("unauthorized"));
+    if (state.accessExpiresAt && Date.now() + 60000 < state.accessExpiresAt) return Promise.resolve(state.token);
+    return refreshSession();
+  }
+
+  function accountApi(path, opts) {
+    return ensureAccess().then(function () { return api(path, opts); });
+  }
+
+  function adoptSession(payload) {
+    state.token = payload.access_token;
+    state.accessExpiresAt = Date.now() + (Number(payload.expires_in_ms) || 900000);
+    state.termsBlocked = !!payload.must_accept_terms;
+    state.billingDisabled = false;
+    storageSet(sessionStorage, TOKEN_KEY, state.token);
+    hideGate();
+    updateModeChip();
+    switchTab(state.tab);
+    return refreshAll();
+  }
+
   function fetchPaths() {
     return {
       summary: walletPath("summary"),
       edges: walletPath("edges"),
       entries: walletPath("entries") + "?limit=" + encodeURIComponent(state.limit),
+      me: accountPath("me"),
+      terms: accountPath("terms"),
+      devices: accountPath("devices"),
+      appeals: accountPath("appeals")
     };
   }
 
@@ -1914,108 +2058,148 @@ th.right {
     var refreshBtn = $("btn-refresh");
     if (refreshBtn) refreshBtn.classList.add("loading");
     var paths = fetchPaths();
-    var jobs = Object.keys(paths).map(function (key) {
-      return api(paths[key]).then(function (payload) {
-        if (key === "summary") state.summary = payload;
-        else if (key === "edges") state.edges = payload;
-        else state.entries = payload;
-        return null;
-      }).catch(function (err) { return { key: key, err: err }; });
-    });
-    return Promise.all(jobs).then(function (results) {
+    return ensureAccess().then(function () {
+      return Promise.all(Object.keys(paths).map(function (key) {
+        return api(paths[key]).then(function (payload) {
+          if (key === "summary") state.summary = payload;
+          else if (key === "edges") state.edges = payload;
+          else if (key === "entries") state.entries = payload;
+          else if (key === "me") state.me = payload;
+          else if (key === "terms") state.terms = payload;
+          else if (key === "devices") state.devices = payload;
+          else state.appeals = payload;
+          return null;
+        }).catch(function (err) { return { key: key, err: err }; });
+      }));
+    }).then(function (results) {
       state.loading = false;
       if (refreshBtn) refreshBtn.classList.remove("loading");
       for (var i = 0; i < results.length; i += 1) {
         if (results[i] && results[i].err instanceof AuthError) { onUnauthorized(); return; }
       }
       var failed = results.filter(function (r) { return r && r.err; });
-      if (failed.length === results.length && failed.length > 0 && failed[0].err.status === 404) {
+      var termsMissing = failed.some(function (r) { return r.err.code === "terms_required"; });
+      state.termsBlocked = termsMissing || !!(state.me && state.me.must_accept_terms);
+      var walletKeys = ["summary", "edges", "entries"];
+      var wallet404 = failed.filter(function (r) { return walletKeys.indexOf(r.key) >= 0 && r.err.status === 404; });
+      if (wallet404.length === walletKeys.length) {
         state.billingDisabled = true;
-      } else if (failed.length > 0) {
+        $("billing-banner").classList.remove("hidden");
+      } else if (failed.length > 0 && !termsMissing) {
         toast("部分数据刷新失败：" + failed[0].err.message, "error");
       }
       updateModeChip();
       renderAll();
+    }).catch(function (err) {
+      state.loading = false;
+      if (refreshBtn) refreshBtn.classList.remove("loading");
+      if (err instanceof AuthError) onUnauthorized();
+      else { toast("刷新失败：" + err.message, "error"); renderAll(); }
     });
   }
 
-  function onUnauthorized() {
-    state.loading = false;
+  function dropSession(message) {
+    storageRemove(sessionStorage, TOKEN_KEY);
     state.token = "";
+    state.accessExpiresAt = 0;
+    state.loading = false;
     state.summary = null;
     state.edges = null;
     state.entries = null;
-    storageRemove(sessionStorage, TOKEN_KEY);
-    showGate("令牌无效或已失效，请重新输入。");
+    state.me = null;
+    state.devices = null;
+    state.appeals = null;
+    state.pairCode = null;
+    state.termsBlocked = false;
+    showGate(message || "请重新配对后继续。");
+  }
+
+  function onUnauthorized() {
+    dropSession("配对会话已失效，请重新配对。");
   }
 
   // ── rendering ─────────────────────────────────────────────────
   function renderAll() {
-    renderOverview();
-    renderDevices();
+    renderTermsBanner();
+    renderPair();
     renderLedger();
+    renderEligibility();
+    renderDevices();
+    renderAccount();
+    renderAppeals();
+    updateTabBadges();
   }
 
   function updateModeChip() {
     var chip = $("mode-chip");
     if (!chip) return;
     if (state.billingDisabled) {
+      chip.className = "chip danger";
       chip.textContent = "计费未启用";
+    } else if (state.termsBlocked) {
       chip.className = "chip warn";
-      return;
+      chip.textContent = "需重确认条款";
+    } else {
+      chip.className = "chip ok";
+      chip.textContent = "已配对";
     }
-    var owner = state.summary && state.summary.owner_id;
-    chip.textContent = owner ? "只读令牌 · " + shortId(owner) : "只读令牌";
-    chip.className = "chip ok";
   }
 
-  function renderOverview() {
-    var banner = $("ov-banner");
-    var stats = $("ov-stats");
-    var info = $("ov-info");
-    var guide = $("ov-guide");
-    if (state.billingDisabled) {
-      banner.innerHTML = '<div class="banner danger"><div><b>当前控制器未启用计费模块</b>（<span class="mono">billing.enabled=false</span> 或未配置），<span class="mono">/api/v1/billing/wallet/*</span> 路由不存在，无法读取积分与设备数据。</div></div>';
-      stats.innerHTML = "";
-      info.innerHTML = "<h3>身份与账户</h3><div class=\"muted\">计费模块未启用。</div>";
-      guide.innerHTML = "<h3>积分说明</h3><p>计费模块启用后，这里会展示积分规则与使用范围说明。</p>";
+  function updateTabBadges() {
+    var edgeBadge = $("tb-devices");
+    if (edgeBadge) {
+      var edges = state.edges ? safeArray(state.edges.edges) : [];
+      edgeBadge.textContent = edges.length ? String(edges.length) : "";
+    }
+    var appealBadge = $("tb-appeals");
+    if (appealBadge) {
+      var open = safeArray((state.appeals || {}).appeals).filter(function (a) { return a && a.status === "open"; }).length;
+      appealBadge.textContent = open ? String(open) : "";
+    }
+  }
+
+  function renderTermsBanner() {
+    var el = $("terms-banner");
+    if (!el) return;
+    if (!state.termsBlocked) {
+      el.className = "banner hidden";
+      el.innerHTML = "";
       return;
     }
-    var s = state.summary;
-    if (!s) {
-      banner.innerHTML = "";
-      stats.innerHTML = '<div class="stat"><div class="label">加载中\u2026</div></div>';
-      info.innerHTML = '<h3>身份与账户</h3><div class="muted">正在读取快照\u2026</div>';
-      guide.innerHTML = "<h3>积分说明</h3><p>正在读取\u2026</p>";
-      return;
+    var version = (state.terms && state.terms.terms_version) || "当前版本";
+    var url = (state.terms && state.terms.terms_url) || "/terms.html";
+    el.className = "banner";
+    el.innerHTML = "<div><b>需要重新确认平台条款（" + esc(version) + "）</b>：" +
+      '请先阅读 <a href="' + esc(url) + '" target="_blank" rel="noopener">用户协议与隐私政策</a>，再继续查看设备、流水与提交申诉。' +
+      '<div class="form-actions"><button type="button" class="btn primary sm" data-action="accept-terms">我已阅读并同意</button></div></div>';
+  }
+
+  function renderPair() {
+    var issue = $("pair-issue");
+    var use = $("pair-use");
+    if (!issue || !use) return;
+    issue.innerHTML = "<div class=\"card-head\"><h3>生成一次性配对码</h3>" + badge("info", "10 分钟 · 一次性") + "</div>" +
+      "<p class=\"hint\">在已授权的桌面客户端或本浏览器点击生成，然后把配对码输入到新设备完成配对。配对码仅展示一次，服务端只保存摘要。</p>" +
+      '<div id="pair-code-box" class="secret-box hidden"><code id="pair-code-value"></code>' +
+      '<button type="button" class="btn sm" data-action="copy-pair">复制配对码</button></div>' +
+      '<div id="pair-code-meta" class="hint"></div>' +
+      '<div class="form-actions"><button type="button" class="btn primary" data-action="issue-pair"' + (state.termsBlocked ? " disabled" : "") + '>生成配对码</button></div>';
+    var code = state.pairCode;
+    var box = $("pair-code-box");
+    if (code && code.pairing_code) {
+      box.classList.remove("hidden");
+      $("pair-code-value").textContent = code.pairing_code;
+      $("pair-code-meta").textContent = "有效期至 " + fmtTime(code.expires_ts_ms) + "，使用一次后立即失效。";
+    } else {
+      box.classList.add("hidden");
+      $("pair-code-meta").textContent = "";
     }
-    banner.innerHTML = "";
-    stats.innerHTML =
-      statCard("可用积分", fmtPoints(s.available), "accent", "可用于平台内消费", true) +
-      statCard("冻结中", fmtPoints(s.hold), "", "进行中的预扣") +
-      statCard("待成熟", fmtPoints(s.pending), "", "信任冻结期") +
-      statCard("累计贡献", fmtPoints(s.total_earned), "", "已结算收益") +
-      statCard("今日贡献", fmtPoints(s.today_contributed), "", "UTC 结算日") +
-      statCard("流水条数", fmtPoints(s.entry_count), "", "账本条目");
-
-    var edgeList = safeArray((state.edges || {}).edges);
-    var activeEdges = edgeList.filter(function (e) { return e && e.active; });
-    var versions = [];
-    edgeList.forEach(function (e) {
-      if (e && e.agreement_version && versions.indexOf(e.agreement_version) < 0) versions.push(e.agreement_version);
-    });
-    info.innerHTML = "<h3>身份与账户</h3>" +
-      kv("贡献者标识", '<span class="mono">' + esc(s.subject_id || "\u2014") + "</span>") +
-      kv("所有者", '<span class="mono">' + esc(s.owner_id || "\u2014") + "</span>") +
-      kv("积分账户", '<span class="mono">' + esc(s.account_id || "\u2014") + "</span>") +
-      kv("绑定设备", esc(activeEdges.length + " 台生效 / 共 " + edgeList.length + " 台")) +
-      kv("协议版本", esc(versions.length ? versions.join("、") : "\u2014")) +
-      kv("当前余额", '<span class="mono">' + esc(fmtPoints(s.balance)) + "</span> 积分");
-
-    guide.innerHTML = "<h3>积分说明</h3>" +
-      "<p>积分来自你贡献的闲置网络被平台用户使用时产生的结算收益；<b>仅限平台内使用，不可转让，也不可兑换现金</b>。</p>" +
-      "<p><b>待成熟</b>指新账户或新设备的收益仍处于信任冻结期，到期后自动转为可用积分；<b>冻结中</b>是仍在进行中的预扣。</p>" +
-      "<p>出口地址只展示脱敏后的网段（IPv4 /24、IPv6 /64），用于说明合规分类结果；设备被停用或主动撤销后不再参与贡献。</p>";
+    use.innerHTML = "<h3>在新设备上粘贴配对码</h3>" +
+      "<p class=\"hint\">旧设备生成配对码后，在此粘贴并确认，即可切换到同一账号的会话；不会要求验证码或密码。</p>" +
+      '<form id="pair-form" class="dialog-form">' +
+      '<label class="dialog-field">配对码<input id="pair-code-input" name="pairing_code" type="text" placeholder="pair-..." autocomplete="off" spellcheck="false" required></label>' +
+      '<div id="pair-form-error" class="dialog-error"></div>' +
+      '<div class="form-actions"><button type="submit" class="btn primary">配对并进入</button></div></form>';
   }
 
   function eligibilityCell(edge) {
@@ -2028,57 +2212,6 @@ th.right {
       return badge("warn", REASON_TEXT[r] || r);
     }).join("");
     return status + '<span class="cell-sub"><span class="badges">' + badges + "</span></span>";
-  }
-
-  function renderDevices() {
-    var summary = $("devices-summary");
-    var badgeEl = $("tb-devices");
-    var tbody = $("device-rows");
-    if (!tbody) return;
-    if (state.billingDisabled) {
-      summary.textContent = "";
-      if (badgeEl) badgeEl.textContent = "";
-      tbody.innerHTML = '<tr><td colspan="7"><div class="empty">计费模块未启用</div></td></tr>';
-      return;
-    }
-    var edges = state.edges ? safeArray(state.edges.edges) : null;
-    if (!edges) {
-      summary.textContent = "";
-      tbody.innerHTML = '<tr><td colspan="7"><div class="empty">加载中\u2026</div></td></tr>';
-      return;
-    }
-    var active = edges.filter(function (e) { return e && e.active; }).length;
-    summary.textContent = "共 " + edges.length + " 台设备 · 生效 " + active + " 台";
-    if (badgeEl) badgeEl.textContent = edges.length ? String(edges.length) : "";
-    if (!edges.length) {
-      tbody.innerHTML = '<tr><td colspan="7"><div class="empty">还没有绑定到该令牌的设备；在客户端完成加入引导后会出现在这里</div></td></tr>';
-      return;
-    }
-    tbody.innerHTML = edges.map(function (edge) {
-      var activeRow = !!edge.active;
-      var stateCell = activeRow
-        ? badge("ok", "已生效")
-        : badge("neutral", "已停用") + (edge.revoked_ts_ms ? '<span class="cell-sub">' + esc(fmtTime(edge.revoked_ts_ms)) + "</span>" : "");
-      var el = edge.eligibility;
-      var egress = el && el.egress_ip ? '<span class="mono">' + esc(el.egress_ip) + "</span>" : '<span class="muted">\u2014</span>';
-      var net = el
-        ? esc((el.asn == null ? "\u2014" : "AS" + el.asn) + " \u00b7 " + (NETWORK_TEXT[el.network_kind] || el.network_kind || "\u2014"))
-        : '<span class="muted">\u2014</span>';
-      var actions = activeRow
-        ? '<div class="row-actions"><button type="button" class="btn ghost" data-action="copy" data-copy="' + esc(edge.edge_id) + '" title="复制完整设备 ID">复制 ID</button>' +
-          '<button type="button" class="btn danger" data-action="revoke-device" data-id="' + esc(edge.edge_id) + '">撤销授权</button></div>'
-        : '<div class="row-actions"><button type="button" class="btn ghost" data-action="copy" data-copy="' + esc(edge.edge_id) + '" title="复制完整设备 ID">复制 ID</button></div>';
-      return "<tr>" +
-        '<td><span class="mono" title="' + esc(edge.edge_id) + '">' + esc(shortId(edge.edge_id)) + "</span>" +
-          '<span class="cell-sub">' + esc(edge.agreement_version || "\u2014") + "</span></td>" +
-        "<td>" + stateCell + "</td>" +
-        "<td>" + eligibilityCell(edge) + "</td>" +
-        "<td>" + egress + "</td>" +
-        "<td>" + net + "</td>" +
-        '<td class="nowrap">' + esc(fmtTime(edge.accepted_ts_ms)) + "</td>" +
-        "<td>" + actions + "</td>" +
-        "</tr>";
-    }).join("");
   }
 
   function renderLedger() {
@@ -2122,10 +2255,183 @@ th.right {
     }).join("");
   }
 
+  function renderEligibility() {
+    var summary = $("eligibility-summary");
+    var tbody = $("eligibility-rows");
+    if (!tbody) return;
+    if (state.billingDisabled) {
+      summary.textContent = "";
+      tbody.innerHTML = '<tr><td colspan="6"><div class="empty">计费模块未启用</div></td></tr>';
+      return;
+    }
+    var edges = state.edges ? safeArray(state.edges.edges) : null;
+    if (!edges) {
+      summary.textContent = "";
+      tbody.innerHTML = '<tr><td colspan="6"><div class="empty">加载中\u2026</div></td></tr>';
+      return;
+    }
+    var eligible = edges.filter(function (e) { return e && e.eligibility && e.eligibility.status === "eligible"; }).length;
+    summary.textContent = "共 " + edges.length + " 台设备 · 合格 " + eligible + " 台";
+    if (!edges.length) {
+      tbody.innerHTML = '<tr><td colspan="6"><div class="empty">还没有边缘设备；入网并完成合规评估后会显示在这里</div></td></tr>';
+      return;
+    }
+    tbody.innerHTML = edges.map(function (edge) {
+      var el = edge.eligibility;
+      var egress = el && el.egress_ip ? '<span class="mono">' + esc(el.egress_ip) + "</span>" : '<span class="muted">\u2014</span>';
+      var net = el
+        ? esc((el.asn == null ? "\u2014" : "AS" + el.asn) + " \u00b7 " + (NETWORK_TEXT[el.network_kind] || el.network_kind || "\u2014"))
+        : '<span class="muted">\u2014</span>';
+      return "<tr>" +
+        '<td><span class="mono" title="' + esc(edge.edge_id) + '">' + esc(shortId(edge.edge_id)) + "</span></td>" +
+        "<td>" + eligibilityCell(edge) + "</td>" +
+        "<td>" + (el && safeArray(el.reasons).length ? safeArray(el.reasons).map(function (r) { return badge("warn", REASON_TEXT[r] || r); }).join("") : '<span class="muted">\u2014</span>') + "</td>" +
+        "<td>" + egress + "</td>" +
+        "<td>" + net + "</td>" +
+        '<td class="nowrap">' + esc(fmtTime(edge.accepted_ts_ms)) + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  function renderDevices() {
+    var summary = $("devices-summary");
+    var tbody = $("device-rows");
+    if (!tbody) return;
+    if (state.billingDisabled) {
+      summary.textContent = "";
+      tbody.innerHTML = '<tr><td colspan="5"><div class="empty">计费模块未启用</div></td></tr>';
+      return;
+    }
+    var edges = state.edges ? safeArray(state.edges.edges) : null;
+    if (!edges) {
+      summary.textContent = "";
+      tbody.innerHTML = '<tr><td colspan="5"><div class="empty">加载中\u2026</div></td></tr>';
+      return;
+    }
+    var active = edges.filter(function (e) { return e && e.active; }).length;
+    summary.textContent = "共 " + edges.length + " 台设备 · 生效 " + active + " 台";
+    if (!edges.length) {
+      tbody.innerHTML = '<tr><td colspan="5"><div class="empty">还没有绑定到该账号的设备；在客户端完成加入引导后会出现在这里</div></td></tr>';
+      return;
+    }
+    tbody.innerHTML = edges.map(function (edge) {
+      var activeRow = !!edge.active;
+      var stateCell = activeRow
+        ? badge("ok", "已生效")
+        : badge("neutral", "已停用") + (edge.revoked_ts_ms ? '<span class="cell-sub">' + esc(fmtTime(edge.revoked_ts_ms)) + "</span>" : "");
+      return "<tr>" +
+        '<td><span class="mono" title="' + esc(edge.edge_id) + '">' + esc(shortId(edge.edge_id)) + "</span></td>" +
+        "<td>" + stateCell + "</td>" +
+        "<td>" + esc(edge.agreement_version || "\u2014") + "</td>" +
+        '<td class="nowrap">' + esc(fmtTime(edge.accepted_ts_ms)) + "</td>" +
+        '<td><button type="button" class="btn ghost sm" data-action="copy" data-copy="' + esc(edge.edge_id) + '" title="复制完整设备 ID">复制 ID</button></td>' +
+        "</tr>";
+    }).join("");
+  }
+
+  function renderAccount() {
+    var info = $("account-info");
+    var contactsCard = $("account-contacts");
+    var devicesCard = $("account-devices");
+    var sessionCard = $("account-session");
+    if (!info || !contactsCard || !devicesCard || !sessionCard) return;
+    var me = state.me;
+    var summary = state.summary || {};
+    info.innerHTML = "<h3>账号标识</h3>" +
+      kv("账号 ID", '<span class="mono">' + esc((me && me.account_id) || (summary.account_id || "\u2014")) + "</span>") +
+      kv("所有者", '<span class="mono">' + esc((me && me.owner_id) || (summary.owner_id || "\u2014")) + "</span>") +
+      kv("主体标识", '<span class="mono">' + esc((me && me.subject_id) || (summary.subject_id || "\u2014")) + "</span>") +
+      kv("条款版本", '<span class="mono">' + esc((me && me.terms_version) || ((state.terms || {}).terms_version) || "\u2014") + "</span>") +
+      kv("条款同意时间", esc(fmtTime(me && me.terms_accepted_ts_ms))) +
+      kv("存量归属认领", me ? badge(me.claimed ? "ok" : "neutral", me.claimed ? "已认领" : "未认领") : '<span class="muted">\u2014</span>') +
+      '<p class="hint" style="margin-top:14px">账号在首次入网时自动建立；积分账户与身份图谱仅保留不透明标识，不记录联系方式明文或原始 IP。</p>';
+
+    var contacts = safeArray(me && me.contacts);
+    var contactRows = contacts.length
+      ? contacts.map(function (c) {
+          return "<tr><td>" + esc(CONTACT_CHANNEL_TEXT[c.channel] || c.channel) + "</td>" +
+            '<td><span class="mono">' + esc(c.masked) + "</span></td>" +
+            "<td>" + esc(fmtTime(c.added_ts_ms)) + "</td>" +
+            '<td><button type="button" class="btn ghost sm" data-action="delete-contact" data-id="' + esc(c.contact_id) + '">删除</button></td></tr>';
+        }).join("")
+      : '<tr><td colspan="4"><div class="empty small">未填写联系方式线索（选填，不影响入网与配对）</div></td></tr>';
+    contactsCard.innerHTML = "<h3>联系方式线索（选填）</h3>" +
+      "<p class=\"hint\">仅用于平台通知与人工申诉核验，不发送验证码，也不能用于登录；同一联系方式只关联一个账号，最多 3 条。</p>" +
+      '<div class="table-wrap"><table><thead><tr><th>方式</th><th>脱敏展示</th><th>添加时间</th><th>操作</th></tr></thead><tbody>' + contactRows + "</tbody></table></div>" +
+      '<form id="contact-form" class="form-grid" style="margin-top:14px">' +
+      '<label>方式<select id="contact-channel" name="channel"><option value="email">邮箱</option><option value="sms">手机号</option></select></label>' +
+      '<label>联系方式<input id="contact-value" name="contact" type="text" placeholder="name@example.com 或 +8613800138000" autocomplete="off" spellcheck="false"></label>' +
+      '<div class="form-actions full" style="margin-top:0"><button type="submit" class="btn primary"' + (state.termsBlocked ? " disabled" : "") + '>添加线索</button></div></form>' +
+      '<div id="contact-error" class="form-error"></div>';
+
+    var devices = safeArray((state.devices || {}).devices);
+    var deviceRows = devices.length
+      ? devices.map(function (d) {
+          return "<tr>" +
+            '<td><span class="mono" title="' + esc(d.device_id) + '">' + esc(shortId(d.device_id)) + "</span>" +
+            '<span class="cell-sub">' + esc(d.label || "\u2014") + "</span></td>" +
+            '<td><span class="mono">' + esc(d.edge_id ? shortId(d.edge_id) : "\u2014") + "</span></td>" +
+            '<td class="nowrap">' + esc(fmtTime(d.created_ts_ms)) + "</td>" +
+            "<td>" + (d.revoked ? badge("neutral", "已解绑") : badge("ok", "有效")) + "</td>" +
+            '<td>' + (d.revoked ? '<span class="muted">\u2014</span>' : '<button type="button" class="btn ghost sm" data-action="revoke-credential" data-id="' + esc(d.device_id) + '">解绑凭证</button>') + "</td>" +
+            "</tr>";
+        }).join("")
+      : '<tr><td colspan="5"><div class="empty small">暂无设备凭证</div></td></tr>';
+    devicesCard.innerHTML = "<div class=\"card-head\"><h3>设备凭证</h3><span class=\"hint\">" + devices.length + " 条</span></div>" +
+      "<p class=\"hint\">解绑设备凭证后，该设备将无法继续签发配对码或读取账号数据；不撤销已结算积分。</p>" +
+      '<div class="table-wrap"><table><thead><tr><th>凭证</th><th>关联设备</th><th>签发时间</th><th>状态</th><th>操作</th></tr></thead><tbody>' + deviceRows + "</tbody></table></div>";
+
+    sessionCard.innerHTML = "<h3>会话与账号操作</h3>" +
+      "<p class=\"hint\">当前浏览器已配对，访问令牌仅存本标签页会话，刷新令牌由 HttpOnly Cookie 保存。退出配对只结束当前会话，不会解绑设备。</p>" +
+      '<div class="form-actions">' +
+      '<button type="button" class="btn" data-action="logout">退出当前配对</button>' +
+      '<button type="button" class="btn" data-action="claim"' + (state.termsBlocked ? " disabled" : "") + '>认领存量 owner</button>' +
+      '<button type="button" class="btn danger" data-action="close">注销账号</button>' +
+      "</div>" +
+      '<p class="hint" style="margin-top:12px">注销会解除全部联系方式、刷新会话、设备凭证与配对码；账本与审计保留不透明记录，未结算积分按条款放弃。</p>';
+  }
+
+  function renderAppeals() {
+    var formCard = $("appeal-form-card");
+    var tbody = $("appeal-rows");
+    if (!formCard || !tbody) return;
+    var kinds = Object.keys(APPEAL_KIND_TEXT).map(function (k) {
+      return '<option value="' + esc(k) + '">' + esc(APPEAL_KIND_TEXT[k]) + "</option>";
+    }).join("");
+    formCard.innerHTML = "<h3>提交申诉工单</h3>" +
+      '<form id="appeal-form" class="form-grid">' +
+      '<label>问题类型<select id="appeal-kind" name="kind">' + kinds + "</select></label>" +
+      '<label class="full">情况说明（不超过 2000 字）<textarea id="appeal-detail" name="detail" rows="4" maxlength="2000" placeholder="请描述设备、时间或流水情况，便于运营人工核验；不要填写密码或完整令牌"></textarea></label>' +
+      '<div class="form-actions full"><button type="submit" class="btn primary"' + (state.termsBlocked ? " disabled" : "") + '>提交申诉</button></div></form>' +
+      '<div id="appeal-error" class="form-error"></div>';
+    var appeals = safeArray((state.appeals || {}).appeals);
+    if (state.termsBlocked) {
+      tbody.innerHTML = '<tr><td colspan="5"><div class="empty">请先重新确认平台条款后查看申诉工单</div></td></tr>';
+      return;
+    }
+    if (!appeals.length) {
+      tbody.innerHTML = '<tr><td colspan="5"><div class="empty">还没有申诉工单</div></td></tr>';
+      return;
+    }
+    tbody.innerHTML = appeals.map(function (a) {
+      var status = a.status === "open"
+        ? badge("warn", APPEAL_STATUS_TEXT.open || a.status)
+        : badge(a.status === "resolved" ? "ok" : "neutral", APPEAL_STATUS_TEXT[a.status] || a.status);
+      return "<tr>" +
+        '<td><span class="mono" title="' + esc(a.ticket_id) + '">' + esc(shortId(a.ticket_id)) + "</span>" +
+        '<span class="cell-sub">' + esc(a.detail || "") + "</span></td>" +
+        "<td>" + esc(APPEAL_KIND_TEXT[a.kind] || a.kind || "\u2014") + "</td>" +
+        "<td>" + status + "</td>" +
+        '<td class="nowrap">' + esc(fmtTime(a.created_ts_ms)) + "</td>" +
+        "<td>" + esc(a.resolution || "\u2014") + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
   // ── actions ───────────────────────────────────────────────────
   function switchTab(tab) {
-    var known = ["overview", "devices", "ledger"];
-    if (known.indexOf(tab) < 0) tab = "overview";
+    var known = TABS;
+    if (known.indexOf(tab) < 0) tab = known[0];
     state.tab = tab;
     var buttons = document.querySelectorAll("#tabs [data-tab]");
     for (var i = 0; i < buttons.length; i += 1) {
@@ -2139,49 +2445,170 @@ th.right {
     }
   }
 
-  function revokeDevice(edgeId) {
-    var edge = safeArray((state.edges || {}).edges).filter(function (e) { return e && e.edge_id === edgeId; })[0];
-    if (!edge) return Promise.resolve();
-    return formDialog({
-      title: "撤销这台设备的授权？",
-      danger: true,
-      body: "撤销设备 " + shortId(edgeId) + " 的授权后，该设备将停止贡献并退出调度，直到使用新的邀请重新加入；已经结算的积分不受影响。",
-      okLabel: "撤销授权",
-      fields: [{ name: "reason", label: "撤销原因（选填）", required: false, placeholder: "例如：设备不再使用 / 更换网络" }],
-    }).then(function (values) {
-      if (!values) return false;
-      var body = { edge_id: edgeId };
-      if (values.reason) body.reason = values.reason;
-      return api(walletPath("revoke"), { method: "POST", body: body }).then(function () {
-        toast("已撤销设备授权", "success");
-        return refreshAll().then(function () { return true; });
+  function issuePairCode() {
+    return accountApi(accountPath("pairing-codes"), { method: "POST", body: {} }).then(function (payload) {
+      state.pairCode = payload;
+      renderPair();
+      toast("配对码已生成，10 分钟内有效", "success");
+    }).catch(function (err) {
+      if (err instanceof AuthError) { onUnauthorized(); return; }
+      toast(err.message || "生成配对码失败", "error");
+    });
+  }
+
+  function submitPairCode(code, errorEl) {
+    if (!code || code.indexOf("pair-") !== 0) {
+      if (errorEl) errorEl.textContent = "配对码应以 pair- 开头";
+      return Promise.resolve(false);
+    }
+    return api(accountPath("pair"), { method: "POST", body: { pairing_code: code }, token: "" })
+      .then(function (payload) {
+        if (errorEl) errorEl.textContent = "";
+        state.pairCode = null;
+        return adoptSession(payload);
       }).catch(function (err) {
-        if (err instanceof AuthError) { onUnauthorized(); return false; }
-        toast(err.message || "撤销失败", "error");
+        var msg = err.code === "terms_required" ? errorText("terms_required") : (err.message || "配对失败");
+        if (errorEl) errorEl.textContent = msg;
+        else $("gate-error").textContent = msg;
         return false;
       });
+  }
+
+  function addContact(channel, contact, errorEl) {
+    return accountApi(accountPath("contacts"), { method: "POST", body: { channel: channel, contact: contact } })
+      .then(function () {
+        errorEl.textContent = "";
+        toast("联系方式线索已保存", "success");
+        return refreshAll();
+      }).catch(function (err) {
+        if (err instanceof AuthError) { onUnauthorized(); return; }
+        errorEl.textContent = err.message || "添加失败";
+      });
+  }
+
+  function deleteContact(contactId) {
+    return formDialog({
+      title: "删除这条联系方式线索？",
+      danger: true,
+      body: "删除后该联系方式不再用于通知或人工申诉核验；同一联系方式后续可再次添加到任意账号。",
+      okLabel: "删除"
+    }).then(function (values) {
+      if (!values) return false;
+      return accountApi(accountPath("contacts") + "/" + encodeURIComponent(contactId), { method: "DELETE" })
+        .then(function () {
+          toast("已删除联系方式线索", "success");
+          return refreshAll().then(function () { return true; });
+        }).catch(function (err) {
+          if (err instanceof AuthError) { onUnauthorized(); return false; }
+          toast(err.message || "删除失败", "error");
+          return false;
+        });
     });
+  }
+
+  function revokeCredential(deviceId) {
+    return formDialog({
+      title: "解绑这台设备的凭证？",
+      danger: true,
+      body: "解绑后对应设备凭证立即失效，需要重新入网才能签发配对码；已结算积分不受影响。",
+      okLabel: "解绑凭证"
+    }).then(function (values) {
+      if (!values) return false;
+      return accountApi(accountPath("devices") + "/" + encodeURIComponent(deviceId), { method: "DELETE" })
+        .then(function () {
+          toast("设备凭证已解绑", "success");
+          return refreshAll().then(function () { return true; });
+        }).catch(function (err) {
+          if (err instanceof AuthError) { onUnauthorized(); return false; }
+          toast(err.message || "解绑失败", "error");
+          return false;
+        });
+    });
+  }
+
+  function claimLegacy() {
+    return formDialog({
+      title: "认领存量归属",
+      body: "输入旧客户端 edge.json 中的 wlt- 钱包令牌。仅当该令牌的 owner_id 与当前账号一致时才可认领，不会改写历史账本或合并账号。",
+      okLabel: "认领",
+      fields: [{ name: "wallet_token", label: "旧钱包令牌（wlt-）", required: true, placeholder: "wlt-..." }]
+    }).then(function (values) {
+      if (!values) return false;
+      return accountApi(accountPath("claim"), { method: "POST", body: { wallet_token: values.wallet_token } })
+        .then(function () {
+          toast("存量归属已认领", "success");
+          return refreshAll().then(function () { return true; });
+        }).catch(function (err) {
+          if (err instanceof AuthError) { onUnauthorized(); return false; }
+          toast(err.message || "认领失败", "error");
+          return false;
+        });
+    });
+  }
+
+  function closeAccount() {
+    return formDialog({
+      title: "确认注销账号？",
+      danger: true,
+      body: "注销会解除全部联系方式、刷新会话、设备凭证与配对码；账本与审计保留不透明记录，未结算积分按条款放弃且不可恢复。",
+      okLabel: "确认注销"
+    }).then(function (values) {
+      if (!values) return false;
+      return accountApi(accountPath("close"), { method: "POST" })
+        .then(function () {
+          dropSession("账号已注销。");
+          return true;
+        }).catch(function (err) {
+          if (err instanceof AuthError) { onUnauthorized(); return false; }
+          toast(err.message || "注销失败", "error");
+          return false;
+        });
+    });
+  }
+
+  function logout() {
+    return api(accountPath("logout"), { method: "POST", token: state.token })
+      .catch(function () { return null; })
+      .then(function () { dropSession("已退出当前配对。"); });
+  }
+
+  function acceptTerms() {
+    var version = (state.terms && state.terms.terms_version) || "";
+    if (!version) {
+      toast("条款版本未加载，请稍后重试", "error");
+      return Promise.resolve();
+    }
+    return accountApi(accountPath("terms/accept"), { method: "POST", body: { terms_version: version } })
+      .then(function () {
+        state.termsBlocked = false;
+        toast("已同意当前平台条款", "success");
+        return refreshAll();
+      }).catch(function (err) {
+        if (err instanceof AuthError) { onUnauthorized(); return; }
+        toast(err.message || "条款确认失败", "error");
+      });
   }
 
   function handleAction(btn) {
     var action = btn.dataset.action;
     if (action === "tab") { switchTab(btn.dataset.tab); return Promise.resolve(); }
-    if (action === "copy") { return copyText(btn.dataset.copy || "", "已复制设备 ID"); }
     if (action === "theme") {
       applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
       return Promise.resolve();
     }
     if (action === "refresh") { return refreshAll(); }
-    if (action === "change-token") {
-      state.token = "";
-      state.summary = null;
-      state.edges = null;
-      state.entries = null;
-      storageRemove(sessionStorage, TOKEN_KEY);
-      showGate("");
-      return Promise.resolve();
+    if (action === "copy") { return copyText(btn.dataset.copy || "", "已复制设备 ID"); }
+    if (action === "copy-pair") {
+      var codeEl = $("pair-code-value");
+      return copyText(codeEl ? codeEl.textContent : "", "已复制配对码");
     }
-    if (action === "revoke-device") { return revokeDevice(btn.dataset.id || ""); }
+    if (action === "issue-pair") { return issuePairCode(); }
+    if (action === "accept-terms") { return acceptTerms(); }
+    if (action === "logout") { return logout(); }
+    if (action === "claim") { return claimLegacy(); }
+    if (action === "close") { return closeAccount(); }
+    if (action === "delete-contact") { return deleteContact(btn.dataset.id || ""); }
+    if (action === "revoke-credential") { return revokeCredential(btn.dataset.id || ""); }
     return Promise.resolve();
   }
 
@@ -2216,39 +2643,26 @@ th.right {
   function submitGate() {
     var value = $("gate-token").value.trim();
     if (!value) {
-      $("gate-error").textContent = "请输入钱包令牌";
+      $("gate-error").textContent = "请输入配对码或设备凭证";
       return;
     }
-    if (value.indexOf("wlt-") !== 0) {
-      $("gate-error").textContent = "钱包令牌应以 wlt- 开头，可在客户端加入完成页找到";
+    if (value.indexOf("pair-") !== 0 && value.indexOf("dev-") !== 0 && value.indexOf("wlt-") !== 0) {
+      $("gate-error").textContent = "请以 pair-、dev- 或 wlt- 开头";
       return;
     }
     $("gate-error").textContent = "";
-    state.token = value;
-    state.billingDisabled = false;
-    api(walletPath("summary")).then(function (summary) {
-      state.summary = summary;
-      storageSet(sessionStorage, TOKEN_KEY, value);
-      hideGate();
-      updateModeChip();
-      switchTab(state.tab);
-      return refreshAll();
+    var chain = value.indexOf("pair-") === 0
+      ? Promise.resolve({ pairing_code: value })
+      : api(accountPath("pairing-codes"), { method: "POST", body: {}, token: value })
+        .then(function (issued) {
+          return { pairing_code: issued.pairing_code };
+        });
+    chain.then(function (payload) {
+      return api(accountPath("pair"), { method: "POST", body: payload, token: "" });
+    }).then(function (session) {
+      return adoptSession(session);
     }).catch(function (err) {
-      state.token = "";
-      state.summary = null;
-      if (err instanceof AuthError) {
-        $("gate-error").textContent = "令牌不正确或已失效，请重试";
-        return;
-      }
-      if (err.status === 404) {
-        state.billingDisabled = true;
-        storageSet(sessionStorage, TOKEN_KEY, value);
-        hideGate();
-        updateModeChip();
-        renderAll();
-        return;
-      }
-      $("gate-error").textContent = "连接失败：" + err.message;
+      $("gate-error").textContent = err.message || "配对失败，请检查配对码或设备凭证";
     });
   }
 
@@ -2263,7 +2677,7 @@ th.right {
     document.addEventListener("click", function (e) {
       var target = e.target;
       var btn = target && target.closest ? target.closest("[data-action]") : null;
-      if (!btn) return;
+      if (!btn || btn.disabled) return;
       Promise.resolve(handleAction(btn)).catch(function (err) {
         if (err instanceof AuthError) onUnauthorized();
         else toast(err.message || "操作失败", "error");
@@ -2287,25 +2701,68 @@ th.right {
       var form = e.target;
       if (!form) return;
       if (form.id === "gate-form") { e.preventDefault(); submitGate(); return; }
+      if (form.id === "pair-form") {
+        e.preventDefault();
+        submitPairCode(($("pair-code-input") || {}).value.trim(), $("pair-form-error"));
+        return;
+      }
+      if (form.id === "contact-form") {
+        e.preventDefault();
+        addContact($("contact-channel").value, $("contact-value").value.trim(), $("contact-error"));
+        return;
+      }
+      if (form.id === "appeal-form") {
+        e.preventDefault();
+        var kind = $("appeal-kind").value;
+        var detail = $("appeal-detail").value.trim();
+        var errorEl = $("appeal-error");
+        if (!detail) { errorEl.textContent = "请填写情况说明"; return; }
+        accountApi(accountPath("appeals"), { method: "POST", body: { kind: kind, detail: detail } })
+          .then(function () {
+            errorEl.textContent = "";
+            $("appeal-detail").value = "";
+            toast("申诉工单已提交", "success");
+            return refreshAll();
+          }).catch(function (err) {
+            if (err instanceof AuthError) { onUnauthorized(); return; }
+            errorEl.textContent = err.message || "提交失败";
+          });
+      }
     });
+
+    var tabButtons = $("tabs");
+    if (tabButtons) {
+      tabButtons.addEventListener("keydown", function (e) {
+        var idx = TABS.indexOf(state.tab);
+        var next = -1;
+        if (e.key === "ArrowRight") next = (idx + 1) % TABS.length;
+        else if (e.key === "ArrowLeft") next = (idx - 1 + TABS.length) % TABS.length;
+        else if (e.key === "Home") next = 0;
+        else if (e.key === "End") next = TABS.length - 1;
+        if (next < 0) return;
+        e.preventDefault();
+        switchTab(TABS[next]);
+        var active = tabButtons.querySelector('[data-tab="' + TABS[next] + '"]');
+        if (active) active.focus();
+      });
+    }
 
     setInterval(function () {
       if (state.auto && !document.hidden && state.token && !state.billingDisabled) refreshAll();
     }, POLL_MS);
 
-    state.token = storageGet(sessionStorage, TOKEN_KEY);
     renderAll();
+    state.token = storageGet(sessionStorage, TOKEN_KEY);
     if (state.token) {
       hideGate();
       refreshAll();
       return;
     }
-    // Probe the public join terms route: 404 means billing is disabled,
-    // 200 means the portal can be used once a wallet token is entered.
-    fetch("/api/v1/billing/join/terms", { cache: "no-store" }).then(function (res) {
+    fetch(accountPath("terms"), { cache: "no-store" }).then(function (res) {
       if (res.status === 404) {
         state.billingDisabled = true;
-        showGate("当前控制器未启用计费模块（/api/v1/billing/* 不可用）。");
+        $("billing-banner").classList.remove("hidden");
+        showGate("当前控制器未启用计费与账号模块（/api/v1/account/* 不可用）。");
         return;
       }
       showGate("");

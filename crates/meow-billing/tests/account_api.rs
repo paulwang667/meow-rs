@@ -1014,3 +1014,66 @@ async fn contacts_are_optional_hints_appeals_and_account_close() {
         .iter()
         .any(|c| c.contact_hash == hash_contact(&SECRET, "email", "first@example.com")));
 }
+
+#[tokio::test]
+async fn refresh_rejects_cross_origin_cookie_requests() {
+    let f = fixture();
+    let owner_id = "owner-origin";
+    let invite_code = next_invite_code();
+    f.invites
+        .insert(fresh_invite(
+            &invite_code,
+            owner_id,
+            &format!("subj:{owner_id}"),
+        ))
+        .unwrap();
+    let joined = join_fresh(&f, EDGE1, owner_id).await;
+    let device_token = joined["device_token"].as_str().unwrap().to_owned();
+    let pair_code = mint_pair_code(&f, &device_token).await;
+    let (status, paired, set_cookie) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/pair",
+        None,
+        None,
+        Some(json!({ "pairing_code": pair_code })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie = set_cookie.split(';').next().unwrap().to_owned();
+
+    let resp = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/account/refresh")
+                .header(header::HOST, "portal.example.com")
+                .header(header::ORIGIN, "https://evil.example.com")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/account/refresh")
+                .header(header::HOST, "portal.example.com")
+                .header(header::ORIGIN, "https://portal.example.com")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(paired["access_token"].as_str().unwrap().starts_with("acc-"));
+}

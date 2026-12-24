@@ -125,6 +125,30 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .map(str::trim)
 }
 
+/// Reject cross-origin cookie refresh/logout requests even if a browser
+/// were to relax `SameSite=Strict`. Non-browser callers without `Origin`
+/// (curl, integration tests) are unaffected.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let Ok(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(())
+    else {
+        return true;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let origin_host = rest.split('/').next().unwrap_or("");
+    origin_host.eq_ignore_ascii_case(host)
+}
+
 fn require_account(
     headers: &HeaderMap,
     state: &BillingApiState,
@@ -400,6 +424,9 @@ async fn post_refresh(
     State(state): State<BillingApiState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    if !same_origin(&headers) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "cross_origin_refresh"));
+    }
     let token = refresh_token_from_headers(&headers)
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
     let ts = now_ms();
@@ -449,6 +476,9 @@ async fn post_logout(
     State(state): State<BillingApiState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    if !same_origin(&headers) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "cross_origin_refresh"));
+    }
     if let Some(token) = refresh_token_from_headers(&headers) {
         let ts = now_ms();
         let _ = state.accounts.update(&mut |snapshot| {
@@ -907,4 +937,37 @@ async fn post_close(
         None,
     );
     Ok(with_refresh_cookie(Json(json!({ "ok": true })), "", 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_origin_accepts_same_host_and_rejects_cross_origin() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("portal.example.com"));
+        assert!(same_origin(&headers));
+
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://portal.example.com"),
+        );
+        assert!(same_origin(&headers));
+
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example.com"),
+        );
+        assert!(!same_origin(&headers));
+
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://portal.example.com:8443"),
+        );
+        assert!(!same_origin(&headers));
+
+        headers.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(!same_origin(&headers));
+    }
 }
