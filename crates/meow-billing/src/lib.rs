@@ -5,6 +5,7 @@
 //! point, no inline secrets.
 
 pub mod account;
+pub mod account_admin;
 pub mod account_api;
 pub mod api;
 pub mod authenticity;

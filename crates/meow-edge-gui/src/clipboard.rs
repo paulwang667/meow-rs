@@ -1,4 +1,4 @@
-//! System clipboard reader for the "粘贴" button.
+//! System clipboard access for the "粘贴" and "复制配对码" buttons.
 //!
 //! Uses arboard (the same cross-platform clipboard backend fenestra uses) so
 //! macOS, Windows and Linux desktops no longer depend on external CLI tools
@@ -15,4 +15,12 @@ pub fn read_text() -> Result<String, String> {
         Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
         Err(err) => Err(format!("clipboard: {err}")),
     }
+}
+
+/// Write text to the system clipboard. Never logs clipboard contents.
+pub fn write_text(text: &str) -> Result<(), String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
+    clipboard
+        .set_text(text)
+        .map_err(|e| format!("clipboard: {e}"))
 }

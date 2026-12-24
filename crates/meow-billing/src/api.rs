@@ -466,7 +466,7 @@ pub(crate) fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn require(actor: &BillingPrincipal, required: BillingRole) -> Result<(), ApiError> {
+pub(crate) fn require(actor: &BillingPrincipal, required: BillingRole) -> Result<(), ApiError> {
     if actor.role.satisfies(required) {
         Ok(())
     } else {
@@ -491,7 +491,7 @@ fn audit_to(
     });
 }
 
-fn audit(
+pub(crate) fn audit(
     state: &BillingApiState,
     actor: &str,
     action: &str,
@@ -536,7 +536,7 @@ async fn auth_middleware(
 }
 
 /// Extractor for the principal injected by [`auth_middleware`].
-struct CurrentPrincipal(BillingPrincipal);
+pub(crate) struct CurrentPrincipal(pub(crate) BillingPrincipal);
 
 impl<S> axum::extract::FromRequestParts<S> for CurrentPrincipal
 where
@@ -1948,6 +1948,7 @@ pub fn billing_router(state: BillingApiState) -> Router {
             "/api/v1/billing/invites/{code_hash}/revoke",
             post(post_invite_revoke),
         )
+        .merge(crate::account_admin::account_admin_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -2016,8 +2017,18 @@ async fn post_join(
             });
             match account_result {
                 Ok(()) => {
+                    if let Some(expected) = &response.account_id {
+                        if created_account_id.as_deref() != Some(expected.as_str()) {
+                            tracing::warn!(
+                                expected = %expected,
+                                actual = ?created_account_id,
+                                "iroh: invite account attribution did not match resolved account"
+                            );
+                        }
+                    } else {
+                        value["account_id"] = json!(created_account_id);
+                    }
                     value["device_token"] = json!(device_token);
-                    value["account_id"] = json!(created_account_id);
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -2397,6 +2408,15 @@ async fn post_invite_issue(
     Json(body): Json<NewInvite>,
 ) -> Result<Json<Value>, ApiError> {
     require(&actor, BillingRole::Admin)?;
+    if let Some(account_id) = &body.account_id {
+        let accounts = state.accounts.snapshot();
+        let account = accounts
+            .find_account(account_id)
+            .ok_or(ApiError(StatusCode::BAD_REQUEST, "account_not_found"))?;
+        if account.owner_id != body.owner_id || account.subject_id != body.subject_id {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "account_owner_mismatch"));
+        }
+    }
     let (code, invite) = issue_invite(state.invites.as_ref(), body, &actor.id, now_ms())
         .map_err(|err| ApiError(StatusCode::BAD_REQUEST, err.code()))?;
     audit_to(
@@ -2408,6 +2428,7 @@ async fn post_invite_issue(
         Some(json!({
             "owner_id": invite.owner_id,
             "subject_id": invite.subject_id,
+            "account_id": invite.account_id,
             "expires_ts_ms": invite.expires_ts_ms,
             "max_uses": invite.max_uses,
             "gateway_id": invite.bootstrap.gateway_id,

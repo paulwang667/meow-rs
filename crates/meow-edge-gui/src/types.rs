@@ -38,6 +38,9 @@ pub struct LocalConfig {
     pub owner_id: String,
     pub subject_id: String,
     pub wallet_token: String,
+    /// Per-device credential; preferred over legacy `wallet_token`.
+    #[serde(default)]
+    pub device_token: String,
     pub gateway_id: String,
     #[serde(default)]
     pub agreement_version: String,
@@ -49,6 +52,18 @@ pub struct LocalConfig {
     pub tos_url: Option<String>,
 }
 
+impl LocalConfig {
+    /// Credential used for wallet/pairing calls: `dev-` when available,
+    /// falling back to the legacy `wlt-` token for older `edge.json` files.
+    pub fn auth_token(&self) -> &str {
+        if self.device_token.is_empty() {
+            &self.wallet_token
+        } else {
+            &self.device_token
+        }
+    }
+}
+
 /// Consent versions the server would record for a join, fetched before the
 /// user clicks agree (`GET /api/v1/billing/join/terms`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -56,6 +71,32 @@ pub struct LocalConfig {
 pub struct JoinTerms {
     pub agreement_version: String,
     pub terms_version: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_token_prefers_device_and_falls_back_to_legacy_wallet() {
+        let cfg: LocalConfig = serde_json::from_str(
+            r#"{
+                "controller_url": "https://cp.example.com",
+                "edge_id": "a",
+                "owner_id": "o",
+                "subject_id": "s",
+                "wallet_token": "wlt-legacy",
+                "gateway_id": "g"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.device_token, "");
+        assert_eq!(cfg.auth_token(), "wlt-legacy");
+
+        let mut modern = cfg;
+        modern.device_token = "dev-new".into();
+        assert_eq!(modern.auth_token(), "dev-new");
+    }
 }
 
 /// Read-only wallet summary returned by `GET /api/v1/billing/wallet/summary`.

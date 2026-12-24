@@ -442,6 +442,7 @@ fn fresh_invite(code: &str, owner_id: &str, subject_id: &str) -> Invite {
         owner_id: owner_id.into(),
         subject_id: subject_id.into(),
         credential_hash: None,
+        account_id: None,
         edge_id: None,
         bootstrap: InviteBootstrap {
             gateway_id: GATEWAY.into(),
@@ -1076,4 +1077,241 @@ async fn refresh_rejects_cross_origin_cookie_requests() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(paired["access_token"].as_str().unwrap().starts_with("acc-"));
+}
+
+#[tokio::test]
+async fn invite_can_directly_attribute_an_existing_account() {
+    let f = fixture();
+    let owner_id = "owner-direct";
+    let subject_id = format!("subj:{owner_id}");
+    let first = join_fresh(&f, EDGE1, owner_id).await;
+    let account_id = first["account_id"].as_str().unwrap().to_owned();
+    let bootstrap = json!({ "gateway_id": GATEWAY, "relay_urls": [] });
+
+    let (status, err_body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/invites",
+        Some("admin-token"),
+        None,
+        Some(json!({
+            "owner_id": owner_id,
+            "subject_id": "subj:someone-else",
+            "account_id": account_id,
+            "bootstrap": bootstrap,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err_body["error"], "account_owner_mismatch");
+
+    let (status, issued, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/invites",
+        Some("admin-token"),
+        None,
+        Some(json!({
+            "owner_id": owner_id,
+            "subject_id": subject_id,
+            "account_id": account_id,
+            "bootstrap": bootstrap,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(issued["invite"]["account_id"], account_id);
+    let invite_code = issued["invite_code"].as_str().unwrap().to_owned();
+
+    let (status, joined, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/join",
+        None,
+        None,
+        Some(json!({
+            "invite_code": invite_code,
+            "endpoint_id": EDGE2,
+            "owner_consent": "self-owned",
+            "accepts_tos": true,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(joined["account_id"], account_id);
+    assert_eq!(joined["owner_id"], owner_id);
+    assert!(joined["device_token"].as_str().unwrap().starts_with("dev-"));
+
+    let snap = f.accounts.snapshot();
+    assert_eq!(snap.accounts.len(), 1);
+    assert_eq!(snap.accounts[0].account_id, account_id);
+    assert_eq!(
+        snap.devices
+            .iter()
+            .filter(|d| d.account_id == account_id && d.revoked_ts_ms.is_none())
+            .count(),
+        2
+    );
+
+    let second_device = joined["device_token"].as_str().unwrap();
+    let pair_code = mint_pair_code(&f, second_device).await;
+    let (status, paired, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/pair",
+        None,
+        None,
+        Some(json!({ "pairing_code": pair_code })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(paired["account_id"], account_id);
+}
+
+#[tokio::test]
+async fn operator_reviews_accounts_devices_and_appeals_with_audit() {
+    let f = fixture();
+    let owner_id = "owner-review";
+    let joined = join_fresh(&f, EDGE1, owner_id).await;
+    let account_id = joined["account_id"].as_str().unwrap().to_owned();
+    let device_token = joined["device_token"].as_str().unwrap().to_owned();
+    let pair_code = mint_pair_code(&f, &device_token).await;
+    let (_, paired, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/pair",
+        None,
+        None,
+        Some(json!({ "pairing_code": pair_code })),
+    )
+    .await;
+    let access = paired["access_token"].as_str().unwrap();
+
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/contacts",
+        Some(access),
+        None,
+        Some(json!({ "channel": "email", "contact": "review@example.com" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/appeals",
+        Some(access),
+        None,
+        Some(json!({ "kind": "recovery", "detail": "lost old device" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/user-accounts",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, listing, text) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/user-accounts",
+        Some("viewer-token"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listing["total"], 1);
+    let acc = &listing["accounts"][0];
+    assert_eq!(acc["account_id"], account_id);
+    assert_eq!(acc["owner_id"], owner_id);
+    assert_eq!(acc["contacts"][0]["masked"], "r***@example.com");
+    assert_eq!(acc["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(acc["active_sessions"], 1);
+    assert_eq!(acc["active_pairing_codes"], 0);
+    assert_eq!(acc["open_appeals"], 1);
+    assert!(
+        !text.contains("review@example.com"),
+        "contact plaintext leaked"
+    );
+    assert!(!text.contains("contact_hash"), "contact digest leaked");
+    assert!(!text.contains("token_hash"), "token digest leaked");
+
+    let (status, appeals, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/appeals?status=open",
+        Some("viewer-token"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ticket_id = appeals["appeals"][0]["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(appeals["appeals"][0]["owner_id"], owner_id);
+
+    // Viewer cannot resolve appeals or revoke device credentials.
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        &format!("/api/v1/billing/appeals/{ticket_id}/resolve"),
+        Some("viewer-token"),
+        None,
+        Some(json!({ "status": "resolved", "resolution": "verified" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        &format!("/api/v1/billing/appeals/{ticket_id}/resolve"),
+        Some("admin-token"),
+        None,
+        Some(json!({ "status": "resolved", "resolution": "已核验设备归属" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        &format!("/api/v1/billing/appeals/{ticket_id}/resolve"),
+        Some("admin-token"),
+        None,
+        Some(json!({ "status": "rejected", "resolution": "重复结案" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let device_id = acc["devices"][0]["device_id"].as_str().unwrap().to_owned();
+    let (status, _, _) = call(
+        &f.router,
+        "DELETE",
+        &format!("/api/v1/billing/user-accounts/{account_id}/devices/{device_id}"),
+        Some("admin-token"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(f.accounts.snapshot().devices[0].revoked_ts_ms.is_some());
+
+    let audit = f.audit.0.lock().unwrap();
+    assert!(audit
+        .iter()
+        .any(|r| r.action == "billing.account.appeal.resolve"));
+    assert!(audit
+        .iter()
+        .any(|r| r.action == "billing.account.device.revoke" && r.target == device_id));
+    assert!(!format!("{:?}", *audit).contains("review@example.com"));
 }

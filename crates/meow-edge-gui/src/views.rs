@@ -788,6 +788,22 @@ fn details_view(m: &Model) -> Element<Msg> {
     }
 
     let blocked = m.busy.is_some();
+    children.push(section("跨设备查看", pairing_rows(m)));
+    children.push(
+        row().gap(SP3).children([Element::<Msg>::from(
+            icon_action(
+                icons::share_2::<Msg>(),
+                if m.busy == Some(Busy::Pairing) {
+                    "正在生成配对码…"
+                } else {
+                    "生成配对码"
+                },
+            )
+            .variant(ButtonVariant::Primary)
+            .disabled(blocked)
+            .on_click(Msg::IssuePairingCode),
+        )]),
+    );
     children.push(
         row().gap(SP3).children([
             Element::<Msg>::from(
@@ -805,6 +821,43 @@ fn details_view(m: &Model) -> Element<Msg> {
         }
     }
     col().w_full().max_w(PAGE_MAX_W).gap(SP3).children(children)
+}
+
+/// Cross-device pairing panel: one short, single-use code replaces any
+/// password/OTP flow. The plaintext only lives in memory until dismissed.
+fn pairing_rows(m: &Model) -> Vec<Element<Msg>> {
+    let mut rows: Vec<Element<Msg>> = vec![secondary_text(
+        "在浏览器打开平台「贡献者门户」，粘贴配对码即可跨设备查看积分流水、合规原因与申诉；无需验证码或密码。",
+    )];
+    if let Some(code) = &m.pairing_code {
+        rows.push(
+            row().w_full().gap(SP2).items_center().children([
+                text(code.clone())
+                    .size(TextSize::Base)
+                    .weight(Weight::Semibold)
+                    .themed(|t, s| s.color(t.accent_text))
+                    .grow(),
+                Element::<Msg>::from(
+                    icon_action(icons::copy::<Msg>(), "复制配对码")
+                        .variant(ButtonVariant::Secondary)
+                        .disabled(m.busy.is_some())
+                        .on_click(Msg::CopyPairingCode),
+                ),
+                Element::<Msg>::from(
+                    icon_action(icons::x::<Msg>(), "清除")
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(m.busy.is_some())
+                        .on_click(Msg::ClearPairingCode),
+                ),
+            ]),
+        );
+        rows.push(secondary_text(if m.pairing_copied {
+            "已复制，10 分钟内粘贴到门户即可使用一次。"
+        } else {
+            "10 分钟内有效，仅可使用一次；离开本页或点「清除」后不再显示。"
+        }));
+    }
+    rows
 }
 
 fn section(title: &str, rows: Vec<Element<Msg>>) -> Element<Msg> {

@@ -138,6 +138,13 @@ p {
   white-space: nowrap;
 }
 
+.detail-cell {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 a {
   color: var(--accent-deep);
   text-decoration: none;
@@ -1464,6 +1471,8 @@ th.right {
       <button role="tab" aria-selected="true" data-action="tab" data-tab="overview" class="active">概览</button>
       <button role="tab" aria-selected="false" data-action="tab" data-tab="invites">邀请码 <span class="tab-badge" id="tb-invites"></span></button>
       <button role="tab" aria-selected="false" data-action="tab" data-tab="accounts">账户</button>
+      <button role="tab" aria-selected="false" data-action="tab" data-tab="user-accounts">自然人账号 <span class="tab-badge" id="tb-user-accounts"></span></button>
+      <button role="tab" aria-selected="false" data-action="tab" data-tab="appeals">申诉处理 <span class="tab-badge" id="tb-appeals"></span></button>
       <button role="tab" aria-selected="false" data-action="tab" data-tab="edges">边缘 <span class="tab-badge" id="tb-edges"></span></button>
       <button role="tab" aria-selected="false" data-action="tab" data-tab="risk">风控 <span class="tab-badge" id="tb-risk"></span></button>
       <button role="tab" aria-selected="false" data-action="tab" data-tab="compliance">合规 <span class="tab-badge" id="tb-compliance"></span></button>
@@ -1486,7 +1495,7 @@ th.right {
         <div class="card" id="ov-report"></div>
       </div>
       <div class="card note">
-        <b>范围说明：</b>本页只调用现有的 <span class="mono">/api/v1/billing/*</span> 管理接口，不新增后端能力。读取需要 viewer 及以上；绑定归属、身份关联、条款与对账需要 operator；签发/撤销邀请码、账户调整、撤销归属、身份解绑、合规审核与条款撤销需要 admin。所有写操作都写入控制面审计日志，本页不缓存业务数据。
+        <b>范围说明：</b>本页只调用 <span class="mono">/api/v1/billing/*</span> 管理接口。读取需要 viewer 及以上；绑定归属、身份关联、条款、对账与申诉结案需要 operator；签发/撤销邀请码、账户调整、撤销归属、身份解绑、合规审核与吊销自然人设备凭证需要 admin。联系方式仅显示掩码，所有写操作都写入控制面审计日志，本页不缓存业务数据。
       </div>
     </section>
 
@@ -1523,6 +1532,9 @@ th.right {
           <label>凭证哈希 credential_hash（可选）
             <input id="invite-credential" name="credential_hash" placeholder="cred_<hex>" autocomplete="off" spellcheck="false">
           </label>
+          <label>直接归属自然人账号 account_id（可选）
+            <input id="invite-account" name="account_id" placeholder="acct_<hex>，须与 owner/subject 一致" autocomplete="off" spellcheck="false">
+          </label>
           <label>有效期（小时，可选）
             <input id="invite-ttl" name="ttl_hours" type="number" min="1" max="720" step="1" placeholder="留空默认 1 小时，最大 720">
           </label>
@@ -1539,7 +1551,7 @@ th.right {
             <textarea id="invite-relays" name="relay_urls" placeholder="https://relay.example.com/wss&#10;wss://relay.example.com" spellcheck="false"></textarea>
           </label>
         </div>
-        <p class="hint">协议版本固定为 <span class="mono">residential-edge-v1</span>；gateway_id / edge_id 必须为 64 位小写十六进制，credential_hash 必须以 <span class="mono">cred_</span> 开头。邀请码可多次使用（受次数上限约束），可撤销，非一次性。</p>
+        <p class="hint">协议版本固定为 <span class="mono">residential-edge-v1</span>；gateway_id / edge_id 必须为 64 位小写十六进制，credential_hash 必须以 <span class="mono">cred_</span> 开头。填写 account_id 可直接归属已有自然人账号（须与 owner/subject 一致），新边缘入网即自动关联，无需事后认领。邀请码可多次使用（受次数上限约束），可撤销，非一次性。</p>
         <div class="form-actions">
           <button type="submit" class="btn primary">签发邀请码</button>
           <button type="button" class="btn" data-action="invite-cancel">取消</button>
@@ -1569,6 +1581,57 @@ th.right {
       </form>
       <div id="account-body"></div>
       <p class="hint">账户 ID 由账本约定生成（消费账户 consumer:…、供给账户 provider:…）；页面只展示最近 200 条流水，完整分页可调用 entries 接口。</p>
+    </section>
+
+    <section class="panel hidden" id="panel-user-accounts" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">自然人账号</div>
+        <h2 class="page-title">账号、设备凭证与联系方式线索</h2>
+        <p class="page-desc">入网自动建立的自然人账号；联系方式仅显示掩码与通道，不展示明文或摘要，管理员可按设备吊销设备凭证。</p>
+      </div>
+      <div class="toolbar">
+        <input id="user-search" class="search" placeholder="按账号 / owner / subject / 掩码筛选" autocomplete="off" spellcheck="false">
+        <span id="user-accounts-summary" class="muted"></span>
+        <span class="grow"></span>
+        <button class="btn" data-action="refresh">刷新</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>状态</th><th>账号 ID</th><th>归属人</th><th>主体</th><th>联系方式线索（掩码）</th><th class="right">设备凭证</th><th class="right">活跃会话</th><th class="right">待处理申诉</th><th>创建时间</th><th>操作</th>
+          </tr></thead>
+          <tbody id="user-account-rows"></tbody>
+        </table>
+      </div>
+      <p class="hint">联系方式是可选通知与人工申诉线索，不作为登录因子；吊销设备凭证需要 admin 角色并写入审计日志，不改动账本与身份图谱。</p>
+    </section>
+
+    <section class="panel hidden" id="panel-appeals" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">申诉处理</div>
+        <h2 class="page-title">用户申诉工单</h2>
+        <p class="page-desc">查看资格、积分与找回类申诉；operator 及以上可给出书面处理结论，重复结案会被拒绝。</p>
+      </div>
+      <div class="toolbar">
+        <select id="appeal-filter" aria-label="按状态筛选申诉">
+          <option value="all">全部状态</option>
+          <option value="open">待处理</option>
+          <option value="resolved">已解决</option>
+          <option value="rejected">已驳回</option>
+        </select>
+        <span id="appeals-summary" class="muted"></span>
+        <span class="grow"></span>
+        <button class="btn" data-action="refresh">刷新</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>状态</th><th>工单号</th><th>账号 / 归属人</th><th>类型</th><th>申诉内容</th><th>提交时间</th><th>处理结论</th><th>操作</th>
+          </tr></thead>
+          <tbody id="appeal-rows"></tbody>
+        </table>
+      </div>
+      <p class="hint">结案需 operator 及以上角色并填写处理说明；工单内容不含联系方式明文或令牌，结案结果写入审计日志。</p>
     </section>
 
     <section class="panel hidden" id="panel-edges" role="tabpanel">
@@ -1736,6 +1799,13 @@ th.right {
     "identity_not_found": "身份关联不存在",
     "unsupported identity kind": "不支持的身份类型",
     "invalid owner_id, subject_id or actor": "owner_id / subject_id 不能为空且不能包含空白字符",
+    "account_not_found": "自然人账号不存在",
+    "account_owner_mismatch": "account_id 与 owner_id / subject_id 不一致",
+    "account_id must be acct_<hex>": "account_id 必须以 acct_ 开头",
+    "invalid_appeal_status": "申诉状态只能为 resolved 或 rejected",
+    "invalid_resolution": "请填写有效长度的处理结论",
+    "appeal_resolve_conflict": "工单不存在或已结案",
+    "device_not_found": "设备凭证不存在或已吊销",
     "credential_hash must be cred_<hex>": "credential_hash 必须以 cred_ 开头",
     "edge_id must be 64 lowercase hex": "edge_id 必须为 64 位小写十六进制",
     "bootstrap.gateway_id must be 64 lowercase hex": "gateway_id 必须为 64 位小写十六进制",
@@ -1763,6 +1833,8 @@ th.right {
       compEdges: null,
       rates: null,
       report: null,
+      userAccounts: null,
+      appeals: null,
     },
     reportDay: "",
     account: null,
@@ -2098,6 +2170,8 @@ th.right {
       compEdges: billingPath("compliance/edges"),
       rates: billingPath("rates"),
       report: billingPath("reports/daily") + (state.reportDay ? "?day=" + encodeURIComponent(state.reportDay) : ""),
+      userAccounts: billingPath("user-accounts?limit=200"),
+      appeals: billingPath("appeals?limit=200"),
     };
     return paths;
   }
@@ -2263,7 +2337,9 @@ th.right {
         '<button type="button" class="btn sm" data-action="invite-new">关闭</button></div>' +
         '<div class="secret-box"><code>' + esc(state.inviteResult.code) + "</code></div>" +
         '<p class="hint" style="margin-top:10px">摘要：<span class="mono">' + esc(state.inviteResult.hash) + "</span>；归属人 " + esc(state.inviteResult.owner || "\u2014") +
-        "，主体 " + esc(state.inviteResult.subject || "\u2014") + "，过期时间 " + esc(fmtTime(state.inviteResult.expires)) +
+        "，主体 " + esc(state.inviteResult.subject || "\u2014") +
+        (state.inviteResult.account ? "，直接归属账号 " + esc(state.inviteResult.account) : "") +
+        "，过期时间 " + esc(fmtTime(state.inviteResult.expires)) +
         "。明文不落库，关闭或刷新后无法再次查看。</p></div>";
     } else {
       resultBox.innerHTML = "";
@@ -2288,7 +2364,7 @@ th.right {
     summary.textContent = "共 " + list.length + " 条 · 生效 " + activeCount + " 条";
     if (filter) {
       list = list.filter(function (i) {
-        return [i.owner_id, i.subject_id, i.code_hash, i.bootstrap && i.bootstrap.gateway_id, i.edge_id]
+        return [i.owner_id, i.subject_id, i.account_id, i.code_hash, i.bootstrap && i.bootstrap.gateway_id, i.edge_id]
           .some(function (v) { return String(v || "").toLowerCase().indexOf(filter) >= 0; });
       });
     }
@@ -2306,7 +2382,9 @@ th.right {
         "<td>" + badge(st.tone, st.label) + "</td>" +
         '<td><button type="button" class="btn link" data-action="copy" data-copy="' + esc(inv.code_hash) + '" title="点击复制摘要">' + esc(shortId(inv.code_hash)) + "</button></td>" +
         '<td class="mono">' + esc(inv.owner_id || "\u2014") + "</td>" +
-        '<td class="mono">' + esc(inv.subject_id || "\u2014") + "</td>" +
+        '<td class="mono">' + esc(inv.subject_id || "\u2014") +
+          (inv.account_id ? '<div class="muted" title="直接归属自然人账号">' + esc(shortId(inv.account_id)) + "</div>" : "") +
+        "</td>" +
         '<td><span class="mono" title="' + esc(bootstrap.gateway_id) + '">' + esc(shortId(bootstrap.gateway_id)) + "</span></td>" +
         '<td class="right">' + esc(safeArray(inv.joined_edges).length) + "</td>" +
         '<td class="right">' + esc(inv.uses == null ? 0 : inv.uses) + " / " + esc(inv.max_uses == null ? 0 : inv.max_uses) + "</td>" +
@@ -2344,8 +2422,10 @@ th.right {
     };
     var edgeId = $("invite-edge").value.trim();
     var credential = $("invite-credential").value.trim();
+    var accountId = $("invite-account").value.trim();
     if (edgeId) body.edge_id = edgeId;
     if (credential) body.credential_hash = credential;
+    if (accountId) body.account_id = accountId;
     var ttlHours = $("invite-ttl").value.trim();
     if (ttlHours) body.ttl_secs = Math.round(Number(ttlHours) * 3600);
     var maxUses = $("invite-max-uses").value.trim();
@@ -2366,6 +2446,7 @@ th.right {
         hash: res.code_hash || (res.invite && res.invite.code_hash) || "",
         owner: res.invite && res.invite.owner_id,
         subject: res.invite && res.invite.subject_id,
+        account: res.invite && res.invite.account_id,
         expires: res.invite && res.invite.expires_ts_ms,
       };
       $("invite-form").reset();
@@ -3042,6 +3123,159 @@ th.right {
   }
 
   // ── shared chrome ─────────────────────────────────────────────
+  // ── natural-person accounts ──────────────────────────────────
+  function renderUserAccounts() {
+    var box = $("user-account-rows");
+    var summary = $("user-accounts-summary");
+    if (state.billingDisabled) {
+      box.innerHTML = emptyRow(10, "计费模块未启用");
+      summary.textContent = "";
+      return;
+    }
+    var payload = state.data.userAccounts;
+    if (!payload) {
+      box.innerHTML = emptyRow(10, "正在读取快照\u2026");
+      summary.textContent = "";
+      return;
+    }
+    var filter = ($("user-search").value || "").trim().toLowerCase();
+    var list = safeArray(payload.accounts);
+    summary.textContent = "共 " + (payload.total == null ? list.length : payload.total) + " 条";
+    if (filter) {
+      list = list.filter(function (a) {
+        return [a.account_id, a.owner_id, a.subject_id]
+          .concat(safeArray(a.contacts).map(function (c) { return c.masked; }))
+          .some(function (v) { return String(v || "").toLowerCase().indexOf(filter) >= 0; });
+      });
+    }
+    if (!list.length) {
+      box.innerHTML = emptyRow(10, "暂无匹配的自然人账号");
+      return;
+    }
+    box.innerHTML = list.map(function (a) {
+      var contacts = safeArray(a.contacts).map(function (c) {
+        return esc(c.channel) + ": " + esc(c.masked || "\u2014");
+      }).join("<br>") || '<span class="muted">\u2014</span>';
+      var devices = safeArray(a.devices);
+      var activeDevices = devices.filter(function (d) { return !d.revoked_ts_ms; }).length;
+      return "<tr>" +
+        "<td>" + badge(a.status === "active" ? "ok" : "danger", a.status === "active" ? "正常" : "已注销") + "</td>" +
+        '<td><button type="button" class="btn link" data-action="copy" data-copy="' + esc(a.account_id) + '" title="点击复制账号 ID">' + esc(shortId(a.account_id)) + "</button></td>" +
+        '<td class="mono">' + esc(a.owner_id || "\u2014") + "</td>" +
+        '<td class="mono">' + esc(a.subject_id || "\u2014") + "</td>" +
+        "<td>" + contacts + "</td>" +
+        '<td class="right">' + esc(activeDevices) + " / " + esc(devices.length) + "</td>" +
+        '<td class="right">' + esc(a.active_sessions == null ? 0 : a.active_sessions) + "</td>" +
+        '<td class="right">' + esc(a.open_appeals == null ? 0 : a.open_appeals) + "</td>" +
+        '<td class="nowrap">' + esc(fmtTime(a.created_ts_ms)) + "</td>" +
+        '<td class="actions"><button type="button" class="btn sm ghost" data-action="user-devices" data-id="' + esc(a.account_id) + '">设备凭证</button></td>' +
+        "</tr>";
+    }).join("");
+  }
+
+  function showUserDevices(accountId) {
+    var payload = state.data.userAccounts || {};
+    var acc = safeArray(payload.accounts).find(function (a) { return a.account_id === accountId; });
+    if (!acc) { toast("未找到账号", "error"); return; }
+    var devices = safeArray(acc.devices);
+    var rows = devices.length ? devices.map(function (d) {
+      return "<tr>" +
+        '<td class="mono">' + esc(d.device_id || "\u2014") + "</td>" +
+        '<td class="mono">' + esc(d.edge_id || "\u2014") + "</td>" +
+        "<td>" + esc(d.label || "\u2014") + "</td>" +
+        '<td class="nowrap">' + esc(fmtTime(d.created_ts_ms)) + "</td>" +
+        "<td>" + badge(d.revoked_ts_ms ? "danger" : "ok", d.revoked_ts_ms ? "已吊销" : "有效") + "</td>" +
+        '<td class="actions">' + (d.revoked_ts_ms ? '<span class="muted">\u2014</span>' :
+          '<button type="button" class="btn sm danger" data-action="user-revoke-device" data-account="' + esc(accountId) + '" data-id="' + esc(d.device_id) + '">吊销</button>') +
+        "</td></tr>";
+    }).join("") : '<tr><td colspan="6"><div class="empty">该账号暂无设备凭证</div></td></tr>';
+    detailModal("设备凭证 · " + shortId(accountId),
+      '<div class="table-wrap"><table><thead><tr><th>设备 ID</th><th>边缘</th><th>标签</th><th>签发时间</th><th>状态</th><th>操作</th></tr></thead><tbody>' + rows + "</tbody></table></div>");
+  }
+
+  function revokeUserDevice(accountId, deviceId) {
+    confirmDialog({
+      title: "吊销设备凭证？",
+      body: "吊销 " + shortId(deviceId) + " 后，该设备的 dev- 凭证立即失效，需重新入网或由已授权设备签发配对码。操作写入审计日志，不改动账本。",
+      label: "吊销凭证",
+      danger: true,
+      fields: [{ name: "reason", label: "吊销原因（可选）", placeholder: "仅用于本地说明，不写入明文联系方式" }],
+    }).then(function (values) {
+      if (!values) return false;
+      return runMutation(function () {
+        var qs = values.reason ? "?reason=" + encodeURIComponent(values.reason) : "";
+        return api(billingPath("user-accounts/" + encodeURIComponent(accountId) + "/devices/" + encodeURIComponent(deviceId) + qs), {
+          method: "DELETE",
+        });
+      });
+    });
+  }
+
+  // ── appeals ──────────────────────────────────────────────────
+  function renderAppeals() {
+    var box = $("appeal-rows");
+    var summary = $("appeals-summary");
+    if (state.billingDisabled) {
+      box.innerHTML = emptyRow(8, "计费模块未启用");
+      summary.textContent = "";
+      return;
+    }
+    var payload = state.data.appeals;
+    if (!payload) {
+      box.innerHTML = emptyRow(8, "正在读取快照\u2026");
+      summary.textContent = "";
+      return;
+    }
+    var all = safeArray(payload.appeals);
+    var filter = $("appeal-filter") ? $("appeal-filter").value : "all";
+    var list = filter === "all" ? all : all.filter(function (a) { return a.status === filter; });
+    var open = all.filter(function (a) { return a.status === "open"; }).length;
+    summary.textContent = "共 " + all.length + " 条 · 待处理 " + open + " 条";
+    if (!list.length) {
+      box.innerHTML = emptyRow(8, "暂无匹配的申诉工单");
+      return;
+    }
+    var kindLabel = { eligibility: "合规资格", ledger: "积分争议", recovery: "账号找回", other: "其他" };
+    box.innerHTML = list.map(function (a) {
+      var tone = a.status === "open" ? "warn" : a.status === "resolved" ? "ok" : "danger";
+      var label = a.status === "open" ? "待处理" : a.status === "resolved" ? "已解决" : "已驳回";
+      return "<tr>" +
+        "<td>" + badge(tone, label) + "</td>" +
+        '<td><button type="button" class="btn link" data-action="copy" data-copy="' + esc(a.ticket_id) + '" title="点击复制工单号">' + esc(shortId(a.ticket_id)) + "</button></td>" +
+        '<td class="mono">' + esc(shortId(a.account_id)) + '<div class="muted">' + esc(a.owner_id || "\u2014") + "</div></td>" +
+        "<td>" + esc(kindLabel[a.kind] || a.kind || "\u2014") + "</td>" +
+        '<td class="detail-cell" title="' + esc(a.detail) + '">' + esc(a.detail) + "</td>" +
+        '<td class="nowrap">' + esc(fmtTime(a.created_ts_ms)) + "</td>" +
+        "<td>" + (a.resolution ? esc(a.resolution) + '<div class="muted">' + esc(a.resolved_by || "\u2014") + "</div>" : '<span class="muted">\u2014</span>') + "</td>" +
+        '<td class="actions">' + (a.status === "open" ?
+          '<button type="button" class="btn sm" data-action="appeal-resolve" data-id="' + esc(a.ticket_id) + '">结案</button>' :
+          '<span class="muted">\u2014</span>') + "</td></tr>";
+    }).join("");
+  }
+
+  function resolveAppeal(ticketId) {
+    formDialog({
+      title: "申诉结案",
+      body: "为工单 " + shortId(ticketId) + " 填写处理结论；需要 operator 及以上角色，结果将写入审计日志且不可重复结案。",
+      okLabel: "提交结论",
+      fields: [
+        { name: "status", label: "结论", type: "select", options: [
+          { value: "resolved", label: "已解决" },
+          { value: "rejected", label: "已驳回" },
+        ], required: true },
+        { name: "resolution", label: "处理说明", required: true, placeholder: "填写核查依据与处理结论" },
+      ],
+    }).then(function (values) {
+      if (!values) return false;
+      return runMutation(function () {
+        return api(billingPath("appeals/" + encodeURIComponent(ticketId) + "/resolve"), {
+          method: "POST",
+          body: { status: values.status, resolution: values.resolution },
+        });
+      });
+    });
+  }
+
   function emptyRow(cols, message) {
     return '<tr><td colspan="' + cols + '"><div class="empty">' + esc(message) + "</div></td></tr>";
   }
@@ -3049,6 +3283,8 @@ th.right {
   function renderAll() {
     renderOverview();
     renderInvites();
+    renderUserAccounts();
+    renderAppeals();
     renderEdges();
     renderRisk();
     renderCompliance();
@@ -3062,7 +3298,11 @@ th.right {
     var edges = state.data.edges || {};
     var links = state.data.links || {};
     var comp = state.data.compEdges || {};
+    var userAccounts = state.data.userAccounts || {};
+    var appeals = state.data.appeals || {};
     setBadge("tb-invites", safeArray(invites.invites).length);
+    setBadge("tb-user-accounts", safeArray(userAccounts.accounts).length);
+    setBadge("tb-appeals", safeArray(appeals.appeals).filter(function (a) { return a.status === "open"; }).length);
     setBadge("tb-edges", safeArray(edges.edges).length);
     setBadge("tb-risk", safeArray(links.links).length);
     setBadge("tb-compliance", safeArray(comp.edges).length);
@@ -3218,6 +3458,12 @@ th.right {
         });
       });
     }
+    if (action === "user-devices") { showUserDevices(btn.dataset.id || ""); return Promise.resolve(); }
+    if (action === "user-revoke-device") {
+      revokeUserDevice(btn.dataset.account || "", btn.dataset.id || "");
+      return Promise.resolve();
+    }
+    if (action === "appeal-resolve") { resolveAppeal(btn.dataset.id || ""); return Promise.resolve(); }
     if (action === "edge-bind") { bindOwner(btn.dataset.id || ""); return Promise.resolve(); }
     if (action === "edge-revoke") { revokeOwner(btn.dataset.id || ""); return Promise.resolve(); }
     if (action === "edge-history") { showEdgeHistory(btn.dataset.id || ""); return Promise.resolve(); }
@@ -3263,12 +3509,14 @@ th.right {
       var t = e.target;
       if (!t) return;
       if (t.id === "invite-search") { renderInvites(); return; }
+      if (t.id === "user-search") { renderUserAccounts(); return; }
       if (t.id === "edge-search") { renderEdges(); return; }
       if (t.id === "risk-search") { renderRisk(); return; }
       if (t.id === "comp-search") { renderCompliance(); return; }
     });
 
     document.addEventListener("change", function (e) {
+      if (e.target && e.target.id === "appeal-filter") { renderAppeals(); return; }
       if (e.target && e.target.id === "auto-refresh") {
         state.auto = !!e.target.checked;
         if (state.auto) refreshAll();

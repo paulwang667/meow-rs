@@ -27,6 +27,9 @@ struct FakeBridge {
     terms_error: Mutex<Option<String>>,
     terms_calls: AtomicUsize,
     dark_pref: Mutex<Option<bool>>,
+    pairing_calls: AtomicUsize,
+    pairing_error: Mutex<Option<String>>,
+    clipboard_writes: Mutex<Vec<String>>,
 }
 
 impl Default for FakeBridge {
@@ -44,6 +47,9 @@ impl Default for FakeBridge {
             terms_error: Mutex::new(None),
             terms_calls: AtomicUsize::new(0),
             dark_pref: Mutex::new(None),
+            pairing_calls: AtomicUsize::new(0),
+            pairing_error: Mutex::new(None),
+            clipboard_writes: Mutex::new(Vec::new()),
         }
     }
 }
@@ -66,6 +72,7 @@ fn sample_config() -> LocalConfig {
         owner_id: "owner-a".into(),
         subject_id: "subject-a".into(),
         wallet_token: "wlt-0123456789abcdef0123456789abcdef0123".into(),
+        device_token: "dev-0123456789abcdef0123456789abcdef0123".into(),
         gateway_id: "b".repeat(64),
         agreement_version: "residential-edge-v1".into(),
         terms_version: "residential-use-v1".into(),
@@ -178,6 +185,19 @@ impl Bridge for FakeBridge {
 
     fn save_dark_mode(&self, dark: bool) {
         *self.dark_pref.lock().unwrap() = Some(dark);
+    }
+
+    fn issue_pairing_code(&self, _: &LocalConfig) -> Result<String, String> {
+        self.pairing_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(err) = self.pairing_error.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok("pair-0123456789abcdef0123456789abcdef0123".into())
+    }
+
+    fn write_clipboard(&self, text: &str) -> Result<(), String> {
+        self.clipboard_writes.lock().unwrap().push(text.to_owned());
+        Ok(())
     }
 }
 
@@ -1538,7 +1558,8 @@ fn keyboard_can_open_details_and_return_to_main() {
         h.run_effects();
     }
 
-    // Details heading holds focus; the first Tab lands on "返回".
+    // Details heading holds focus; Tab reaches "生成配对码", then "返回".
+    h.tab();
     h.tab();
     h.key(KeyInput::plain(Key::Enter));
     assert_eq!(h.app().screen, Screen::Main);
@@ -1709,4 +1730,56 @@ fn tray_state_mirrors_service_status_and_window_visibility() {
         fill.components
     );
     const { assert!(design::CHROME_BLUR > 0.0) };
+}
+
+#[test]
+fn details_screen_mints_copies_and_clears_one_time_pairing_code() {
+    let (mut h, bridge) = focused_joined_harness();
+    h.update(Msg::GoDetails);
+    h.run_effects();
+    assert!(has(&h, "生成配对码"));
+    assert!(has(&h, "无需验证码或密码"));
+
+    h.update(Msg::IssuePairingCode);
+    assert_eq!(h.app().busy, Some(Busy::Pairing));
+    h.run_effects();
+    assert_eq!(h.app().busy, None);
+    let code = h.app().pairing_code.clone().expect("pairing code shown");
+    assert!(code.starts_with("pair-"));
+    assert!(has(&h, "复制配对码"));
+    assert!(has(&h, "10 分钟内有效"));
+
+    h.update(Msg::CopyPairingCode);
+    h.run_effects();
+    assert!(h.app().pairing_copied);
+    assert_eq!(*bridge.clipboard_writes.lock().unwrap(), vec![code]);
+
+    h.update(Msg::ClearPairingCode);
+    assert_eq!(h.app().pairing_code, None);
+
+    h.update(Msg::IssuePairingCode);
+    h.run_effects();
+    assert!(h.app().pairing_code.is_some());
+    h.update(Msg::GoMain);
+    h.run_effects();
+    assert_eq!(h.app().pairing_code, None);
+    assert_eq!(bridge.pairing_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn pairing_failure_is_explained_and_can_be_retried() {
+    let (mut h, bridge) = focused_joined_harness();
+    *bridge.pairing_error.lock().unwrap() = Some("配对码签发被拒绝（HTTP 409）".into());
+    h.update(Msg::GoDetails);
+    h.run_effects();
+    h.update(Msg::IssuePairingCode);
+    h.run_effects();
+    assert!(has(&h, "当前活跃配对码已达上限"));
+    assert_eq!(h.app().pairing_code, None);
+
+    *bridge.pairing_error.lock().unwrap() = None;
+    h.update(Msg::IssuePairingCode);
+    h.run_effects();
+    assert!(h.app().pairing_code.is_some());
+    assert_eq!(h.app().action_error, None);
 }

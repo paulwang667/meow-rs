@@ -25,6 +25,7 @@ pub enum Busy {
     Service,
     Toggle,
     Revoke,
+    Pairing,
 }
 
 #[derive(Clone)]
@@ -63,6 +64,12 @@ pub enum Msg {
     OptOutDone(Result<(), String>),
     OpenTos(String),
     OpenTosDone(Result<(), String>),
+    /// Mint a one-time pairing code for cross-device / browser access.
+    IssuePairingCode,
+    PairingCodeIssued(Result<String, String>),
+    ClearPairingCode,
+    CopyPairingCode,
+    PairingCodeCopied(Result<(), String>),
     /// Build the tray icon once the event loop is running.
     InitTray,
     /// Restore the main window from the tray.
@@ -137,6 +144,11 @@ pub struct Model {
     pub tray_ready: bool,
     /// Mirrors `App::main_visible`; the tray can hide and restore the window.
     pub window_visible: bool,
+    /// One-time `pair-` code minted for cross-device access; cleared on
+    /// navigation, opt-out or explicit dismissal.
+    pub pairing_code: Option<String>,
+    /// Transient confirmation after copying the pairing code.
+    pub pairing_copied: bool,
 }
 
 impl Default for Model {
@@ -188,6 +200,8 @@ impl Model {
             tray_enabled: false,
             tray_ready: false,
             window_visible: true,
+            pairing_code: None,
+            pairing_copied: false,
         }
     }
 
@@ -258,6 +272,16 @@ impl Model {
             "找不到后台服务程序（meow），请重新安装完整程序包。".into()
         } else {
             "请点「启动服务」重试；仍不行请重新安装程序包。".into()
+        }
+    }
+
+    fn human_pairing_error(err: &str) -> String {
+        if err.contains("HTTP 401") || err.contains("HTTP 403") {
+            "设备凭证已失效，请重新入网后再生成配对码。".into()
+        } else if err.contains("HTTP 409") {
+            "当前活跃配对码已达上限，请等旧配对码过期后再试。".into()
+        } else {
+            Self::human_error(err)
         }
     }
 
@@ -659,6 +683,8 @@ impl Model {
             }
             Msg::GoDetails => {
                 if self.screen == Screen::Main {
+                    self.pairing_code = None;
+                    self.pairing_copied = false;
                     self.show(Screen::Details);
                     self.refresh_cmd()
                 } else {
@@ -667,6 +693,8 @@ impl Model {
             }
             Msg::GoMain => {
                 if self.screen == Screen::Details {
+                    self.pairing_code = None;
+                    self.pairing_copied = false;
                     self.show(Screen::Main);
                     self.refresh_cmd()
                 } else {
@@ -727,6 +755,8 @@ impl Model {
                 self.waiting_service = false;
                 self.service_wait_ticks = 0;
                 self.update_age_secs = None;
+                self.pairing_code = None;
+                self.pairing_copied = false;
                 self.show(Screen::Join);
                 self.join_focus = next_token(self.join_focus);
                 Cmd::none()
@@ -747,6 +777,56 @@ impl Model {
             Msg::OpenTosDone(Err(_)) => {
                 self.action_error =
                     Some("没能打开浏览器，请手动把条款链接复制到浏览器打开。".into());
+                Cmd::none()
+            }
+            Msg::IssuePairingCode => {
+                if self.busy.is_some() || self.config.is_none() || self.screen != Screen::Details {
+                    return Cmd::none();
+                }
+                let Some(cfg) = self.config.clone() else {
+                    return Cmd::none();
+                };
+                self.action_error = None;
+                self.pairing_code = None;
+                self.pairing_copied = false;
+                self.busy = Some(Busy::Pairing);
+                self.spawn(
+                    move |bridge| bridge.issue_pairing_code(&cfg),
+                    Msg::PairingCodeIssued,
+                )
+            }
+            Msg::PairingCodeIssued(Ok(code)) => {
+                self.busy = None;
+                self.pairing_code = Some(code);
+                Cmd::none()
+            }
+            Msg::PairingCodeIssued(Err(err)) => {
+                self.busy = None;
+                self.action_error = Some(Self::human_pairing_error(&err));
+                Cmd::none()
+            }
+            Msg::ClearPairingCode => {
+                self.pairing_code = None;
+                self.pairing_copied = false;
+                self.action_error = None;
+                Cmd::none()
+            }
+            Msg::CopyPairingCode => {
+                let Some(code) = self.pairing_code.clone() else {
+                    return Cmd::none();
+                };
+                self.spawn(
+                    move |bridge| bridge.write_clipboard(&code),
+                    Msg::PairingCodeCopied,
+                )
+            }
+            Msg::PairingCodeCopied(Ok(())) => {
+                self.pairing_copied = true;
+                self.action_error = None;
+                Cmd::none()
+            }
+            Msg::PairingCodeCopied(Err(_)) => {
+                self.action_error = Some("复制失败，请手动选中配对码复制。".into());
                 Cmd::none()
             }
             Msg::InitTray => {

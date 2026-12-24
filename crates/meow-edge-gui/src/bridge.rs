@@ -44,6 +44,13 @@ pub trait Bridge: Send + Sync {
     /// Fetch the consent versions the server would record for a join, so
     /// the consent screen can show the real versions before agreeing.
     fn fetch_join_terms(&self, controller_url: &str) -> Result<JoinTerms, String>;
+    /// Mint a one-time, 10-minute `pair-` code from the authorized device
+    /// credential (`dev-`, falling back to legacy `wlt-`).
+    fn issue_pairing_code(&self, cfg: &LocalConfig) -> Result<String, String>;
+    /// Copy text to the system clipboard.
+    fn write_clipboard(&self, text: &str) -> Result<(), String> {
+        crate::clipboard::write_text(text)
+    }
     /// Last chosen colour mode, if the user has picked one before.
     fn load_dark_mode(&self) -> Option<bool> {
         None
@@ -116,6 +123,7 @@ fn config_from_file(cfg: &meow_iroh::EdgeConfigFile) -> LocalConfig {
         owner_id: cfg.owner_id.clone(),
         subject_id: cfg.subject_id.clone(),
         wallet_token: cfg.wallet_token.clone(),
+        device_token: cfg.device_token.clone(),
         gateway_id: cfg.gateway_id.clone(),
         agreement_version: cfg.agreement_version.clone(),
         terms_version: cfg.terms_version.clone(),
@@ -178,7 +186,7 @@ impl Bridge for RealBridge {
         );
         let resp = http_client()?
             .get(&url)
-            .bearer_auth(&cfg.wallet_token)
+            .bearer_auth(cfg.auth_token())
             .send()
             .map_err(|e| format!("无法连接积分服务：{e}"))?;
         if !resp.status().is_success() {
@@ -257,6 +265,10 @@ impl Bridge for RealBridge {
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
+            device_token: joined["device_token"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
             owner_id: joined["owner_id"].as_str().unwrap_or_default().to_owned(),
             subject_id: joined["subject_id"].as_str().unwrap_or_default().to_owned(),
             agreement_version: joined["agreement_version"]
@@ -293,7 +305,7 @@ impl Bridge for RealBridge {
         );
         let resp = http_client()?
             .post(&url)
-            .bearer_auth(&cfg.wallet_token)
+            .bearer_auth(cfg.auth_token())
             .json(&json!({"edge_id": cfg.edge_id, "reason": "user opted out"}))
             .send()
             .map_err(|e| format!("撤销授权失败：{e}"))?;
@@ -324,6 +336,32 @@ impl Bridge for RealBridge {
         }
         resp.json::<JoinTerms>()
             .map_err(|e| format!("积分响应解析失败：{e}"))
+    }
+
+    fn issue_pairing_code(&self, cfg: &LocalConfig) -> Result<String, String> {
+        let url = format!(
+            "{}/api/v1/account/pairing-codes",
+            cfg.controller_url.trim_end_matches('/')
+        );
+        let resp = http_client()?
+            .post(&url)
+            .bearer_auth(cfg.auth_token())
+            .json(&json!({}))
+            .send()
+            .map_err(|e| format!("无法连接配对服务：{e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "配对码签发被拒绝（HTTP {}）",
+                resp.status().as_u16()
+            ));
+        }
+        let value: Value = resp.json().map_err(|e| format!("配对响应解析失败：{e}"))?;
+        let code = value["pairing_code"]
+            .as_str()
+            .filter(|c| c.starts_with("pair-"))
+            .map(str::to_owned)
+            .ok_or_else(|| "配对响应缺少配对码".to_owned())?;
+        Ok(code)
     }
 
     fn load_dark_mode(&self) -> Option<bool> {

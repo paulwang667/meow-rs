@@ -153,6 +153,8 @@ pub struct Invite {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_id: Option<String>,
     pub bootstrap: InviteBootstrap,
     pub agreement_version: String,
@@ -272,6 +274,9 @@ pub struct NewInvite {
     pub subject_id: String,
     #[serde(default)]
     pub credential_hash: Option<String>,
+    /// Direct natural-person account attribution; skips legacy claim.
+    #[serde(default)]
+    pub account_id: Option<String>,
     #[serde(default)]
     pub edge_id: Option<String>,
     pub bootstrap: InviteBootstrap,
@@ -306,6 +311,9 @@ pub struct JoinResponse {
     pub report_token: String,
     /// Read-only token for the desktop GUI wallet summary (rotated on rejoin).
     pub wallet_token: String,
+    /// Account directly attributed by the issuing invite, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     pub edge: Option<EdgeEligibilityView>,
     pub already_joined: bool,
 }
@@ -374,6 +382,11 @@ pub fn issue_invite(
             return Err(InviteError::Invalid("credential_hash must be cred_<hex>"));
         }
     }
+    if let Some(account) = &req.account_id {
+        if !validate_identifier(account) || !account.starts_with("acct_") {
+            return Err(InviteError::Invalid("account_id must be acct_<hex>"));
+        }
+    }
     if let Some(edge) = &req.edge_id {
         if !validate_endpoint_id(edge) {
             return Err(InviteError::Invalid("edge_id must be 64 lowercase hex"));
@@ -400,6 +413,7 @@ pub fn issue_invite(
         owner_id: req.owner_id,
         subject_id: req.subject_id,
         credential_hash: req.credential_hash,
+        account_id: req.account_id,
         edge_id: req.edge_id,
         bootstrap: req.bootstrap,
         agreement_version,
@@ -639,6 +653,7 @@ pub fn complete_join(
         bootstrap: invite.bootstrap,
         report_token,
         wallet_token,
+        account_id: invite.account_id,
         edge: edge_view,
         already_joined,
     })
@@ -831,6 +846,7 @@ mod tests {
         let (code, invite) = issue_invite(
             &h.invites,
             NewInvite {
+                account_id: None,
                 owner_id: "owner-a".into(),
                 subject_id: "subject-a".into(),
                 credential_hash: Some("cred_abcd1234".into()),
@@ -900,6 +916,7 @@ mod tests {
         let (code, invite) = issue_invite(
             &h.invites,
             NewInvite {
+                account_id: None,
                 owner_id: "owner-a".into(),
                 subject_id: "subject-a".into(),
                 credential_hash: None,
@@ -938,6 +955,7 @@ mod tests {
         let (code2, invite2) = issue_invite(
             &h.invites,
             NewInvite {
+                account_id: None,
                 owner_id: "owner-a".into(),
                 subject_id: "subject-a".into(),
                 credential_hash: None,
@@ -959,6 +977,7 @@ mod tests {
         let (code3, invite3) = issue_invite(
             &h.invites,
             NewInvite {
+                account_id: None,
                 owner_id: "owner-a".into(),
                 subject_id: "subject-a".into(),
                 credential_hash: None,
@@ -1000,6 +1019,7 @@ mod tests {
         let (code4, _) = issue_invite(
             &h.invites,
             NewInvite {
+                account_id: None,
                 owner_id: "owner-a".into(),
                 subject_id: "subject-a".into(),
                 credential_hash: Some("cred_conflict123".into()),

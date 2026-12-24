@@ -33,9 +33,12 @@ pub struct EdgeConfigFile {
     pub controller_url: String,
     pub edge_id: String,
     pub report_token: String,
-    /// Read-only wallet token for the desktop GUI (rotated on rejoin).
+    /// Legacy read-only wallet token for the desktop GUI (rotated on rejoin).
     #[serde(default)]
     pub wallet_token: String,
+    /// Per-device credential issued on join; preferred over `wallet_token`.
+    #[serde(default)]
+    pub device_token: String,
     pub owner_id: String,
     pub subject_id: String,
     pub agreement_version: String,
@@ -266,6 +269,7 @@ mod tests {
             edge_id: "b".repeat(64),
             report_token: "rpt-1234".into(),
             wallet_token: "wlt-1234".into(),
+            device_token: "dev-1234".into(),
             owner_id: "owner-a".into(),
             subject_id: "subject-a".into(),
             agreement_version: "residential-edge-v1".into(),
@@ -282,6 +286,7 @@ mod tests {
         assert_eq!(loaded.edge_id, "b".repeat(64));
         assert_eq!(loaded.report_token, "rpt-1234");
         assert_eq!(loaded.wallet_token, "wlt-1234");
+        assert_eq!(loaded.device_token, "dev-1234");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -309,6 +314,7 @@ mod tests {
             edge_id: "b".repeat(64),
             report_token: "rpt-1234".into(),
             wallet_token: String::new(),
+            device_token: String::new(),
             owner_id: "owner-a".into(),
             subject_id: "subject-a".into(),
             agreement_version: "residential-edge-v1".into(),
@@ -326,9 +332,11 @@ mod tests {
         let path = dir.path().join("legacy.json");
         let mut raw = serde_json::to_value(&cfg).unwrap();
         raw.as_object_mut().unwrap().remove("max_streams");
+        raw.as_object_mut().unwrap().remove("device_token");
         fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
         let loaded = load_edge_config_file(&path).unwrap();
         assert_eq!(loaded.max_streams, None);
+        assert_eq!(loaded.device_token, "");
 
         cfg.max_streams = Some(0);
         assert!(edge_config_from_file(&cfg, "self-owned").is_err());

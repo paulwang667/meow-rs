@@ -12,7 +12,7 @@ test('inline script parses', () => {
 });
 
 test('shell ships every operator tab and an empty token input', () => {
-  for (const tab of ['overview', 'invites', 'accounts', 'edges', 'risk', 'compliance', 'rates', 'reports']) {
+  for (const tab of ['overview', 'invites', 'accounts', 'user-accounts', 'appeals', 'edges', 'risk', 'compliance', 'rates', 'reports']) {
     assert.match(html, new RegExp(`data-tab="${tab}"`), `missing tab ${tab}`);
     assert.match(html, new RegExp(`id="panel-${tab}"`), `missing panel ${tab}`);
   }
@@ -47,6 +47,19 @@ test('write actions call the existing billing endpoints with encoded path segmen
   assert.match(script, /billingPath\("compliance\/edges\/" \+ encodeURIComponent\(edgeId\) \+ "\/terms\/revoke"\)/);
   assert.match(script, /billingPath\("compliance\/edges\/" \+ encodeURIComponent\(edgeId\) \+ "\/review"\)/);
   assert.match(script, /billingPath\("reconcile"\)/);
+  assert.match(script, /billingPath\("user-accounts\?limit=200"\)/);
+  assert.match(script, /billingPath\("appeals\?limit=200"\)/);
+  assert.match(script, /billingPath\("appeals\/" \+ encodeURIComponent\(ticketId\) \+ "\/resolve"\)/);
+  assert.match(script, /billingPath\("user-accounts\/" \+ encodeURIComponent\(accountId\) \+ "\/devices\/"/);
+});
+
+test('natural-person views show masked contacts only and invite form supports direct account attribution', () => {
+  assert.match(html, /id="invite-account"/);
+  assert.match(script, /if \(accountId\) body\.account_id = accountId/);
+  assert.match(script, /safeArray\(a\.contacts\)\.map\(function \(c\)/);
+  assert.match(script, /esc\(c\.masked \|\| "\\u2014"\)/);
+  assert.doesNotMatch(script, /contact_hash|token_hash/);
+  assert.match(script, /"device_not_found": "设备凭证不存在或已吊销"/);
 });
 
 test('billing errors are surfaced from the API error field', () => {
