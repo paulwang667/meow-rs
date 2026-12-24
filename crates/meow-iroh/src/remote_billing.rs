@@ -12,11 +12,14 @@
 //!   drains `finalize`/`release` from a bounded in-process queue. Those calls
 //!   enqueue and return immediately; HTTP delivery, spooling and alerts happen
 //!   on the pool. Delivery is at-least-once: on transport errors, timeouts,
-//!   5xx, 401/403/404/408/429 the operation is persisted to a local spool file
-//!   (atomic rewrite + fsync, serialized by the spool lock) before the worker
-//!   moves on, then replayed in order until the controller accepts it. The
-//!   ledger deduplicates by `trace_id` (I2), so retries never double-settle.
-//!   Different traces may complete out of order across workers.
+//!   5xx, 401/403/404/408/429 the operation is appended as one newline-joined
+//!   JSON record + fsync to a local spool log (serialized by the spool lock,
+//!   O(1) per append) before the worker moves on, then replayed in order until
+//!   the controller accepts it. Acknowledgements are appended in batches and
+//!   the log is compacted when dead records outnumber live ones (or the backlog
+//!   drains), so steady-state I/O is O(1) per operation. The ledger
+//!   deduplicates by `trace_id` (I2), so retries never double-settle. Different
+//!   traces may complete out of order across workers.
 //! - the maintenance thread replays the spool and refreshes the authorized
 //!   edge set on `retry_interval`.
 //!
@@ -25,9 +28,10 @@
 //! `spool_errors` and raises a `BillingUnavailable` alert; the gateway then
 //! degrades (or refuses the dial when `fail_closed` is configured).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -61,6 +65,11 @@ const DEFAULT_RETRY_INTERVAL_SECS: u64 = 5;
 const DEFAULT_WORKERS: usize = 4;
 const DEFAULT_MAX_SPOOL: usize = 20_000;
 const DEFAULT_SPOOL_PATH: &str = "billing-spool.json";
+/// Compact the append-only spool log once at least this many acknowledged
+/// (dead) records are still present and they outnumber the live ones. Keeps
+/// amortized write cost O(1) per operation while bounding log growth. The log
+/// is also compacted (truncated) whenever the backlog drains completely.
+const COMPACT_MIN_DEAD_OPS: u64 = 256;
 /// In-process queue between `finalize`/`release` callers and the delivery
 /// worker pool. Bounded so sustained controller slowness surfaces backpressure
 /// instead of growing unboundedly.
@@ -314,6 +323,38 @@ impl SpoolOp {
             Self::Release { trace_id } => trace_id,
         }
     }
+}
+
+/// One line of the append-only spool log. `Op` records are durable settlement
+/// operations appended by delivery workers; `Ack` records retire the listed
+/// sequence numbers after replay or direct delivery. Old logs migrated from the
+/// former whole-file JSON array format are plain `Op` records.
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SpoolRecordRef<'a> {
+    Op { seq: u64, op: &'a SpoolOp },
+    Ack { seqs: &'a [u64] },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SpoolRecord {
+    Op { seq: u64, op: SpoolOp },
+    Ack { seqs: Vec<u64> },
+}
+
+fn encode_record(record: &SpoolRecordRef<'_>) -> Result<Vec<u8>, String> {
+    let mut line =
+        serde_json::to_vec(record).map_err(|e| format!("spool serialization failed: {e}"))?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+/// A spooled operation tagged with its log sequence number.
+#[derive(Debug, Clone)]
+struct SpoolEntry {
+    seq: u64,
+    op: SpoolOp,
 }
 
 struct ReserveRequest {
@@ -636,11 +677,310 @@ impl Shutdown {
     }
 }
 
-/// Spool state shared by the delivery workers (spool new transient failures)
-/// and the maintenance thread (replays the spool in the background).
+/// Durable spool shared by the delivery workers (which append new transient
+/// failures) and the maintenance thread (which replays the backlog and appends
+/// acknowledgements). All fields and the append handle are guarded by the
+/// spool mutex in [`RemoteCore`].
+///
+/// On-disk format is a newline-delimited append log (`SpoolRecord`), created
+/// 0600 inside a 0700 directory. Every mutation is a single append + fsync, so
+/// spooling or acknowledging an operation is O(1) regardless of backlog size.
+/// Compaction rewrites only the live entries through a temp file + rename; it
+/// runs when enough dead records accumulate or the backlog empties.
 struct SpoolState {
-    pending: Vec<SpoolOp>,
+    path: PathBuf,
+    file: Option<File>,
+    pending: Vec<SpoolEntry>,
+    next_seq: u64,
     offline: bool,
+    /// Acknowledged entries still physically present in the log.
+    dead_ops: u64,
+    /// Minimum dead entries before a non-empty log is compacted.
+    compact_after_dead: u64,
+    /// Set when the log tail is uncertain (failed append rollback, failed
+    /// legacy migration or tail truncation); the next append rewrites the log
+    /// from `pending` first so new records never follow garbage.
+    needs_rewrite: bool,
+}
+
+impl SpoolState {
+    fn open(path: PathBuf, compact_after_dead: u64) -> Self {
+        let mut state = Self {
+            path,
+            file: None,
+            pending: Vec::new(),
+            next_seq: 0,
+            offline: false,
+            dead_ops: 0,
+            compact_after_dead,
+            needs_rewrite: false,
+        };
+        state.recover();
+        state.offline = !state.pending.is_empty();
+        state
+    }
+
+    /// Load the spool file, migrating a legacy JSON array or truncating a torn
+    /// append tail. Corrupt files are moved aside as `.corrupt` like before.
+    fn recover(&mut self) {
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return,
+            Err(e) => {
+                tracing::warn!(path = %self.path.display(), error = %e, "cannot read billing spool");
+                return;
+            }
+        };
+        let Some(first) = bytes.iter().position(|b| !b.is_ascii_whitespace()) else {
+            // Whitespace-only file: clear it so the next record starts cleanly.
+            let cleared = OpenOptions::new()
+                .write(true)
+                .open(&self.path)
+                .and_then(|file| {
+                    file.set_len(0)?;
+                    file.sync_all()
+                });
+            if cleared.is_err() {
+                self.needs_rewrite = true;
+            }
+            return;
+        };
+        if bytes[first] == b'[' {
+            self.recover_legacy(&bytes);
+        } else {
+            self.recover_log(&bytes);
+        }
+    }
+
+    fn recover_legacy(&mut self, bytes: &[u8]) {
+        match serde_json::from_slice::<Vec<SpoolOp>>(bytes) {
+            Ok(ops) => {
+                tracing::info!(
+                    path = %self.path.display(),
+                    pending = ops.len(),
+                    "migrating legacy billing spool to append log"
+                );
+                self.pending = ops
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, op)| SpoolEntry {
+                        seq: index as u64,
+                        op,
+                    })
+                    .collect();
+                self.next_seq = self.pending.len() as u64;
+                if let Err(e) = self.compact() {
+                    tracing::warn!(
+                        path = %self.path.display(),
+                        error = %e,
+                        "legacy billing spool migration failed; will retry before next append"
+                    );
+                    self.needs_rewrite = true;
+                }
+            }
+            Err(e) => self.move_corrupt_aside(&e.to_string()),
+        }
+    }
+
+    fn recover_log(&mut self, bytes: &[u8]) {
+        let mut valid_records = 0usize;
+        let mut offset = 0usize;
+        let mut torn_at = None;
+        for chunk in bytes.split_inclusive(|b| *b == b'\n') {
+            let line = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                offset += chunk.len();
+                continue;
+            }
+            match serde_json::from_slice::<SpoolRecord>(line) {
+                Ok(record) => {
+                    self.apply_record(record);
+                    valid_records += 1;
+                    offset += chunk.len();
+                }
+                Err(_) => {
+                    torn_at = Some(offset);
+                    break;
+                }
+            }
+        }
+        let Some(cut) = torn_at else {
+            return;
+        };
+        if valid_records == 0 {
+            self.pending.clear();
+            self.next_seq = 0;
+            self.dead_ops = 0;
+            self.move_corrupt_aside("unparseable spool log");
+            return;
+        }
+        let dropped = bytes.len().saturating_sub(cut);
+        tracing::warn!(
+            path = %self.path.display(),
+            offset = cut,
+            dropped_bytes = dropped,
+            "billing spool has a torn or corrupt tail; truncating to the last complete record"
+        );
+        let truncated = OpenOptions::new()
+            .write(true)
+            .open(&self.path)
+            .and_then(|file| {
+                file.set_len(cut as u64)?;
+                file.sync_all()
+            });
+        if let Err(e) = truncated {
+            tracing::warn!(
+                path = %self.path.display(),
+                error = %e,
+                "cannot truncate billing spool tail; will rewrite before next append"
+            );
+            self.needs_rewrite = true;
+        }
+    }
+
+    fn move_corrupt_aside(&mut self, reason: &str) {
+        tracing::warn!(
+            path = %self.path.display(),
+            error = %reason,
+            "corrupt billing spool; moving aside and starting empty"
+        );
+        let corrupt = self.path.with_extension("corrupt");
+        let _ = fs::rename(&self.path, &corrupt);
+    }
+
+    fn apply_record(&mut self, record: SpoolRecord) {
+        match record {
+            SpoolRecord::Op { seq, op } => {
+                self.next_seq = self.next_seq.max(seq + 1);
+                self.pending.push(SpoolEntry { seq, op });
+            }
+            SpoolRecord::Ack { seqs } => {
+                let acked: HashSet<u64> = seqs.into_iter().collect();
+                let before = self.pending.len();
+                self.pending.retain(|entry| !acked.contains(&entry.seq));
+                self.dead_ops = self
+                    .dead_ops
+                    .saturating_add((before - self.pending.len()) as u64);
+            }
+        }
+    }
+
+    /// Append one operation to the log (single write + fsync) and publish it to
+    /// `pending` only after the record is durable.
+    fn append_op(&mut self, op: SpoolOp) -> Result<(), String> {
+        let seq = self.next_seq;
+        let line = encode_record(&SpoolRecordRef::Op { seq, op: &op })?;
+        self.append_line(&line)?;
+        self.next_seq = seq + 1;
+        self.pending.push(SpoolEntry { seq, op });
+        Ok(())
+    }
+
+    /// Durably acknowledge the leading entries with one ack record, then drop
+    /// them from the in-memory backlog. On append failure nothing is removed so
+    /// a later replay retries idempotently.
+    fn ack(&mut self, seqs: &[u64]) -> Result<(), String> {
+        let line = encode_record(&SpoolRecordRef::Ack { seqs })?;
+        self.append_line(&line)?;
+        let acked: HashSet<u64> = seqs.iter().copied().collect();
+        let before = self.pending.len();
+        self.pending.retain(|entry| !acked.contains(&entry.seq));
+        self.dead_ops = self
+            .dead_ops
+            .saturating_add((before - self.pending.len()) as u64);
+        self.maybe_compact();
+        Ok(())
+    }
+
+    fn maybe_compact(&mut self) {
+        let should_compact = if self.pending.is_empty() {
+            self.dead_ops > 0
+        } else {
+            self.dead_ops >= self.compact_after_dead && self.dead_ops >= self.pending.len() as u64
+        };
+        if !should_compact {
+            return;
+        }
+        if let Err(e) = self.compact() {
+            tracing::warn!(
+                path = %self.path.display(),
+                error = %e,
+                "billing spool compaction failed; will retry"
+            );
+        }
+    }
+
+    /// Atomically rewrite the spool with only the live operations. Updates
+    /// `dead_ops`/`needs_rewrite` only after the rename succeeds.
+    fn compact(&mut self) -> Result<(), String> {
+        ensure_parent_dir(&self.path)?;
+        let mut body = Vec::new();
+        for entry in &self.pending {
+            body.extend_from_slice(&encode_record(&SpoolRecordRef::Op {
+                seq: entry.seq,
+                op: &entry.op,
+            })?);
+        }
+        let tmp = self.path.with_extension("tmp");
+        {
+            let mut file = open_private(&tmp)?;
+            file.write_all(&body)
+                .map_err(|e| format!("spool write failed: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("spool fsync failed: {e}"))?;
+        }
+        fs::rename(&tmp, &self.path).map_err(|e| format!("spool rename failed: {e}"))?;
+        // The previous append handle still points at the replaced inode.
+        self.file = None;
+        self.dead_ops = 0;
+        self.needs_rewrite = false;
+        restrict_mode(&self.path, 0o600);
+        sync_parent_dir(&self.path);
+        Ok(())
+    }
+
+    fn append_line(&mut self, line: &[u8]) -> Result<(), String> {
+        if self.needs_rewrite {
+            self.compact()?;
+        }
+        let file = self.ensure_file()?;
+        let start = file.metadata().map_or(0, |m| m.len());
+        let result = file.write_all(line).and_then(|()| file.sync_all());
+        let rolled_back = if result.is_err() {
+            file.set_len(start).is_ok() && file.sync_all().is_ok()
+        } else {
+            true
+        };
+        if let Err(e) = result {
+            if !rolled_back {
+                // Tail length is uncertain; rewrite from memory next time.
+                self.needs_rewrite = true;
+            }
+            return Err(format!("spool append failed: {e}"));
+        }
+        Ok(())
+    }
+
+    fn ensure_file(&mut self) -> Result<&mut File, String> {
+        if self.file.is_none() {
+            ensure_parent_dir(&self.path)?;
+            let mut options = OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            let file = options
+                .open(&self.path)
+                .map_err(|e| format!("cannot open {}: {e}", self.path.display()))?;
+            restrict_mode(&self.path, 0o600);
+            sync_parent_dir(&self.path);
+            self.file = Some(file);
+        }
+        Ok(self.file.as_mut().expect("spool log file was just opened"))
+    }
 }
 
 /// Shared state used by every billing thread. Each thread builds and owns its
@@ -651,7 +991,6 @@ struct RemoteCore {
     token: String,
     timeout: Duration,
     ca_cert_pem: Option<Vec<u8>>,
-    spool_path: PathBuf,
     retry_interval: Duration,
     max_spool: usize,
     spool: Mutex<SpoolState>,
@@ -661,13 +1000,12 @@ struct RemoteCore {
 
 impl RemoteCore {
     fn new(config: RemoteBillingConfig, counters: Arc<Counters>, shutdown: Arc<Shutdown>) -> Self {
-        let pending = load_spool(&config.spool_path);
-        counters
-            .pending
-            .store(pending.len() as u64, Ordering::Relaxed);
-        if !pending.is_empty() {
+        let spool = SpoolState::open(config.spool_path.clone(), COMPACT_MIN_DEAD_OPS);
+        let pending = spool.pending.len();
+        counters.pending.store(pending as u64, Ordering::Relaxed);
+        if pending > 0 {
             tracing::warn!(
-                pending = pending.len(),
+                pending,
                 spool = %config.spool_path.display(),
                 "loaded spooled billing events; replaying"
             );
@@ -677,13 +1015,9 @@ impl RemoteCore {
             token: config.token,
             timeout: config.timeout,
             ca_cert_pem: config.ca_cert_pem,
-            spool_path: config.spool_path,
             retry_interval: config.retry_interval,
             max_spool: config.max_spool,
-            spool: Mutex::new(SpoolState {
-                offline: !pending.is_empty(),
-                pending,
-            }),
+            spool: Mutex::new(spool),
             shutdown,
             counters,
         }
@@ -877,9 +1211,7 @@ impl RemoteCore {
                     );
                     return Err(BillingError::Unavailable);
                 }
-                spool.pending.push(op);
-                if let Err(e) = self.persist(&spool.pending) {
-                    spool.pending.pop();
+                if let Err(e) = spool.append_op(op) {
                     self.counters.spool_errors.fetch_add(1, Ordering::Relaxed);
                     tracing::error!(trace_id = %trace_id, error = %e, "billing spool write failed");
                     return Err(BillingError::Unavailable);
@@ -915,14 +1247,14 @@ impl RemoteCore {
     /// Replay spooled operations in order, stopping at the first transient
     /// failure. Runs on the maintenance thread; delivery workers may append
     /// new operations at the tail of the spool concurrently, and the spool
-    /// mutex keeps every persist and counter update serialized.
+    /// mutex keeps every append/ack and counter update serialized.
     fn flush_pending(&self, client: &Client) {
-        let ops = {
+        let ops: Vec<SpoolOp> = {
             let spool = self.spool.lock();
             if spool.pending.is_empty() {
                 return;
             }
-            spool.pending.clone()
+            spool.pending.iter().map(|entry| entry.op.clone()).collect()
         };
         let mut resolved = 0usize;
         let mut delivered = 0usize;
@@ -958,15 +1290,26 @@ impl RemoteCore {
         let mut spool = self.spool.lock();
         if resolved > 0 {
             // New operations are only appended at the tail, so the resolved
-            // operations are still the prefix of the shared spool.
-            let remove = resolved.min(spool.pending.len());
-            spool.pending.drain(0..remove);
-            self.counters
+            // operations are still the prefix of the shared backlog.
+            let acked: Vec<u64> = spool
                 .pending
-                .store(spool.pending.len() as u64, Ordering::Relaxed);
-            if let Err(e) = self.persist(&spool.pending) {
-                self.counters.spool_errors.fetch_add(1, Ordering::Relaxed);
-                tracing::error!(error = %e, "billing spool persist failed after replay");
+                .iter()
+                .take(resolved)
+                .map(|entry| entry.seq)
+                .collect();
+            match spool.ack(&acked) {
+                Ok(()) => {
+                    self.counters
+                        .pending
+                        .store(spool.pending.len() as u64, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    self.counters.spool_errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::error!(
+                        error = %e,
+                        "billing spool ack append failed; events will be replayed again"
+                    );
+                }
             }
         }
         if spool.pending.is_empty() {
@@ -977,36 +1320,6 @@ impl RemoteCore {
         } else {
             spool.offline = true;
         }
-    }
-
-    fn persist(&self, pending: &[SpoolOp]) -> Result<(), String> {
-        if let Some(parent) = self.spool_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("cannot create spool directory: {e}"))?;
-                restrict_mode(parent, 0o700);
-            }
-        }
-        let body =
-            serde_json::to_vec(pending).map_err(|e| format!("spool serialization failed: {e}"))?;
-        let tmp = self.spool_path.with_extension("tmp");
-        {
-            let mut file = open_private(&tmp)?;
-            file.write_all(&body)
-                .map_err(|e| format!("spool write failed: {e}"))?;
-            file.sync_all()
-                .map_err(|e| format!("spool fsync failed: {e}"))?;
-        }
-        fs::rename(&tmp, &self.spool_path).map_err(|e| format!("spool rename failed: {e}"))?;
-        restrict_mode(&self.spool_path, 0o600);
-        if let Some(parent) = self.spool_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Ok(dir) = File::open(parent) {
-                    let _ = dir.sync_all();
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -1132,25 +1445,23 @@ fn classify_response(response: Result<reqwest::blocking::Response, reqwest::Erro
     }
 }
 
-fn load_spool(path: &Path) -> Vec<SpoolOp> {
-    match fs::read_to_string(path) {
-        Ok(body) => match serde_json::from_str::<Vec<SpoolOp>>(&body) {
-            Ok(ops) => ops,
-            Err(e) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "corrupt billing spool; moving aside and starting empty"
-                );
-                let corrupt = path.with_extension("corrupt");
-                let _ = fs::rename(path, &corrupt);
-                Vec::new()
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create spool directory: {e}"))?;
+            restrict_mode(parent, 0o700);
+        }
+    }
+    Ok(())
+}
+
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
             }
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "cannot read billing spool");
-            Vec::new()
         }
     }
 }
@@ -1324,7 +1635,7 @@ mod tests {
     }
 
     #[test]
-    fn spool_roundtrip_and_corrupt_recovery() {
+    fn spool_migrates_legacy_file_and_recovers_from_corruption() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spool.json");
         let event = BillingEvent {
@@ -1344,16 +1655,127 @@ mod tests {
                 trace_id: "t-release".into(),
             },
         ];
+        // Legacy gateways wrote one JSON array; loading migrates it to the
+        // append log in place.
         fs::write(&path, serde_json::to_vec(&ops).unwrap()).unwrap();
-        let loaded = load_spool(&path);
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[0].trace_id(), "t-spool");
-        assert_eq!(loaded[1].trace_id(), "t-release");
+        let loaded = SpoolState::open(path.clone(), COMPACT_MIN_DEAD_OPS);
+        assert_eq!(loaded.pending.len(), 2);
+        assert_eq!(loaded.pending[0].op.trace_id(), "t-spool");
+        assert_eq!(loaded.pending[1].op.trace_id(), "t-release");
+        let migrated = fs::read_to_string(&path).unwrap();
+        assert!(!migrated.trim_start().starts_with('['));
+        assert_eq!(migrated.lines().count(), 2);
+        let reopened = SpoolState::open(path.clone(), COMPACT_MIN_DEAD_OPS);
+        assert_eq!(reopened.pending.len(), 2);
+        assert_eq!(reopened.pending[1].op.trace_id(), "t-release");
 
         fs::write(&path, b"{not json").unwrap();
-        assert!(load_spool(&path).is_empty());
+        let corrupt = SpoolState::open(path.clone(), COMPACT_MIN_DEAD_OPS);
+        assert!(corrupt.pending.is_empty());
         assert!(!path.exists(), "corrupt spool moved aside");
         assert!(path.with_extension("corrupt").exists());
+    }
+
+    #[test]
+    fn spool_append_is_incremental_and_survives_torn_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool.json");
+        let mut state = SpoolState::open(path.clone(), 8);
+        state
+            .append_op(SpoolOp::Release {
+                trace_id: "a".into(),
+            })
+            .unwrap();
+        let after_first = fs::read_to_string(&path).unwrap();
+        state
+            .append_op(SpoolOp::Release {
+                trace_id: "b".into(),
+            })
+            .unwrap();
+        let after_second = fs::read_to_string(&path).unwrap();
+        assert!(
+            after_second.starts_with(&after_first),
+            "appending must not rewrite earlier records"
+        );
+        assert_eq!(after_second.lines().count(), 2);
+        assert_eq!(state.pending.len(), 2);
+        assert_eq!(state.next_seq, 2);
+
+        // Crash mid-append leaves a partial trailing line.
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(br#"{"kind":"op","seq":7,"op":{"op":"release","trace_id":"torn""#)
+            .unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let reloaded = SpoolState::open(path.clone(), 8);
+        assert_eq!(reloaded.pending.len(), 2);
+        assert_eq!(reloaded.pending[0].op.trace_id(), "a");
+        assert_eq!(reloaded.pending[1].op.trace_id(), "b");
+        assert_eq!(reloaded.next_seq, 2);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            after_second,
+            "torn tail is truncated back to the last complete record"
+        );
+    }
+
+    #[test]
+    fn spool_acks_are_durable_and_compaction_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool.json");
+        let mut state = SpoolState::open(path.clone(), 3);
+        for index in 0..4 {
+            state
+                .append_op(SpoolOp::Release {
+                    trace_id: format!("t{index}"),
+                })
+                .unwrap();
+        }
+        assert_eq!(state.pending.len(), 4);
+
+        // Two acks stay below the threshold: the log keeps both ops + ack.
+        let seqs: Vec<u64> = state.pending.iter().take(2).map(|e| e.seq).collect();
+        state.ack(&seqs).unwrap();
+        assert_eq!(state.pending.len(), 2);
+        assert_eq!(state.pending[0].op.trace_id(), "t2");
+        assert_eq!(state.dead_ops, 2);
+        let reloaded = SpoolState::open(path.clone(), 3);
+        assert_eq!(reloaded.pending.len(), 2);
+        assert_eq!(reloaded.pending[0].op.trace_id(), "t2");
+        assert_eq!(reloaded.pending[1].op.trace_id(), "t3");
+
+        // Third ack reaches the dead threshold and exceeds the live count:
+        // compaction rewrites the log with only t3.
+        let seqs: Vec<u64> = state.pending.iter().take(1).map(|e| e.seq).collect();
+        state.ack(&seqs).unwrap();
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.dead_ops, 0);
+        let compacted = fs::read_to_string(&path).unwrap();
+        assert_eq!(compacted.lines().count(), 1);
+        assert!(compacted.contains("t3"));
+        assert!(!compacted.contains("t0"));
+
+        // Draining the backlog truncates the log to an empty file.
+        let seqs: Vec<u64> = state.pending.iter().map(|e| e.seq).collect();
+        state.ack(&seqs).unwrap();
+        assert!(state.pending.is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn spool_append_failure_keeps_pending_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-dir");
+        fs::write(&blocker, b"x").unwrap();
+        let mut state = SpoolState::open(blocker.join("spool.json"), COMPACT_MIN_DEAD_OPS);
+        assert!(state
+            .append_op(SpoolOp::Release {
+                trace_id: "t-fail".into(),
+            })
+            .is_err());
+        assert!(state.pending.is_empty());
+        assert_eq!(state.next_seq, 0);
     }
 
     #[test]

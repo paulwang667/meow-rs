@@ -304,13 +304,16 @@ async fn remote_sink_spools_across_outage_and_restart_then_replays() {
     assert_eq!(stats.pending, 2);
     assert_eq!(stats.spooled_total, 2);
     assert_eq!(stats.spool_errors, 0);
-    let mut spooled_ids: Vec<String> =
-        serde_json::from_str::<Vec<serde_json::Value>>(&std::fs::read_to_string(&spool).unwrap())
-            .unwrap()
-            .into_iter()
-            .filter_map(|v| serde_json::from_value::<BillingEvent>(v["event"].clone()).ok())
-            .map(|e| e.trace_id)
-            .collect();
+    let mut spooled_ids: Vec<String> = std::fs::read_to_string(&spool)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|record| {
+            let event = record.get("op")?.get("event")?;
+            serde_json::from_value::<BillingEvent>(event.clone()).ok()
+        })
+        .map(|event| event.trace_id)
+        .collect();
     spooled_ids.sort();
     assert_eq!(spooled_ids, vec!["t-spool-a", "t-spool-b"]);
     // Concurrent workers spool in completion order, so the first offline
@@ -333,9 +336,19 @@ async fn remote_sink_spools_across_outage_and_restart_then_replays() {
     let (_, consumer) = ledger.account(&consumer_account(CRED)).unwrap();
     assert_eq!((consumer.balance, consumer.hold), (1000, 320));
 
-    // Simulate a gateway process restart: the new worker reloads the spool
-    // and replays once the controller is reachable again.
+    // Simulate a gateway process restart after a crash mid-append: a partial
+    // trailing spool record must be discarded, leaving the two durable ops.
     drop(sink);
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&spool)
+            .unwrap();
+        file.write_all(br#"{"kind":"op","seq":99,"op":{"op":"release""#)
+            .unwrap();
+        file.sync_all().unwrap();
+    }
     server.set_up(true);
     let restarted = RemoteBillingSink::spawn(remote_config(server.addr, spool.clone())).unwrap();
     wait_until(|| {
@@ -348,8 +361,7 @@ async fn remote_sink_spools_across_outage_and_restart_then_replays() {
     let (_, provider) = ledger.account(&provider_account(OWNER)).unwrap();
     assert_eq!(provider.balance, 28);
     assert_eq!(ledger.counters().settled_events, 2);
-    let remaining: Vec<serde_json::Value> =
-        serde_json::from_str(&std::fs::read_to_string(&spool).unwrap()).unwrap();
+    let remaining = std::fs::read_to_string(&spool).unwrap();
     assert!(remaining.is_empty(), "spool is compacted after replay");
 
     drop(restarted);
