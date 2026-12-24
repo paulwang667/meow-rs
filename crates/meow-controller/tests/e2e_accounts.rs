@@ -87,7 +87,9 @@ fn config(dir: &Path) -> ControllerConfig {
                     "account-hmac.secret",
                     "0123456789abcdef0123456789abcdef",
                 ))),
+                ..Default::default()
             },
+            consumption: Default::default(),
             authenticity: meow_controller::config::AuthenticityConfig {
                 require_verification: false,
                 ..Default::default()

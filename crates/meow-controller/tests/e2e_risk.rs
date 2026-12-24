@@ -103,6 +103,7 @@ fn config(
             invites_file: None,
             accounts_file: None,
             account: Default::default(),
+            consumption: Default::default(),
             authenticity: meow_controller::config::AuthenticityConfig {
                 require_verification: false,
                 ..Default::default()

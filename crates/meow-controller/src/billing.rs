@@ -26,8 +26,8 @@ use meow_billing::{
     AuthenticityPolicy, AuthenticitySnapshot, EdgeAuthenticityStore, EdgeEligibilityView,
     EligibilityEvent, EligibilityStatus, IdentityGraph, IdentityLink, IdentitySnapshot, Invite,
     InviteStore, IpClassifier, Ledger, NetworkDirectory, NewRateCard, PricingSnapshot,
-    ProviderQuality, RateCard, RateTable, TermsAcceptance, ACCOUNT_STATE_VERSION, BILLABLE_OUTCOME,
-    MIN_BILLABLE_BYTES,
+    ProviderQuality, RateCard, RateTable, TermsAcceptance, TransferPolicy, ACCOUNT_STATE_VERSION,
+    BILLABLE_OUTCOME, MIN_BILLABLE_BYTES,
 };
 use meow_common::BillingSink;
 use meow_control_plane::actuator::{EndpointResolver, HttpAuditFetcher};
@@ -1349,6 +1349,13 @@ pub fn build(
         invites: Arc::clone(&invites_api),
         accounts: Arc::clone(&accounts_api),
         account_secret,
+        transfer_policy: TransferPolicy {
+            max_per_tx: cfg.consumption.max_per_tx,
+            max_per_day: cfg.consumption.max_per_day,
+            fee_bps: cfg.consumption.fee_bps,
+        },
+        max_consumer_credentials: cfg.account.max_consumer_credentials,
+        consumption_enabled: cfg.consumption.enabled,
     };
     // P2-1: gateway ingest is mounted only with a dedicated token. The token
     // lives in its own AuthStore so it is disjoint from RBAC principals.

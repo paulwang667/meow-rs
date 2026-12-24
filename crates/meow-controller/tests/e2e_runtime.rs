@@ -605,6 +605,7 @@ async fn remote_billing_sink_settles_over_controller_https() {
         invites_file: None,
         accounts_file: None,
         account: Default::default(),
+        consumption: Default::default(),
         authenticity: meow_controller::config::AuthenticityConfig {
             require_verification: false,
             ..Default::default()

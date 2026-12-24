@@ -315,6 +315,9 @@ pub struct BillingRuntimeConfig {
     /// short-lived device-issued pairing codes.
     #[serde(default)]
     pub account: AccountConfig,
+    /// P0 consumption loop policy (`docs/specs/consumption-loop-design.md` §11).
+    #[serde(default)]
+    pub consumption: ConsumptionConfig,
     /// Legacy static bootstrap owners. Seeded into the registry only when an
     /// edge has no persisted ownership record; runtime bind/revoke wins.
     #[serde(default)]
@@ -327,12 +330,102 @@ pub struct BillingRuntimeConfig {
 /// are notice/appeal hints, never a login factor; a missing key uses a
 /// process-local zero key (contact digests are then not portable across
 /// restarts).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountConfig {
-    /// HMAC key for contact digests.
+    /// HMAC key for contact digests and consumer proxy password digests.
     #[serde(default)]
     pub hmac_secret: Option<SecretRef>,
+    /// Maximum number of consumer credentials per account (default 10).
+    #[serde(default = "default_max_consumer_credentials")]
+    pub max_consumer_credentials: usize,
+}
+
+impl Default for AccountConfig {
+    fn default() -> Self {
+        Self {
+            hmac_secret: None,
+            max_consumer_credentials: default_max_consumer_credentials(),
+        }
+    }
+}
+
+fn default_max_consumer_credentials() -> usize {
+    10
+}
+
+/// P0-2 consumption loop policy injected into the billing API. Omitting the
+/// whole block uses the accepted defaults; the gateway-side sync interval and
+/// fail-closed degradation are configured via `MEOW_BILLING_AUTH_*` env vars.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsumptionConfig {
+    /// Global consumption switch for gradual rollout / rollback.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Maximum points per provider -> consumer transfer (default 10,000).
+    #[serde(default = "default_max_per_tx")]
+    pub max_per_tx: i64,
+    /// Maximum cumulative points transferred per UTC day (default 50,000).
+    #[serde(default = "default_max_per_day")]
+    pub max_per_day: i64,
+    /// Transfer fee in basis points (default 0).
+    #[serde(default)]
+    pub fee_bps: u16,
+    /// Client-facing proxy endpoint injected into `/api/v1/account/connection`.
+    #[serde(default)]
+    pub portal_endpoint: Option<String>,
+    /// Client-facing proxy port (default 443).
+    #[serde(default = "default_portal_port")]
+    pub portal_port: u16,
+}
+
+impl Default for ConsumptionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_per_tx: default_max_per_tx(),
+            max_per_day: default_max_per_day(),
+            fee_bps: 0,
+            portal_endpoint: None,
+            portal_port: default_portal_port(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_per_tx() -> i64 {
+    10_000
+}
+
+fn default_max_per_day() -> i64 {
+    50_000
+}
+
+fn default_portal_port() -> u16 {
+    443
+}
+
+impl ConsumptionConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_per_tx <= 0 || self.max_per_day < self.max_per_tx || self.fee_bps >= 10_000 {
+            return Err(
+                "billing.consumption requires 0 < max_per_tx <= max_per_day and fee_bps < 10000"
+                    .into(),
+            );
+        }
+        if self
+            .portal_endpoint
+            .as_deref()
+            .is_some_and(|endpoint| endpoint.trim().is_empty())
+        {
+            return Err("billing.consumption.portal_endpoint must not be empty".into());
+        }
+        Ok(())
+    }
 }
 
 impl BillingRuntimeConfig {
@@ -419,6 +512,10 @@ impl BillingRuntimeConfig {
         }
         self.risk.validate()?;
         self.authenticity.validate()?;
+        self.consumption.validate()?;
+        if self.account.max_consumer_credentials == 0 {
+            return Err("billing.account.max_consumer_credentials must be positive".into());
+        }
         if let Some(cap) = self.queue_capacity {
             if cap == 0 {
                 return Err("billing.queue_capacity must be positive".into());
@@ -658,5 +755,38 @@ impl AgentConfig {
             .as_ref()
             .map(SecretRef::resolve)
             .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consumption_config_defaults_and_validation() {
+        let cfg: BillingRuntimeConfig = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert!(cfg.consumption.enabled);
+        assert_eq!(cfg.consumption.max_per_tx, 10_000);
+        assert_eq!(cfg.consumption.max_per_day, 50_000);
+        assert_eq!(cfg.consumption.fee_bps, 0);
+        assert_eq!(cfg.consumption.portal_endpoint, None);
+        assert_eq!(cfg.consumption.portal_port, 443);
+        assert_eq!(cfg.account.max_consumer_credentials, 10);
+        cfg.validate().unwrap();
+
+        let bad: BillingRuntimeConfig = serde_json::from_str(
+            r#"{"enabled": true, "consumption": {"max_per_tx": 100, "max_per_day": 50}}"#,
+        )
+        .unwrap();
+        assert!(bad.validate().is_err());
+
+        let bad_fee: BillingRuntimeConfig =
+            serde_json::from_str(r#"{"enabled": true, "consumption": {"fee_bps": 10000}}"#)
+                .unwrap();
+        assert!(bad_fee.validate().is_err());
+
+        let unknown: Result<BillingRuntimeConfig, _> =
+            serde_json::from_str(r#"{"enabled": true, "consumption": {"unknown": 1}}"#);
+        assert!(unknown.is_err());
     }
 }
