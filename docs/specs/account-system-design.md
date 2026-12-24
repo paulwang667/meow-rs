@@ -1,6 +1,6 @@
 # Spec: 统一账号体系设计（设备凭证 + 一键配对码）
 
-Status: Accepted — 阶段 A、B 已实施（2026-12-24）；阶段 C–D 待实施
+Status: Accepted — 阶段 A、B、C 已实施（2026-12-24）；阶段 D 待实施
 Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号，以 `dev-` 设备凭证与一次性 `pair-` 配对码完成跨机/换机登录，**普通用户不使用 OTP、邮箱验证码、密码或注册流程**；把现有 `wlt-` 只读钱包令牌降级为遗留设备凭证，兼容旧 `~/.meow/edge.json`，并为 `/portal` 解冻与跨机查账、申诉提供身份基座。
 依赖：`docs/specs/edge-onboarding-plan.md`（P3「一个账号、一个钱包、双重身份」模型）、`docs/runbooks/billing.md`（贡献者门户冻结决策）、`platform-site/terms.html`（条款与隐私口径）。
 
@@ -167,8 +167,12 @@ Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号
 ### 6.5 入网与运营侧增量
 
 - `POST /api/v1/billing/join` 响应增 `device_token` 与 `account_id`，其余 `complete_join` 编排（归属绑定、身份图谱、条款接受、出口上报、合规分类）完全复用。
-- `POST /api/v1/billing/invites` 的 `NewInvite` 增可选 `account_id`：运营签发邀请码时直接归属某个账号，避免事后认领；旧入参不变（待阶段 C）。
-- `/console` 增「账号」与「申诉处理」只读/审核分区（沿用现有 RBAC：`viewer` 只读、`operator`/`admin` 处理），可查看账号与 owner/subject 映射、设备凭证吊销、申诉结案；不展示联系方式明文（待阶段 C）。
+- `POST /api/v1/billing/invites` 的 `NewInvite` 增可选 `account_id`（已实施）：运营签发邀请码时可直接归属某个已存在的自然人账号，服务端校验 `account_id` 与 `owner_id` / `subject_id` 一致且账号未注销，否则 `400 account_not_found` / `account_owner_mismatch`；入网响应 `account_id` 与该账号一致，无需事后认领；旧入参不变。
+- `/console` 增「自然人账号」与「申诉处理」分区（已实施，沿用现有 `billing_router` RBAC 与审计）：
+  - `GET /api/v1/billing/user-accounts?limit=`（`viewer`）：账号、owner/subject、条款版本、掩码联系方式线索、设备凭证元数据、活跃会话/配对码/待处理申诉计数；**不返回 `contact_hash` 或任何令牌摘要**；
+  - `DELETE /api/v1/billing/user-accounts/{account_id}/devices/{device_id}?reason=`（`admin`）：吊销单台设备凭证，写 `billing.account.device.revoke` 审计，不动账本；
+  - `GET /api/v1/billing/appeals?status=`（`viewer`）：申诉工单，附带 owner 映射；
+  - `POST /api/v1/billing/appeals/{ticket_id}/resolve`（`operator`）：`{"status":"resolved"|"rejected","resolution":"..."}` 结案，重复结案 `409`，写 `billing.account.appeal.resolve` 审计。
 
 ## 7. 前端解冻与体验
 
@@ -184,7 +188,7 @@ Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号
 | 申诉与帮助 | 提交/查看申诉工单 | 新增 |
 
 - `/portal` 令牌策略：`acc-` 存 `sessionStorage` 走 `Authorization: Bearer`，`rfr-` 存 `HttpOnly; Secure; SameSite=Strict` Cookie，刷新时校验 `Origin`。
-- 桌面 GUI：`EdgeConfigFile` 增 `device_token` 并在钱包请求中优先使用；增加「生成配对码」入口，用一条短码把浏览器/新设备接入同一账号，不实现任何验证码输入 UI。
+- 桌面 GUI（已实施）：`EdgeConfigFile` 与 `LocalConfig` 增 `#[serde(default)] device_token`，`auth_token()` 优先使用 `dev-`、为空回退旧 `wlt-`；「贡献明细」页增「生成配对码」入口（调用 `POST /api/v1/account/pairing-codes`），展示并复制一次性 `pair-` 码，无任何验证码/密码输入 UI。
 - 官网 `platform-site/index.html` 的「无需注册账号」改为「无需注册账号即可入网；在设备间生成配对码后可在任意设备查看积分与申诉」，并同步条款页的联系方式收集、保存、注销与申诉渠道说明。
 
 ## 8. 分阶段实施与验收
@@ -193,7 +197,7 @@ Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号
 |---|---|---|
 | **A. 账号后端基座** ✅ 已实施 | `AccountStore`、`ControllerAccountStore`、`join` 自动建账号与 `dev-`、`pair-` 一次性配对码、`acc-`/`rfr-` 会话、`claim`、`dev-`/`acc-` 钱包鉴权扩展、可选联系方式与申诉、注销、单测/API 集成/e2e 持久化与损坏 fail-closed | 既有 `wlt-` 全部测试原样通过；运营 RBAC 令牌仍 401；join→`dev-` 签发 `pair-`→换 `acc-`→认领旧 `wlt-`→读 `wallet/summary|edges|entries`→`dev-` 只能撤销本设备→`acc-` 可撤销多设备；配对码一次性/过期/上限 401/409；账号状态重启保持、损坏启动 fail-closed |
 | **B. 门户解冻** ✅ 已实施 | `/portal` 改为配对码接入（兼容 `dev-`/`wlt-` 换发配对码） + 收窄为 §7 的 6 个互补分区 + 申诉表单 + `portal_ui_test.cjs` 更新 + `refresh`/`logout` 同源 `Origin` 校验 | 移除重复概览卡与撤销授权入口；配对/刷新/401/条款重确认流程通过；mock + 无头浏览器实测 6 分区 390px 无横向溢出与 JS 异常；`docs/runbooks/billing.md` 解除冻结状态 |
-| **C. 客户端与运营打通** | `edge.json` `device_token`、GUI 配对码入口、`NewInvite.account_id`、`/console` 账号与申诉分区 | 旧 `edge.json` 加载无回归；新 edge 入网直接拿到 `dev-`；运营能审核申诉并吊销设备凭证，全部有审计 |
+| **C. 客户端与运营打通** ✅ 已实施 | `edge.json` `device_token`、GUI 配对码入口、`NewInvite.account_id`、`/console` 自然人账号与申诉分区 + 运营审校接口 | 旧 `edge.json` 加载无回归；新 edge 入网直接拿到 `dev-`；运营能审核申诉并吊销设备凭证，全部有审计；联系方式明文与令牌摘要不出现在运营响应 |
 | **D. 消费侧与自助化** | 按 `subject_id` 的统一钱包视图、消费凭证绑定与自助签发、条款升级重确认 | 同一账号的贡献与消费流水统一呈现；自交易不计分回归测试通过；无需运营介入即可完成换机/找回 |
 
 ## 9. 安全、合规与已确认口径
