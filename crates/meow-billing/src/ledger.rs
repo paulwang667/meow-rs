@@ -114,6 +114,10 @@ struct State {
     /// `event_id -> billable_bytes` for billable settled events.
     settled: HashMap<String, u64>,
     reservations: HashMap<String, Reservation>,
+    /// `consumer_account -> uncaptured open reservations` for the O(1)
+    /// `max_concurrent_tunnels` check. Maintained by `apply_entry` on every
+    /// reservation transition and rebuilt during WAL replay.
+    open_by_account: HashMap<String, usize>,
     /// Edge ownership spans ordered by `from_ts_ms` (P2-2 event-time
     /// attribution). In-memory only: the controller replays the authoritative
     /// registry history into the ledger on startup.
@@ -228,6 +232,7 @@ impl Ledger {
             entries: Vec::with_capacity(entries.len()),
             settled: HashMap::new(),
             reservations: HashMap::new(),
+            open_by_account: HashMap::new(),
             edge_history: HashMap::new(),
             edge_ineligible: HashMap::new(),
             pending_lots: BTreeMap::new(),
@@ -461,11 +466,7 @@ impl Ledger {
             );
             return Err(BillingError::RiskRejected("daily_reserve_cap".into()));
         }
-        let active = state
-            .reservations
-            .values()
-            .filter(|r| !r.captured && r.consumer_account == account_id)
-            .count();
+        let active = state.open_by_account.get(&account_id).copied().unwrap_or(0);
         if active >= state.policy.max_concurrent_tunnels {
             state.risk_rejected = state.risk_rejected.saturating_add(1);
             tracing::warn!(
@@ -1374,6 +1375,23 @@ fn stamp_rate(entry: &mut LedgerEntry, quote: &PriceQuote) {
     entry.provider_coeff_bps = quote.provider_coeff_bps;
 }
 
+fn add_open_count(counts: &mut HashMap<String, usize>, account_id: &str) {
+    *counts.entry(account_id.to_owned()).or_insert(0) += 1;
+}
+
+fn remove_open_count(counts: &mut HashMap<String, usize>, account_id: &str) {
+    let drop_entry = match counts.get_mut(account_id) {
+        Some(count) => {
+            *count = count.saturating_sub(1);
+            *count == 0
+        }
+        None => false,
+    };
+    if drop_entry {
+        counts.remove(account_id);
+    }
+}
+
 fn apply_entry(state: &mut State, entry: &LedgerEntry) {
     let reservation_provider = if entry.kind == EntryKind::Reservation {
         owner_at(state, &entry.edge_id, entry.ts_ms).map(|owner| provider_account(&owner))
@@ -1397,26 +1415,44 @@ fn apply_entry(state: &mut State, entry: &LedgerEntry) {
             let day = utc_day(entry.ts_ms);
             let reserve = state
                 .daily_account_reserve
-                .entry((day, account))
+                .entry((day, account.clone()))
                 .or_default();
             *reserve = reserve.saturating_add(entry.amount.unsigned_abs() as i64);
-            state.reservations.insert(
-                entry.event_id.clone(),
-                Reservation {
-                    event_id: entry.event_id.clone(),
-                    consumer_account: entry.account_id.clone(),
-                    provider_account: reservation_provider,
-                    hold_amount: entry.amount.unsigned_abs() as i64,
-                    captured: false,
-                    expires_ts_ms: entry.ts_ms.saturating_add(RESERVATION_TTL_MS),
-                },
-            );
+            let inserted = state
+                .reservations
+                .insert(
+                    entry.event_id.clone(),
+                    Reservation {
+                        event_id: entry.event_id.clone(),
+                        consumer_account: account.clone(),
+                        provider_account: reservation_provider,
+                        hold_amount: entry.amount.unsigned_abs() as i64,
+                        captured: false,
+                        expires_ts_ms: entry.ts_ms.saturating_add(RESERVATION_TTL_MS),
+                    },
+                )
+                .is_none();
+            if inserted {
+                add_open_count(&mut state.open_by_account, &account);
+            }
         }
         EntryKind::Capture => {
             snap.hold = snap.hold.saturating_sub(entry.amount.unsigned_abs() as i64);
             snap.balance = snap.balance.saturating_add(entry.amount);
-            if let Some(reservation) = state.reservations.get_mut(&entry.event_id) {
-                reservation.captured = true;
+            let captured_account =
+                state
+                    .reservations
+                    .get_mut(&entry.event_id)
+                    .and_then(|reservation| {
+                        if reservation.captured {
+                            None
+                        } else {
+                            reservation.captured = true;
+                            Some(reservation.consumer_account.clone())
+                        }
+                    });
+            if let Some(account) = captured_account {
+                remove_open_count(&mut state.open_by_account, &account);
             }
             state
                 .settled
@@ -1424,7 +1460,11 @@ fn apply_entry(state: &mut State, entry: &LedgerEntry) {
         }
         EntryKind::Release => {
             snap.hold = snap.hold.saturating_sub(entry.amount.max(0));
-            state.reservations.remove(&entry.event_id);
+            if let Some(removed) = state.reservations.remove(&entry.event_id) {
+                if !removed.captured {
+                    remove_open_count(&mut state.open_by_account, &removed.consumer_account);
+                }
+            }
             if let Some(reason) = entry.reason.as_deref() {
                 if reason.starts_with("risk:") {
                     state.risk_rejected = state.risk_rejected.saturating_add(1);
@@ -1538,5 +1578,164 @@ fn apply_entry(state: &mut State, entry: &LedgerEntry) {
             .counters
             .total_debits
             .saturating_add(entry.amount.unsigned_abs() as i64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wal::MemoryLedger;
+
+    const EDGE: &str = "abababababababababababababababababababababababababababababababab";
+    const OWNER: &str = "owner-open-count";
+    const CRED: &str = "cred_open1";
+    const CRED_B: &str = "cred_open2";
+
+    fn event(trace: &str, cred: &str, start: u64, end: u64) -> BillingEvent {
+        const TEN_MIB: u64 = 10 * 1024 * 1024;
+        BillingEvent {
+            trace_id: trace.into(),
+            start_ts_ms: start,
+            end_ts_ms: end,
+            credential_hash: cred.into(),
+            edge_id: EDGE.into(),
+            outcome: meow_common::BILLABLE_OUTCOME.into(),
+            bytes_out: TEN_MIB / 2,
+            bytes_in: TEN_MIB / 2,
+            billable_bytes: TEN_MIB,
+        }
+    }
+
+    fn risk_policy(limit: usize) -> RiskPolicy {
+        RiskPolicy {
+            trust_freeze_ms: 0,
+            max_concurrent_tunnels: limit,
+            per_account_daily_reserve_cap: 1_000_000,
+            ..RiskPolicy::default()
+        }
+    }
+
+    /// Asserts the O(1) per-account counter matches a full scan of the open
+    /// reservations and returns the count.
+    fn open_count(ledger: &Ledger, account: &str) -> usize {
+        let state = ledger.state.lock();
+        let scanned = state
+            .reservations
+            .values()
+            .filter(|r| !r.captured && r.consumer_account == account)
+            .count();
+        let counted = state.open_by_account.get(account).copied().unwrap_or(0);
+        assert_eq!(counted, scanned, "open count diverged for {account}");
+        assert!(
+            state.open_by_account.values().all(|&n| n > 0),
+            "zero entries must be pruned from open_by_account"
+        );
+        counted
+    }
+
+    #[test]
+    fn open_tunnel_counts_follow_reserve_capture_release_and_wal_replay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ledger.wal");
+        let consumer = consumer_account(CRED);
+        {
+            let ledger =
+                Ledger::open_with_risk(&path, risk_policy(3), Arc::new(IdentityGraph::new()))
+                    .expect("open");
+            ledger.link_edge(EDGE, OWNER);
+            ledger
+                .adjust(&consumer, 10_000, "initial grant", 1)
+                .unwrap();
+
+            ledger.reserve("t1", CRED, 100, 100).unwrap();
+            ledger.reserve("t2", CRED, 100, 101).unwrap();
+            ledger.reserve("t3", CRED, 100, 102).unwrap();
+            assert_eq!(open_count(&ledger, &consumer), 3);
+            assert!(matches!(
+                ledger.reserve("t4", CRED, 100, 103),
+                Err(BillingError::RiskRejected(reason)) if reason == "max_concurrent_tunnels"
+            ));
+            assert_eq!(open_count(&ledger, &consumer), 3);
+
+            // Settlement captures the reservation and frees its slot at once.
+            ledger.finalize(&event("t1", CRED, 200, 300)).unwrap();
+            assert_eq!(open_count(&ledger, &consumer), 2);
+            ledger.reserve("t4", CRED, 100, 104).unwrap();
+            assert_eq!(open_count(&ledger, &consumer), 3);
+
+            // Explicit release also frees a slot.
+            assert!(ledger.release("t2", 105).unwrap());
+            assert_eq!(open_count(&ledger, &consumer), 2);
+        }
+
+        // Replaying the WAL rebuilds the per-account counts (t3 and t4 open).
+        let reopened =
+            Ledger::open_with_risk(&path, risk_policy(3), Arc::new(IdentityGraph::new()))
+                .expect("reopen");
+        assert_eq!(open_count(&reopened, &consumer), 2);
+        reopened.reserve("t5", CRED, 100, 200).unwrap();
+        assert_eq!(open_count(&reopened, &consumer), 3);
+        assert!(matches!(
+            reopened.reserve("t6", CRED, 100, 201),
+            Err(BillingError::RiskRejected(reason)) if reason == "max_concurrent_tunnels"
+        ));
+        assert_eq!(
+            reopened
+                .sweep_expired(200 + RESERVATION_TTL_MS + 1)
+                .unwrap(),
+            3
+        );
+        assert_eq!(open_count(&reopened, &consumer), 0);
+        assert!(reopened.state.lock().open_by_account.is_empty());
+    }
+
+    #[test]
+    fn open_tunnel_counts_stay_in_sync_under_interleaved_operations() {
+        let ledger = Ledger::with_store_and_risk(
+            Box::new(MemoryLedger::default()),
+            risk_policy(3),
+            Arc::new(IdentityGraph::new()),
+        )
+        .unwrap();
+        ledger.link_edge(EDGE, OWNER);
+        let consumer_a = consumer_account(CRED);
+        let consumer_b = consumer_account(CRED_B);
+        ledger.adjust(&consumer_a, 100_000, "grant", 1).unwrap();
+        ledger.adjust(&consumer_b, 100_000, "grant", 1).unwrap();
+
+        let traces: Vec<String> = (0..12).map(|i| format!("e{i}")).collect();
+        let mut seed: u64 = 0x5eed_1234_abcd_ef01;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed >> 33
+        };
+        let mut ts = 1_000u64;
+        for _ in 0..400 {
+            ts += 7;
+            let idx = (next() % traces.len() as u64) as usize;
+            let cred = if idx < 6 { CRED } else { CRED_B };
+            let trace = &traces[idx];
+            match next() % 5 {
+                0 | 1 => {
+                    let _ = ledger.reserve(trace, cred, 50, ts);
+                }
+                2 => {
+                    let _ = ledger.finalize(&event(trace, cred, ts, ts + 10));
+                }
+                3 => {
+                    let _ = ledger.release(trace, ts);
+                }
+                _ => {
+                    let now = ts + RESERVATION_TTL_MS + 1;
+                    if ledger.sweep_expired(now).is_ok() {
+                        ts = now;
+                    }
+                }
+            }
+            let _ = open_count(&ledger, &consumer_a);
+            let _ = open_count(&ledger, &consumer_b);
+        }
     }
 }
