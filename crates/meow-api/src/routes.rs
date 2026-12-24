@@ -662,11 +662,13 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     #[cfg(feature = "iroh")]
     let api = api
         .route("/api/iroh/edges", get(crate::iroh::get_edges))
+        .route("/api/iroh/admission", get(crate::iroh::get_admission))
         .route("/api/iroh/audit", get(crate::iroh::get_audit))
         .route("/api/iroh/meters", get(crate::iroh::get_meters))
         .route("/api/iroh/meters/export", get(crate::iroh::export_meters))
         .route("/api/iroh/egress", get(crate::iroh::get_egress))
         .route("/api/iroh/alerts", get(crate::iroh::get_alerts))
+        .route("/api/iroh/alerts/{id}/ack", post(crate::iroh::ack_alert))
         .route(
             "/api/iroh/metrics/prometheus",
             get(crate::iroh::get_prometheus_metrics),

@@ -86,6 +86,54 @@ pub async fn get_edges(State(_state): State<Arc<AppState>>) -> Json<EdgeRegistry
     })
 }
 
+/// One admission-list entry, connected or not.
+#[derive(Debug, Serialize)]
+pub struct AdmissionEntryState {
+    pub endpoint_id: String,
+    pub label: String,
+    /// True when HELLO token verification is mandatory for this edge.
+    pub token_required: bool,
+    /// True when an authenticated connection from this edge is live now.
+    pub connected: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdmissionResponse {
+    /// `true` when a process-global iroh gateway has been configured.
+    pub enabled: bool,
+    /// `false` in accept-any mode (no allow-list); `entries` is then empty.
+    pub admission_enabled: bool,
+    pub entries: Vec<AdmissionEntryState>,
+}
+
+/// `GET /api/iroh/admission` — full admission list, including registered
+/// edges that are currently offline. `GET /api/iroh/edges` only reports live
+/// connections.
+pub async fn get_admission(State(_state): State<Arc<AppState>>) -> Json<AdmissionResponse> {
+    let Some(gateway) = meow_iroh::gateway_global() else {
+        return Json(AdmissionResponse {
+            enabled: false,
+            admission_enabled: false,
+            entries: Vec::new(),
+        });
+    };
+    let entries = gateway
+        .admission_snapshot()
+        .into_iter()
+        .map(|entry| AdmissionEntryState {
+            endpoint_id: entry.endpoint_id.to_string(),
+            label: entry.label.to_string(),
+            token_required: entry.token_required,
+            connected: entry.connected,
+        })
+        .collect();
+    Json(AdmissionResponse {
+        enabled: true,
+        admission_enabled: gateway.admission_enabled(),
+        entries,
+    })
+}
+
 /// One `(credential, session)` sticky binding.
 #[derive(Debug, Serialize)]
 pub struct StickyBindingState {
@@ -430,9 +478,13 @@ fn alert_kind_json(kind: &meow_iroh::AlertKind) -> serde_json::Value {
 
 #[derive(Debug, Serialize)]
 pub struct AlertState {
+    /// Process-stable id used to acknowledge this alert.
+    pub id: u64,
     pub ts_ms: u64,
     /// OBS-08: request trace that triggered this alert, when available.
     pub trace_id: Option<String>,
+    /// Operator acknowledgement flag; in-memory only (resets on restart).
+    pub acked: bool,
     pub kind: serde_json::Value,
 }
 
@@ -444,18 +496,38 @@ pub struct AlertResponse {
 
 pub async fn get_alerts(State(_state): State<Arc<AppState>>) -> Json<AlertResponse> {
     let alerts = meow_iroh::observability()
-        .alert_snapshot()
+        .alert_records()
         .into_iter()
-        .map(|a| AlertState {
-            ts_ms: a.ts_ms,
-            trace_id: a.trace_id,
-            kind: alert_kind_json(&a.kind),
+        .map(|record| AlertState {
+            id: record.id,
+            ts_ms: record.alert.ts_ms,
+            trace_id: record.alert.trace_id,
+            acked: record.acked,
+            kind: alert_kind_json(&record.alert.kind),
         })
         .collect();
     Json(AlertResponse {
         enabled: true,
         alerts,
     })
+}
+
+/// `POST /api/iroh/alerts/{id}/ack` — acknowledge one buffered alert.
+pub async fn ack_alert(
+    State(_state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> (StatusCode, Json<MutationResult>) {
+    if meow_iroh::observability().ack_alert(id) {
+        mutation(true, format!("alert {id} acknowledged"))
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(MutationResult {
+                ok: false,
+                message: format!("alert {id} not found or no longer buffered"),
+            }),
+        )
+    }
 }
 
 /// OBS-07: `GET /api/iroh/metrics/prometheus` — Prometheus text exposition of
@@ -473,10 +545,11 @@ pub async fn get_prometheus_metrics(State(_state): State<Arc<AppState>>) -> Resp
 
 // ─── ROUTE-01: write / invalidation endpoints ───────────────────────────────
 //
-// These mutate process state (gateway admission + live sticky bindings). They
-// are ordinary controller routes, so the Bearer secret / CORS policy applies
-// exactly as for the read-only views. They intentionally do NOT touch the
-// persisted config file: a restart falls back to the YAML-defined state.
+// These mutate gateway admission and live sticky bindings. They are ordinary
+// controller routes, so the Bearer secret / CORS policy applies exactly as for
+// the read-only views. Admission add/revoke is persisted to the runtime
+// admission state file when one is attached (it never rewrites the YAML
+// config); kick and sticky invalidation are process-only.
 
 #[derive(Debug, Deserialize)]
 pub struct AllowEdgeRequest {
@@ -525,10 +598,16 @@ pub async fn allow_edge(
         .label
         .unwrap_or_else(|| format!("api:{}", id.fmt_short()));
     let token_hash = req.token.as_deref().map(meow_iroh::hash_token);
-    if gateway.allow_edge_with_token(id, Arc::from(label.as_str()), token_hash) {
-        mutation(true, format!("edge {id} admitted"))
-    } else {
-        mutation(false, "edge id already registered under a different label")
+    match gateway.admit_edge_persisted(id, Arc::from(label.as_str()), token_hash) {
+        Ok(true) => mutation(true, format!("edge {id} admitted")),
+        Ok(false) => mutation(false, "edge id already registered under a different label"),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(MutationResult {
+                ok: false,
+                message: format!("edge not admitted: persist admission state failed: {e}"),
+            }),
+        ),
     }
 }
 
@@ -694,6 +773,27 @@ mod tests {
                     .method("DELETE")
                     .uri(uri)
                     .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    async fn send_post_json(
+        state: &Arc<AppState>,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = create_router(Arc::clone(state))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
                     .unwrap(),
             )
             .await
@@ -884,6 +984,125 @@ mod tests {
         let (status, body) = send_delete(&state, "/api/iroh/sticky/no-such-group/acme/s123").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn admission_endpoint_reports_full_list_and_console_mutations_persist() {
+        let state = state_with_pool();
+        let id = "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0";
+        let dir = std::env::temp_dir().join(format!(
+            "meow-api-admission-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("admission.json");
+        // The process-global gateway is installed once for this test binary;
+        // no other test in this module sets it.
+        let gateway =
+            meow_iroh::IrohGateway::new([0x5a; 32], Some(HashMap::new()), Duration::from_secs(1));
+        gateway.attach_admission_store(path.clone()).unwrap();
+        assert!(meow_iroh::set_global_gateway(gateway));
+
+        // Initially the admission list is empty (gateway enabled).
+        let admission = get_json(&state, "/api/iroh/admission").await;
+        assert_eq!(admission["enabled"], true);
+        assert_eq!(admission["admission_enabled"], true);
+        assert!(admission["entries"].as_array().unwrap().is_empty());
+
+        // Console admit (with a token) shows up even though no edge is online.
+        let (status, body) = send_post_json(
+            &state,
+            "/api/iroh/edges/allow",
+            serde_json::json!({ "endpoint_id": id, "label": "console-edge", "token": "secret-token" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        let admission = get_json(&state, "/api/iroh/admission").await;
+        let entries = admission["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["endpoint_id"], id);
+        assert_eq!(entries[0]["label"], "console-edge");
+        assert_eq!(entries[0]["token_required"], true);
+        assert_eq!(entries[0]["connected"], false);
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert!(persisted.contains("console-edge"));
+        assert!(
+            !persisted.contains("secret-token"),
+            "cleartext token must not be written to the state file"
+        );
+
+        // Revoke removes it from the list and records the revoke.
+        let (status, body) = send_delete(&state, &format!("/api/iroh/edges/{id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        let admission = get_json(&state, "/api/iroh/admission").await;
+        assert!(admission["entries"].as_array().unwrap().is_empty());
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert!(persisted.contains(id), "revoked id must be persisted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn alerts_can_be_acknowledged_by_id() {
+        let state = state_with_pool();
+        let edge = meow_iroh::parse_endpoint_id(
+            "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+        )
+        .unwrap();
+        let trace = "ack-test-trace";
+        meow_iroh::observability()
+            .emit(Alert::new(AlertKind::BreakerOpen { edge }).with_trace(trace));
+
+        let alerts = get_json(&state, "/api/iroh/alerts").await;
+        let alert = alerts["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["trace_id"] == trace)
+            .expect("seeded alert must be listed");
+        let id = alert["id"].as_u64().expect("alert id");
+        assert_eq!(alert["acked"], false);
+
+        let response = create_router(Arc::clone(&state))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/iroh/alerts/{id}/ack"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["ok"], true);
+
+        let alerts = get_json(&state, "/api/iroh/alerts").await;
+        let alert = alerts["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == id)
+            .expect("alert stays listed after ack");
+        assert_eq!(alert["acked"], true);
+
+        // Unknown / evicted ids answer 404 and do not panic.
+        let missing = create_router(Arc::clone(&state))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/iroh/alerts/999999999/ack")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

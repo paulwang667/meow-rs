@@ -63,13 +63,14 @@ pub use egress::{
 };
 pub use gateway::{
     gateway_global, hash_token, parse_endpoint_id, parse_secret_hex, set_global_gateway,
-    EdgeAdmission, EdgeInfo, IrohGateway, SecretKeyBytes, TokenHash, GATEWAY_KEY_ENV,
+    AdmissionEntryInfo, EdgeAdmission, EdgeInfo, IrohGateway, SecretKeyBytes, TokenHash,
+    GATEWAY_KEY_ENV,
 };
 pub use observability::{
     billing_sink, emit_auth_banned, mask_ip, new_trace_id, observability, observability_now_ms,
-    set_billing_sink, ActiveStreamGuard, Alert, AlertKind, AuditEvent, AuditView, DialOutcome,
-    EgressObservation, MeterCounters, MeterInfo, Observability, QuotaConfig, QuotaDecision,
-    RelayPolicy,
+    set_billing_sink, ActiveStreamGuard, Alert, AlertKind, AlertRecord, AuditEvent, AuditView,
+    DialOutcome, EgressObservation, MeterCounters, MeterInfo, Observability, QuotaConfig,
+    QuotaDecision, RelayPolicy,
 };
 pub use onboarding::{
     edge_config_from_file, ensure_edge_identity, join_invite, load_edge_config_file,

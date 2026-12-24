@@ -2104,6 +2104,23 @@ async fn run(
     // no edge). Only present when the config declares `type: iroh` proxies.
     #[cfg(feature = "iroh")]
     if let Some(gateway) = meow_iroh::gateway_global() {
+        // Restore runtime admission mutations (console admit/revoke) from the
+        // local state overlay. YAML stays the source of truth for everything
+        // not recorded in the overlay; config reloads still honour recorded
+        // revokes through the same overlay.
+        let admission_path = std::env::var_os("MEOW_IROH_ADMISSION_FILE")
+            .filter(|value| !value.is_empty())
+            .map_or_else(
+                || meow_iroh::default_control_dir().join("gateway-admission.json"),
+                std::path::PathBuf::from,
+            );
+        if let Err(e) = gateway.attach_admission_store(admission_path.clone()) {
+            tracing::warn!(
+                %e,
+                path = %admission_path.display(),
+                "iroh admission state not restored; runtime admission changes will not persist"
+            );
+        }
         match gateway.ensure_bound().await {
             Ok(id) => tracing::info!(gateway_id = %id.fmt_short(), "iroh gateway ready for edges"),
             Err(e) => tracing::error!(%e, "iroh gateway failed to bind; edges cannot connect"),

@@ -29,7 +29,10 @@
 //! - **Lifecycle**: a watcher per connection removes the registry entry on
 //!   disconnect, so a dead edge stops being selected by url-test.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -100,6 +103,104 @@ pub struct EdgeAdmission {
     pub token_hash: Option<TokenHash>,
 }
 
+/// Snapshot of one admission-list entry for the operator console.
+#[derive(Debug, Clone)]
+pub struct AdmissionEntryInfo {
+    pub endpoint_id: EndpointId,
+    pub label: Arc<str>,
+    /// True when the edge must present a per-edge token in HELLO (SEC-01).
+    pub token_required: bool,
+    /// True when an authenticated connection from this edge is live now.
+    pub connected: bool,
+}
+
+/// On-disk runtime admission overlay. Config parsing still registers the
+/// YAML-declared edges on every load; this overlay records only console
+/// mutations: runtime admissions that must survive a restart, and runtime
+/// revokes that outrank the YAML declaration until the operator re-admits.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct AdmissionStateFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    entries: Vec<PersistedAdmission>,
+    #[serde(default)]
+    revoked: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedAdmission {
+    endpoint_id: String,
+    label: String,
+    /// Hex SHA-256 digest only — the cleartext token is never written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_hash: Option<String>,
+}
+
+struct AdmissionStore {
+    path: PathBuf,
+    added: HashMap<EndpointId, PersistedAdmission>,
+    revoked: HashSet<EndpointId>,
+}
+
+impl AdmissionStore {
+    fn persist(&self) -> std::result::Result<(), String> {
+        let mut entries: Vec<PersistedAdmission> = self.added.values().cloned().collect();
+        entries.sort_by(|a, b| a.endpoint_id.cmp(&b.endpoint_id));
+        let mut revoked: Vec<String> = self.revoked.iter().map(ToString::to_string).collect();
+        revoked.sort();
+        let file = AdmissionStateFile {
+            version: 1,
+            entries,
+            revoked,
+        };
+        let body =
+            serde_json::to_vec_pretty(&file).map_err(|e| format!("encode admission state: {e}"))?;
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            }
+        }
+        let mut tmp = self.path.clone().into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let mut options = fs::OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
+            .map_err(|e| format!("open {}: {e}", tmp.display()))?;
+        file.write_all(&body)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        drop(file);
+        fs::rename(&tmp, &self.path).map_err(|e| format!("rename {}: {e}", self.path.display()))?;
+        Ok(())
+    }
+}
+
+fn parse_token_hash_hex(text: &str) -> Option<TokenHash> {
+    let raw = hex::decode(text.trim()).ok()?;
+    raw.try_into().ok()
+}
+
+fn read_admission_file(path: &Path) -> std::result::Result<AdmissionStateFile, String> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| format!("parse admission state {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AdmissionStateFile {
+            version: 1,
+            ..AdmissionStateFile::default()
+        }),
+        Err(e) => Err(format!("read {}: {e}", path.display())),
+    }
+}
+
 /// Shared gateway runtime. Cloned as `Arc` into every `iroh` outbound adapter.
 pub struct IrohGateway {
     secret: SecretKeyBytes,
@@ -107,6 +208,9 @@ pub struct IrohGateway {
     /// the map may connect. The config parser registers one id per `type: iroh`
     /// proxy as it parses, so the set is complete before the first bind.
     allowed: Option<Arc<DashMap<EndpointId, EdgeAdmission>>>,
+    /// Optional persistence overlay for runtime admission mutations. `None`
+    /// keeps the legacy in-memory-only behaviour (config-defined state only).
+    admission_store: parking_lot::Mutex<Option<AdmissionStore>>,
     open_timeout: Duration,
     /// UP-02/03: explicitly configured relay URLs. Empty keeps the n0 default
     /// preset; non-empty builds a custom `RelayMode` (wss URLs included).
@@ -157,6 +261,7 @@ impl IrohGateway {
         Arc::new(Self {
             secret,
             allowed,
+            admission_store: parking_lot::Mutex::new(None),
             open_timeout,
             relay_urls,
             bound: OnceCell::new(),
@@ -189,6 +294,17 @@ impl IrohGateway {
         let Some(allowed) = self.allowed.as_ref() else {
             return true;
         };
+        // A runtime revoke recorded in the admission state file outranks the
+        // YAML declaration: config parsing (startup and reload) must not
+        // silently re-admit the edge until the operator re-admits it.
+        if self
+            .admission_store
+            .lock()
+            .as_ref()
+            .is_some_and(|store| store.revoked.contains(&id))
+        {
+            return true;
+        }
         match allowed.entry(id) {
             dashmap::mapref::entry::Entry::Occupied(mut e) => {
                 if e.get().label.as_ref() != label.as_ref() {
@@ -209,13 +325,168 @@ impl IrohGateway {
     /// live connection. The edge can no longer re-register until `allow_edge`
     /// is called again. Returns true if the id was in the allow-list.
     /// No-op (returns false) in accept-any mode.
+    ///
+    /// When an admission store is attached, a successful revoke is recorded in
+    /// the overlay so it survives restarts and config reloads.
     pub fn revoke_edge(&self, id: &EndpointId) -> bool {
         let removed = self
             .allowed
             .as_ref()
             .is_some_and(|allowed| allowed.remove(id).is_some());
         self.kick_edge(id);
+        if removed {
+            let mut guard = self.admission_store.lock();
+            if let Some(store) = guard.as_mut() {
+                let mut next = AdmissionStore {
+                    path: store.path.clone(),
+                    added: store.added.clone(),
+                    revoked: store.revoked.clone(),
+                };
+                next.added.remove(id);
+                next.revoked.insert(*id);
+                match next.persist() {
+                    Ok(()) => *store = next,
+                    Err(e) => {
+                        warn!(peer = %id.fmt_short(), err = %e, "iroh: failed to persist admission revoke");
+                    }
+                }
+            }
+        }
         removed
+    }
+
+    /// Runtime admission from the operator console: registers the edge,
+    /// clears any recorded revoke and persists the change when a store is
+    /// attached. Returns `Ok(false)` if the id is already registered under a
+    /// different label (same contract as [`Self::allow_edge_with_token`]).
+    pub fn admit_edge_persisted(
+        &self,
+        id: EndpointId,
+        label: Arc<str>,
+        token_hash: Option<TokenHash>,
+    ) -> std::result::Result<bool, String> {
+        let Some(allowed) = self.allowed.as_ref() else {
+            return Ok(true);
+        };
+        let mut guard = self.admission_store.lock();
+        if let Some(existing) = allowed.get(&id) {
+            if existing.label.as_ref() != label.as_ref() {
+                warn!(peer = %id.fmt_short(), "iroh: edge id registered under two names");
+                return Ok(false);
+            }
+        }
+        if let Some(store) = guard.as_mut() {
+            let mut next = AdmissionStore {
+                path: store.path.clone(),
+                added: store.added.clone(),
+                revoked: store.revoked.clone(),
+            };
+            next.added.insert(
+                id,
+                PersistedAdmission {
+                    endpoint_id: id.to_string(),
+                    label: label.to_string(),
+                    token_hash: token_hash.map(hex::encode),
+                },
+            );
+            next.revoked.remove(&id);
+            next.persist()?;
+            *store = next;
+        }
+        allowed.insert(id, EdgeAdmission { label, token_hash });
+        Ok(true)
+    }
+
+    /// Full admission list (registered ids even when offline) for the console.
+    pub fn admission_snapshot(&self) -> Vec<AdmissionEntryInfo> {
+        let Some(allowed) = self.allowed.as_ref() else {
+            return Vec::new();
+        };
+        let connected: HashSet<EndpointId> = self
+            .bound
+            .get()
+            .map(|bound| {
+                bound
+                    .edges
+                    .iter()
+                    .filter(|entry| entry.value().authenticated)
+                    .map(|entry| *entry.key())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut out: Vec<AdmissionEntryInfo> = allowed
+            .iter()
+            .map(|entry| AdmissionEntryInfo {
+                endpoint_id: *entry.key(),
+                label: Arc::clone(&entry.value().label),
+                token_required: entry.value().token_hash.is_some(),
+                connected: connected.contains(entry.key()),
+            })
+            .collect();
+        out.sort_by_key(|info| info.endpoint_id.to_string());
+        out
+    }
+
+    /// Load the runtime admission overlay from `path` and attach it to this
+    /// gateway. Revoked ids are removed from the allow-list (and kicked);
+    /// runtime-added entries are re-registered. A missing file is an empty
+    /// overlay; an unreadable/corrupt file is returned as an error and leaves
+    /// the gateway unchanged so the operator can inspect it.
+    pub fn attach_admission_store(&self, path: PathBuf) -> std::result::Result<(), String> {
+        let Some(allowed) = self.allowed.as_ref() else {
+            return Err("gateway admission list is disabled (accept-any mode)".into());
+        };
+        let file = read_admission_file(&path)?;
+        let mut revoked = HashSet::new();
+        for raw in &file.revoked {
+            match parse_endpoint_id(raw) {
+                Ok(id) => {
+                    revoked.insert(id);
+                    allowed.remove(&id);
+                    self.kick_edge(&id);
+                }
+                Err(e) => {
+                    warn!(raw = %raw, err = %e, "iroh: ignoring invalid revoked endpoint-id in admission state");
+                }
+            }
+        }
+        let mut added = HashMap::new();
+        for entry in &file.entries {
+            let id = match parse_endpoint_id(&entry.endpoint_id) {
+                Ok(id) => id,
+                Err(e) => {
+                    warn!(raw = %entry.endpoint_id, err = %e, "iroh: ignoring invalid endpoint-id in admission state");
+                    continue;
+                }
+            };
+            if revoked.contains(&id) {
+                continue;
+            }
+            let token_hash = match entry.token_hash.as_deref() {
+                None => None,
+                Some(hex_text) => match parse_token_hash_hex(hex_text) {
+                    Some(hash) => Some(hash),
+                    None => {
+                        warn!(peer = %id.fmt_short(), "iroh: ignoring invalid token digest in admission state");
+                        continue;
+                    }
+                },
+            };
+            allowed.insert(
+                id,
+                EdgeAdmission {
+                    label: Arc::from(entry.label.as_str()),
+                    token_hash,
+                },
+            );
+            added.insert(id, entry.clone());
+        }
+        *self.admission_store.lock() = Some(AdmissionStore {
+            path,
+            added,
+            revoked,
+        });
+        Ok(())
     }
 
     /// Close an edge's live connection without touching its admission entry —
@@ -684,5 +955,124 @@ mod tests {
         assert_eq!(allowed.get(&id).unwrap().token_hash, Some(h2));
         // Different label: rejected.
         assert!(!gw.allow_edge_with_token(id, Arc::from("edge-b"), Some(h2)));
+    }
+
+    fn temp_admission_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "meow-gateway-admission-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("admission.json")
+    }
+
+    #[test]
+    fn admission_snapshot_lists_registered_edges_even_when_offline() {
+        let id = SecretKey::from_bytes(&[0x91; 32]).public();
+        let gw = IrohGateway::new([0x44; 32], Some(HashMap::new()), Duration::from_secs(1));
+        let h = hash_token("edge-token");
+        assert!(gw.allow_edge_with_token(id, Arc::from("home-pc"), Some(h)));
+        let snap = gw.admission_snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].endpoint_id, id);
+        assert_eq!(snap[0].label.as_ref(), "home-pc");
+        assert!(snap[0].token_required);
+        assert!(!snap[0].connected);
+        // Accept-any mode exposes no admission list.
+        let open = IrohGateway::new([0x45; 32], None, Duration::from_secs(1));
+        assert!(open.admission_snapshot().is_empty());
+    }
+
+    #[test]
+    fn runtime_admission_mutations_survive_restart_and_config_reload() {
+        let path = temp_admission_path("roundtrip");
+        let dir = path.parent().unwrap().to_path_buf();
+        let added = SecretKey::from_bytes(&[0x92; 32]).public();
+        let yaml_edge = SecretKey::from_bytes(&[0x93; 32]).public();
+        let secret = "super-secret-edge-token";
+
+        let gw = IrohGateway::new([0x46; 32], Some(HashMap::new()), Duration::from_secs(1));
+        gw.attach_admission_store(path.clone()).unwrap();
+        assert!(gw
+            .admit_edge_persisted(added, Arc::from("console-edge"), Some(hash_token(secret)))
+            .unwrap());
+        // Config-declared edge registered, then revoked at runtime.
+        assert!(gw.allow_edge_with_token(yaml_edge, Arc::from("yaml-edge"), None));
+        assert!(gw.revoke_edge(&yaml_edge));
+
+        let body = fs::read_to_string(&path).unwrap();
+        assert!(body.contains("console-edge"));
+        assert!(
+            !body.contains(secret),
+            "cleartext token must never reach the state file"
+        );
+        assert!(body.contains(&hex::encode(hash_token(secret))));
+
+        // Restart: YAML registers the config edge again, then the overlay is
+        // attached. Runtime add is restored; runtime revoke still wins.
+        let gw2 = IrohGateway::new([0x46; 32], Some(HashMap::new()), Duration::from_secs(1));
+        gw2.allow_edge_with_token(yaml_edge, Arc::from("yaml-edge"), None);
+        gw2.attach_admission_store(path.clone()).unwrap();
+        let snap = gw2.admission_snapshot();
+        assert!(snap.iter().any(|info| info.endpoint_id == added
+            && info.label.as_ref() == "console-edge"
+            && info.token_required
+            && !info.connected));
+        assert!(
+            !snap.iter().any(|info| info.endpoint_id == yaml_edge),
+            "runtime revoke must survive restart even though YAML declares the edge"
+        );
+
+        // Config reload re-registers the YAML edge while the store is
+        // attached: the recorded revoke still outranks it.
+        assert!(gw2.allow_edge_with_token(yaml_edge, Arc::from("yaml-edge"), None));
+        assert!(!gw2
+            .admission_snapshot()
+            .iter()
+            .any(|info| info.endpoint_id == yaml_edge));
+
+        // Re-admitting from the console clears the revoke and persists it.
+        assert!(gw2
+            .admit_edge_persisted(yaml_edge, Arc::from("yaml-edge"), None)
+            .unwrap());
+        let gw3 = IrohGateway::new([0x46; 32], Some(HashMap::new()), Duration::from_secs(1));
+        gw3.allow_edge_with_token(yaml_edge, Arc::from("yaml-edge"), None);
+        gw3.attach_admission_store(path).unwrap();
+        assert!(gw3
+            .admission_snapshot()
+            .iter()
+            .any(|info| info.endpoint_id == yaml_edge));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_admission_rejects_conflicting_label_and_corrupt_state() {
+        let path = temp_admission_path("conflict");
+        let dir = path.parent().unwrap().to_path_buf();
+        let id = SecretKey::from_bytes(&[0x94; 32]).public();
+        let gw = IrohGateway::new([0x47; 32], Some(HashMap::new()), Duration::from_secs(1));
+        assert!(gw.allow_edge_with_token(id, Arc::from("edge-a"), None));
+        gw.attach_admission_store(path).unwrap();
+        assert!(!gw
+            .admit_edge_persisted(id, Arc::from("edge-b"), None)
+            .unwrap());
+
+        let bad = dir.join("bad.json");
+        fs::write(&bad, b"{not json").unwrap();
+        assert!(gw.attach_admission_store(bad).is_err());
+        // The previous healthy store stays attached and usable.
+        assert!(gw
+            .admit_edge_persisted(
+                SecretKey::from_bytes(&[0x95; 32]).public(),
+                Arc::from("edge-c"),
+                None
+            )
+            .unwrap());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

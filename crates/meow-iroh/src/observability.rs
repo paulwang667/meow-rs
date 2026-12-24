@@ -274,6 +274,22 @@ impl Alert {
     }
 }
 
+/// One buffered alert together with its process-stable id and operator
+/// acknowledgement flag (exposed to the console).
+#[derive(Debug, Clone)]
+pub struct AlertRecord {
+    pub id: u64,
+    pub alert: Alert,
+    pub acked: bool,
+}
+
+#[derive(Debug, Clone)]
+struct LoggedAlert {
+    id: u64,
+    alert: Alert,
+    acked: bool,
+}
+
 /// OBS-04: relay-ratio alerting policy.
 #[derive(Debug, Clone, Copy)]
 pub struct RelayPolicy {
@@ -350,7 +366,9 @@ pub struct Observability {
     alerts: broadcast::Sender<Alert>,
     /// Bounded history so REST snapshots can show recent alerts even when
     /// nobody was subscribed at the time they fired.
-    alert_log: parking_lot::Mutex<Vec<Alert>>,
+    alert_log: parking_lot::Mutex<Vec<LoggedAlert>>,
+    /// Monotonic id source for alert acknowledgements; ids are never reused.
+    next_alert_id: AtomicU64,
     /// OBS-02: byte quota policy, replaceable at runtime.
     quota: parking_lot::RwLock<QuotaConfig>,
 }
@@ -369,6 +387,7 @@ impl Default for Observability {
             sticky_stores: parking_lot::Mutex::new(Vec::new()),
             alerts,
             alert_log: parking_lot::Mutex::new(Vec::with_capacity(ALERT_CAPACITY)),
+            next_alert_id: AtomicU64::new(0),
             quota: parking_lot::RwLock::new(QuotaConfig::default()),
         }
     }
@@ -731,19 +750,55 @@ impl Observability {
     /// Emit an operational alert: append to the bounded history and fan out
     /// to live subscribers (a missing subscriber is not an error).
     pub fn emit(&self, alert: Alert) {
+        let id = self.next_alert_id.fetch_add(1, Ordering::Relaxed) + 1;
         {
             let mut log = self.alert_log.lock();
             if log.len() == ALERT_CAPACITY {
                 log.remove(0);
             }
-            log.push(alert.clone());
+            log.push(LoggedAlert {
+                id,
+                alert: alert.clone(),
+                acked: false,
+            });
         }
         let _ = self.alerts.send(alert);
     }
 
     /// Snapshot of recent alerts, oldest first.
     pub fn alert_snapshot(&self) -> Vec<Alert> {
-        self.alert_log.lock().clone()
+        self.alert_log
+            .lock()
+            .iter()
+            .map(|entry| entry.alert.clone())
+            .collect()
+    }
+
+    /// Snapshot of recent alerts with ids and acknowledgement flags, oldest
+    /// first.
+    pub fn alert_records(&self) -> Vec<AlertRecord> {
+        self.alert_log
+            .lock()
+            .iter()
+            .map(|entry| AlertRecord {
+                id: entry.id,
+                alert: entry.alert.clone(),
+                acked: entry.acked,
+            })
+            .collect()
+    }
+
+    /// Mark one buffered alert as acknowledged. Returns false when the id is
+    /// unknown or has already been evicted from the ring.
+    pub fn ack_alert(&self, id: u64) -> bool {
+        let mut log = self.alert_log.lock();
+        match log.iter_mut().find(|entry| entry.id == id) {
+            Some(entry) => {
+                entry.acked = true;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Subscribe to the alert channel.
@@ -1220,6 +1275,34 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(obs_a.duplicate_of, vec![b]);
+    }
+
+    #[test]
+    fn alert_acknowledgement_marks_only_the_target_and_survives_snapshot() {
+        let obs = Observability::default();
+        let e = edge(4);
+        obs.emit(Alert::new(AlertKind::EdgeOffline { edge: e }));
+        obs.emit(Alert::new(AlertKind::BreakerOpen { edge: e }));
+        let records = obs.alert_records();
+        assert_eq!(records.len(), 2);
+        let first = records[0].id;
+        let second = records[1].id;
+        assert_ne!(first, second);
+        assert!(records.iter().all(|record| !record.acked));
+
+        assert!(obs.ack_alert(first));
+        assert!(!obs.ack_alert(u64::MAX), "unknown id is rejected");
+        let after = obs.alert_records();
+        assert!(after[0].acked);
+        assert!(!after[1].acked);
+        assert_eq!(after[0].id, first);
+        // The legacy snapshot API stays unchanged (alerts only, no ack state).
+        assert_eq!(obs.alert_snapshot().len(), 2);
+        // Ids are never reused after acks.
+        obs.emit(Alert::new(AlertKind::BreakerOpen { edge: e }));
+        let third = obs.alert_records().pop().unwrap();
+        assert!(third.id > second);
+        assert!(!third.acked);
     }
 
     #[test]
