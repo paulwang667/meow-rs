@@ -46,6 +46,7 @@ pub mod nftset;
 pub mod outbound_iface;
 pub mod process_lookup;
 pub mod protocol_clock;
+pub mod release_manifest;
 pub mod replay_window;
 pub mod rule;
 pub mod sniffer;

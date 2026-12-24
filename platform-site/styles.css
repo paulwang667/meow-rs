@@ -1843,6 +1843,31 @@ h3.subtitle {
   display: none !important;
 }
 
+/* Release verification snippet */
+.mono {
+  font-family: var(--mono);
+  font-size: 0.9em;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2, rgba(127, 127, 127, 0.08));
+}
+
+#verify pre {
+  margin: 12px 0;
+  padding: 14px 16px;
+  overflow-x: auto;
+  border-radius: 12px;
+  background: var(--surface-2, rgba(127, 127, 127, 0.08));
+  font-family: var(--mono);
+  font-size: 0.86em;
+  line-height: 1.65;
+}
+
+#verify code {
+  font-family: var(--mono);
+  font-size: 0.9em;
+}
+
 /* Reveal-on-scroll (progressive enhancement via .js on <html>). */
 .js .reveal {
   opacity: 0;

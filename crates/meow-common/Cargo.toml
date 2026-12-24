@@ -26,6 +26,8 @@ subtle = { workspace = true }
 argon2 = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+base64 = { workspace = true }
+ed25519-dalek = { workspace = true }
 # The logbook's database (ADR-0014), behind `logbook`, which the `minimal`
 # bundle leaves out (ADR-0007 binary-size caps). The SQLite comes bundled
 # (below) everywhere but iOS/tvOS, which link the system libsqlite3 the OS

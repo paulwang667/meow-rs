@@ -220,6 +220,7 @@ aes-gcm = "0.10"
 chacha20poly1305 = "0.10"
 crc32fast = "1"
 hex = "0.4"
+ed25519-dalek = "3"
 subtle = "2"
 # VLESS post-quantum Encryption (`mlkem768x25519plus`, Xray/mihomo interop):
 # BLAKE3 KDF + ML-KEM-768 + X25519 hybrid key exchange, AES-CTR record XOR.

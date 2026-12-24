@@ -126,6 +126,23 @@
         </article>
       </div>
 
+      <section class="section" id="verify">
+        <div class="section-head reveal" style="margin-bottom:24px">
+          <div class="eyebrow">安装前校验</div>
+          <h2 class="title">确认安装包来自喵节点</h2>
+        </div>
+        <div class="card reveal" style="padding:24px">
+          <p>每个正式发布都附带 <code>release-manifest.json</code>（含各平台安装包的 SHA-256 与大小）与 <code>release-manifest.sig</code>（Ed25519 签名）。客户端内置固定公钥，不信任随包附带的公钥文件；请核对公钥指纹一致后再安装：</p>
+          <p class="mono" style="word-break:break-all">f14119d33a3d454b2bf7714c8749fd1779fb0aa58bf132c414e60bfccf555573</p>
+          <p>在 macOS / Linux 上，把公钥保存为 <code>release-public-key.pem</code> 后运行：</p>
+          <pre><code>base64 -d release-manifest.sig &gt; /tmp/manifest.sig
+openssl pkeyutl -verify -pubin -inkey release-public-key.pem \
+  -rawin -in release-manifest.json -sigfile /tmp/manifest.sig
+sha256sum &lt;安装包文件名&gt;</code></pre>
+          <p>在 Windows PowerShell 中，可用 <code>Get-FileHash &lt;安装包文件名&gt; -Algorithm SHA256</code> 核对清单中的摘要。若签名校验或任一摘要不匹配，请勿安装并联系客服。</p>
+        </div>
+      </section>
+
       <section class="section">
         <div class="section-head reveal" style="margin-bottom:24px">
           <div class="eyebrow">拿到客户端之后</div>

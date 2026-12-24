@@ -42,6 +42,7 @@ jobs:
     if: inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/v')
     env:
       RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+      MEOW_RELEASE_SIGNING_KEY: ${{ secrets.MEOW_RELEASE_SIGNING_KEY }}
     steps:
       - uses: actions/checkout@v5
 
@@ -77,6 +78,18 @@ jobs:
           f="luci-app-meow_${version}-r1_all.apk"
           sha256sum "$f" > "$f.sha256"
 
+      - name: Sign three-platform release artifacts (Ed25519)
+        run: |
+          set -euo pipefail
+          if [[ -z "${MEOW_RELEASE_SIGNING_KEY:-}" ]]; then
+            echo "::error::MEOW_RELEASE_SIGNING_KEY secret is required to sign production releases" >&2
+            exit 1
+          fi
+          bash scripts/release/sign-release.sh --dir dist \
+            --tag "$RELEASE_TAG" --pubkey-out dist/release-public-key.pem
+          bash scripts/release/verify-release.sh --dir dist \
+            --pubkey dist/release-public-key.pem --tag "$RELEASE_TAG"
+
       - name: Write release notes
         run: |
           set -euo pipefail
@@ -104,5 +117,8 @@ jobs:
             dist/**/*.ipk.sha256
             dist/**/*.apk
             dist/**/*.apk.sha256
+            dist/release-manifest.json
+            dist/release-manifest.sig
+            dist/release-public-key.pem
           generate_release_notes: true
           fail_on_unmatched_files: true

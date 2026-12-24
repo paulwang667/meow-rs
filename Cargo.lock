@@ -4685,7 +4685,9 @@ version = "0.30.0"
 dependencies = [
  "argon2",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
+ "ed25519-dalek",
  "futures",
  "hex",
  "httparse",
