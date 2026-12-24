@@ -514,42 +514,61 @@ impl ProxyAdapter for ResidentialPoolGroup {
         // P1 §6.1: freeze the default point authorization before touching an
         // edge. Suspended / insufficient points refuse the dial; any other
         // sink failure degrades to unmetered forwarding with an alert (§7).
+        //
+        // `reserve` may perform a blocking controller round trip (remote
+        // sink), so it runs on the blocking pool instead of a Tokio worker.
+        // The guard is created inside the blocking task: if this dial future
+        // is cancelled while the reservation is in flight, the discarded task
+        // output drops the armed guard and releases the hold immediately
+        // rather than leaving it for the reservation TTL sweep.
         let credential_hash = crate::billing::credential_hash(quota_credential);
         let active_sink = crate::observability::billing_sink();
         let mut reservation = match &active_sink {
-            Some(sink) => match sink.reserve(&trace_id, &credential_hash, DEFAULT_RESERVE_POINTS) {
-                Ok(()) => Some(ReservationGuard::new(trace_id.clone(), Arc::clone(sink))),
-                Err(
-                    BillingError::InsufficientPoints
-                    | BillingError::Suspended(_)
-                    | BillingError::RiskRejected(_),
-                ) => {
-                    let err = self.reject_billing(
-                        &targeting,
-                        metadata,
-                        quota_credential,
-                        &trace_id,
-                        &format!("billing authorization rejected for {credential_hash}"),
-                    );
-                    return Err(err);
-                }
-                Err(e) => {
-                    if sink.fail_closed() {
-                        let reason = format!(
-                            "billing authorization unavailable for {credential_hash} (fail-closed)"
-                        );
-                        return Err(self.reject_billing(
+            Some(sink) => {
+                let trace = trace_id.clone();
+                let credential = credential_hash.clone();
+                let reserve_sink = Arc::clone(sink);
+                let reserved = tokio::task::spawn_blocking(move || {
+                    reserve_sink
+                        .reserve(&trace, &credential, DEFAULT_RESERVE_POINTS)
+                        .map(|()| ReservationGuard::new(trace, reserve_sink))
+                })
+                .await
+                .unwrap_or_else(|_| Err(BillingError::Unavailable));
+                match reserved {
+                    Ok(guard) => Some(guard),
+                    Err(
+                        BillingError::InsufficientPoints
+                        | BillingError::Suspended(_)
+                        | BillingError::RiskRejected(_),
+                    ) => {
+                        let err = self.reject_billing(
                             &targeting,
                             metadata,
                             quota_credential,
                             &trace_id,
-                            &reason,
-                        ));
+                            &format!("billing authorization rejected for {credential_hash}"),
+                        );
+                        return Err(err);
                     }
-                    crate::billing::emit_billing_error(&trace_id, &e);
-                    None
+                    Err(e) => {
+                        if sink.fail_closed() {
+                            let reason = format!(
+                                "billing authorization unavailable for {credential_hash} (fail-closed)"
+                            );
+                            return Err(self.reject_billing(
+                                &targeting,
+                                metadata,
+                                quota_credential,
+                                &trace_id,
+                                &reason,
+                            ));
+                        }
+                        crate::billing::emit_billing_error(&trace_id, &e);
+                        None
+                    }
                 }
-            },
+            }
             None => None,
         };
 
