@@ -153,14 +153,14 @@ spool 文件为追加日志（JSONL，目录 0700、文件 0600）：每条 fina
 - **交互**：不出现验证码/密码输入框；401 清空会话回配对页；无会话时用公开 `GET /api/v1/account/terms` 探测，404 表示计费与账号模块未启用并在登录页提示；访问令牌临近过期前主动刷新，自动刷新每 15 秒一次；tab 支持方向键导航，弹窗具焦点陷阱。
 - **测试**：`crates/meow-controller/tests/portal_ui_test.cjs`（脚本语法、六分区、无密码/OTP 输入、令牌只走 Bearer + `sessionStorage`、配对/刷新/条款流程、无外链/内联事件、只出现用户作用域接口与键盘无障碍）；`portal::tests::portal_shell_is_served_unauthenticated`；`meow-billing` 的 `wallet_edges_and_entries_are_owner_scoped_and_redacted`、`account_api.rs` 的 `refresh_rejects_cross_origin_cookie_requests` 与 `same_origin_accepts_same_host_and_rejects_cross_origin`。
 
-### 统一账号体系后端（阶段 A–C，已实施；阶段 D 待实施）
+### 统一账号体系后端（阶段 A–D 已实施，含登录会话列表与单点吊销）
 
-设计见 `docs/specs/account-system-design.md`。**普通用户不使用 OTP、邮箱验证码、密码或注册流程**：`POST /api/v1/billing/join` 自动建立/关联自然人账号并下发 `dev-` 设备凭证；已授权设备签发一次性 `pair-` 配对码，新设备/浏览器用配对码换取 `acc-` 访问令牌 + `HttpOnly` 刷新 Cookie。联系方式仅作可选通知/申诉线索，不作为登录因子。
+设计见 `docs/specs/account-system-design.md`；消费闭环（P0）设计见 `docs/specs/consumption-loop-design.md`。**普通用户不使用 OTP、邮箱验证码、密码或注册流程**：`POST /api/v1/billing/join` 自动建立/关联自然人账号并下发 `dev-` 设备凭证；已授权设备签发一次性 `pair-` 配对码，新设备/浏览器用配对码换取 `acc-` 访问令牌 + `HttpOnly` 刷新 Cookie。联系方式仅作可选通知/申诉线索，不作为登录因子。
 
 - 持久化：`billing.accounts_file`（默认 `wal_dir/accounts.json`，0700/0600 原子重写 + fsync，损坏或版本不符启动 fail-closed）。令牌与配对码仅存 SHA-256 摘要，联系方式仅存带 `billing.account.hmac_secret` 的 HMAC-SHA256 摘要 + 掩码。
 - 凭证分派：`wallet/summary|edges|entries|revoke` 按前缀接受 `wlt-`（遗留）、`dev-`（仅可撤销本设备 `edge_id`）、`acc-`（可撤销本人 owner 名下任意 edge）；运营 RBAC 令牌仍 401。
 - 公开账号接口：`GET /api/v1/account/terms`、`POST /api/v1/account/pair`、`POST /api/v1/account/pairing-codes`（持 `dev-`/`wlt-`/`acc-`）、`POST /api/v1/account/refresh`、`POST /api/v1/account/logout`。配对码 10 min 有效、一次性、单账号最多 5 个活跃，只返回一次明文。
-- 账号接口（持 `acc-`）：`GET /api/v1/account/me`、`POST /api/v1/account/claim`、`POST /api/v1/account/terms/accept`、`GET/POST /api/v1/account/contacts`、`DELETE /api/v1/account/contacts/{contact_id}`、`GET /api/v1/account/devices`、`DELETE /api/v1/account/devices/{device_id}`、`GET/POST /api/v1/account/appeals`、`POST /api/v1/account/close`。注销会撤销全部会话/设备/配对码并清除联系方式，账本与审计保留不透明记录。
+- 账号接口（持 `acc-`）：`GET /api/v1/account/me`、`POST /api/v1/account/claim`、`POST /api/v1/account/terms/accept`、`GET/POST /api/v1/account/contacts`、`DELETE /api/v1/account/contacts/{contact_id}`、`GET /api/v1/account/devices`、`DELETE /api/v1/account/devices/{device_id}`、`GET /api/v1/account/sessions`、`DELETE /api/v1/account/sessions/{session_id}`、`GET /api/v1/account/wallet`、`GET/POST /api/v1/account/credentials`、`GET/POST /api/v1/account/appeals`、`POST /api/v1/account/close`。注销会撤销全部会话/设备/配对码并清除联系方式，账本与审计保留不透明记录。
 - 运营审校接口（阶段 C，`billing_router` RBAC 下）：`GET /api/v1/billing/user-accounts?limit=` 与 `GET /api/v1/billing/appeals?status=`（viewer）、`DELETE /api/v1/billing/user-accounts/{account_id}/devices/{device_id}?reason=`（admin）、`POST /api/v1/billing/appeals/{ticket_id}/resolve`（operator）。只返回联系方式掩码与设备元数据，不返回 `contact_hash` 或任何令牌摘要；`POST /api/v1/billing/invites` 支持可选 `account_id` 直接归属已存在账号。
 - 运维注意：生产部署应配置 `billing.account.hmac_secret`；无需配置 SMTP/短信或 OTP webhook。审计动作 `billing.account.pairing_code.issue`、`billing.account.pair`、`billing.account.claim`、`billing.account.device.revoke`、`billing.account.appeal.create`、`billing.account.appeal.resolve`、`billing.account.close` 均不含明文凭证或联系方式。
 

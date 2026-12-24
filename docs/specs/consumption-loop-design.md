@@ -1,0 +1,275 @@
+# 喵节点消费闭环设计规格（P0）
+
+Status: Draft — 待产品/法务口径确认后进入实施
+Date: 2026-12-24
+关联文档：`docs/specs/account-system-design.md`（Accepted，阶段 A–D 已实施）、`docs/specs/meow-billing-p1.md`、`docs/specs/meow-billing-p2-plan.md`、`docs/runbooks/billing.md`
+
+## 1. 目标与范围
+
+贡献侧、账号侧与运营侧已闭环，官网「双重身份：闲置算力贡献积分可在平台内使用」目前只做到读侧聚合。本规格定义 **P0 消费闭环** 的三项必需能力，使一个自然人可以：
+
+1. 通过自助签发的消费凭证，用标准 Clash/Mihomo 客户端经网关拨号并产生可计费流量；
+2. 把同一主体下已成熟的贡献可用积分，划转为该消费凭证的可用额度；
+3. 在 `/portal` 获取可用的连接配置并查询余额与用量，凭证可随时轮换/吊销。
+
+### 1.1 非目标（明确不做）
+
+- 不做充值、购买、订单、支付、提现、兑换现金或积分转让（与官网合规口径一致）。
+- 不对普通用户引入 OTP、密码注册或邮箱/短信登录；消费凭证密码为系统生成的高熵随机串，用户不自设密码。
+- 不做邀请返积分或多级分销；不做消费端套餐售卖。
+- 不重写账本 WAL、账本账户 ID 或身份图谱不变量。
+
+## 2. 现状事实与断点
+
+| 断点 | 代码事实 |
+|---|---|
+| **消费凭证与网关鉴权不通** | `account.rs:72` 签发 `cred_<36hex>` 不可逆标识，仅写入 `accounts.json` 与 `IdentityGraph`；网关入站用户名来自静态 `authentication: ["user:pass"]`（`meow-config/src/auth.rs:21`），`meow-iroh/src/billing.rs:42` 再对用户名做 `SHA-256` 取前 8 位生成 `cred_<8hex>`，`pool.rs:568` 用它作为账本账户 `consumer:<cred_<8hex>>`。两者格式不通，且网关不知道账号库新签发的凭证，撤销也无法生效。 |
+| **贡献积分无法变成消费额度** | `GET /api/v1/account/wallet`（`account_api.rs:763`）只把 `provider:<owner_id>` 与 `consumer:<credential_hash>` 的 `available` 求和；`ledger.rs` 没有双账户划转接口，代码里也从无给 `consumer:*` 入账的路径，其余额恒为 0。`Ledger::adjust`（`ledger.rs:946`）是单账户 admin 调整，不能替代原子划转。 |
+| **消费端无配置与用量入口** | `/portal` 只有合并流水与凭证管理，没有「获取连接配置」「用量查询」「凭证轮换/吊销」；`POST /api/v1/account/credentials` 只返回 `credential_hash/label/source`，没有可填入客户端的用户名与密码，也没有 `DELETE` 或轮换接口。 |
+
+授权同步已有现成通道：`meow-controller/src/billing.rs:243` 的 `sync_gateway_authorization` 在进程内推送可调度 edge 集合与域名黑名单，`meow-iroh/src/remote_billing.rs:1072` 由远端网关轮询 `GET /api/v1/billing/ingest/edges/authorized`。本规格扩展该通道同步消费凭证授权集，不另起一套控制面。
+
+## 3. 设计不变量
+
+继承 `account-system-design.md` 的 A1–A7，并新增：
+
+| 编号 | 不变量 |
+|---|---|
+| C1 | 账本账户 ID 不变：`provider:<owner_id>`、`consumer:<credential_hash>`；凭证标识只允许 `cred_<hex>`，且代理用户名中的凭证段必须不含 `-`（避免与 `targeting::parse_username` 的分段语法冲突）。 |
+| C2 | 消费凭证的**明文代理密码**只在签发/轮换响应中返回一次；账号库、WAL、审计、日志、Prometheus 只存/展示 `credential_hash` 与带服务端密钥的密码摘要，绝不落明文。 |
+| C3 | 划转只在**同一 `subject_id`** 内发生，且只划转源账户 `available = balance - hold - pending`；不得动用 `hold` 或 `pending` 积分。 |
+| C4 | 每笔账本变更原子落一个 WAL 帧，满足 `sum(amount) == 0`；有手续费时满足 `debit = credit + fee`，不凭空产生或销毁积分。 |
+| C5 | 划转与消费结算幂等；`reserve`/`finalize` 仍使用同一 `trace_id` 作为幂等键。 |
+| C6 | 消费凭证撤销/轮换后，进程内网关立即拒绝；远端网关最迟 1 个轮询周期收敛，且控制器 `reserve` 对凭证授权集做二次校验，杜绝超期缓存产生未授权扣费。 |
+| C7 | 消费结算命中 `same_subject` 时仍 `release_for_risk("risk:same_subject")`：消费侧冻结释放、贡献侧不记分；划转本身不绕过该检查。 |
+| C8 | 静态 `authentication:` 用户、旧 `cred_<8hex>` 账本账户与既有 WAL 全量向后兼容，无需数据迁移。 |
+
+## 4. 端到端链路
+
+```text
+[桌面 GUI 入网] ──join──> 自动建账号 + dev- 设备凭证 + provider:<owner_id>
+                                     │
+                      pair- 一次性配对码（换机/浏览器）
+                                     ▼
+[/portal] ──POST /api/v1/account/credentials──> cred_<36hex> + proxy_pass（仅展示一次）
+                                     │  risk.link(subject_id, "credential", cred_<36hex>)
+                                     │  同步消费凭证授权集（用户名→密码摘要→credential_hash）
+                                     ▼
+[/portal] ──POST /api/v1/account/transfers──> provider:<owner_id> -amount
+                                     │                  consumer:<cred_<36hex>> +amount
+                                     │                  （同一 WAL 帧，仅可用积分）
+                                     ▼
+[Clash/Mihomo] ──username=cred_<36hex>[-region-xx], password=proxy_pass──> 网关入站鉴权
+                                     │  查授权集 → 得到 credential_hash（禁止本地二次哈希）
+                                     ▼
+[residential-pool] ──reserve(trace_id, credential_hash)──> 控制器校验授权集 + 可用积分
+                                     │  拨号 → 流量 → BillingEvent(trace_id, credential_hash, edge_id, bytes)
+                                     ▼
+[finalize] ──debit = credit + fee──> consumer:<cred_<36hex>> 扣减
+                                      provider:<edge_owner> 记贡献分（或 risk:same_subject 释放）
+```
+
+## 5. P0-1：消费凭证接入网关鉴权
+
+### 5.1 凭证标识与用户名口径
+
+| 字段 | 生成与存储 | 用途 |
+|---|---|---|
+| `credential_hash` | `cred_<36 lowercase hex>`，由 `generate_consumer_credential_hash()` 生成，账号库与 `IdentityGraph` 存明文标识（它本身不可逆） | 账本账户 `consumer:<credential_hash>` 后缀、授权映射主键、审计与 Prometheus 标签 |
+| `proxy_user` | 等于 `credential_hash`（纯 hex 无 `-`），客户端可追加 targeting 后缀如 `cred_<36hex>-region-us` | 代理用户名，与既有 `targeting::parse_username` 语法兼容 |
+| `proxy_pass` | `ps_<32 lowercase hex>` 随机 256-bit，仅在签发/轮换时返回一次；账号库存 `HMAC-SHA256(billing.account.hmac_secret, proxy_pass)` | 代理密码，不落明文、不进日志 |
+
+`bound` 模式（绑定平台已签发的外部 `cred_<hex>`，见阶段 D）不生成代理密码，仅用于统一视图与自交易风控；只有 `self_issued` 凭证具备可拨号能力。
+
+### 5.2 账号库模型扩展
+
+`ConsumerCredential` 新增字段（全部 `#[serde(default)]`，旧 `accounts.json` 无回归）：
+
+```rust
+pub struct ConsumerCredential {
+    pub account_id: String,
+    pub credential_hash: String,       // cred_<36hex>
+    pub label: String,
+    pub source: String,                // "self_issued" | "bound"
+    pub created_ts_ms: u64,
+    #[serde(default)]
+    pub proxy_pass_digest: Option<String>, // HMAC-SHA256，仅 self_issued 有值
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub disabled_ts_ms: Option<u64>,
+}
+```
+
+### 5.3 授权同步通道
+
+扩展既有 ingest 授权通道，鉴权仍用 `billing.ingest_token`（独立 `AuthStore`，与 RBAC 令牌隔离）：
+
+**新端点**：`GET /api/v1/billing/ingest/consumer-credentials`
+
+```json
+{
+  "version": 17,
+  "issued_ts_ms": 1798100000000,
+  "credentials": [
+    {
+      "credential_hash": "cred_<36hex>",
+      "proxy_user": "cred_<36hex>",
+      "proxy_pass_digest": "<hmac-hex>",
+      "disabled": false
+    }
+  ]
+}
+```
+
+- 只下发密码**摘要**，不下发明文；`version` 为单调递增版本号，供网关判断是否需要重载。
+- 控制器侧扩展 `sync_gateway_authorization(...)`：签名改为接收 `AccountStore` 快照，在进程内调用 `meow_iroh::set_consumer_auth(Some(snapshot))`。所有会改变凭证集合的操作（签发、轮换、吊销、账号注销、运营强制吊销）必须**先持久化 `accounts.json` 成功，再推送授权集**，推送完成才返回 200。
+- 远端网关在 `RemoteBillingSink` 的授权刷新循环中同时拉取该端点（默认 5s，可配置），原子替换内存快照；解析失败保留上一版快照并告警，不清空全部用户。
+- **二次校验（C6）**：为 `BillingIngestState` 注入消费凭证授权快照（或 `AccountStore`），`POST /api/v1/billing/ingest/reserve` 在写账本前校验 `credential_hash` 是否处于活跃授权集；若不存在或已 `disabled`，直接返回 409 `credential_revoked`。因此远端网关即使缓存尚未收敛，也不会产生未授权的冻结或扣费。
+
+### 5.4 网关入站鉴权与计费口径
+
+- `meow-listener` 的 Mixed/HTTP/SOCKS5 入站除静态 `authentication:` / `AuthHardening` 外，增加一个可热更新的 `ConsumerAuthProvider`（`Arc<ConsumerAuthSnapshot>`），按 `(proxy_user, proxy_pass_digest)` 常量时间比对；命中后把 `credential_hash` 写入 `Metadata.in_user`（保持现有 `in_user` 载体与 `IN-USER` 规则匹配不变）。
+- `targeting` 解析：网关按 `in_user` 的前缀优先在授权映射中做最长匹配（如 `cred_<36hex>` 命中 `cred_<36hex>-region-us`），取出权威 `credential_hash`；**禁止再对用户名调用 `credential_hash()` 本地二次哈希**。仅当消费授权快照未启用时，才保留旧静态用户 `SHA-256` 前 8 位的 legacy 路径。
+- `pool.rs` 的 `quota_credential` 与 `reserve` 统一使用解析出的 `credential_hash`；`consumer:<credential_hash>` 与 `/api/v1/account/wallet` 中 `consumers[]` 完全一致。
+- 入站鉴权通过 ≠ 有积分：`reserve` 仍按 `available < hold_amount` 拒绝（`BillingError::InsufficientPoints` → 拒绝拨号），`Suspended` / `RiskRejected` 同样拒绝；`AuthHardening` 的失败限流与来源白名单继续生效。
+
+## 6. P0-2：贡献积分 → 消费额度划转
+
+### 6.1 账本分录
+
+`ledger.rs` 新增 `EntryKind::Transfer`（默认 `EntryState::Mature`）与可选的 `EntryKind::TransferFee`，以及 `Ledger::transfer`：
+
+```rust
+pub fn transfer(
+    &self,
+    from_provider: &str,   // "provider:<owner_id>"
+    to_consumer: &str,     // "consumer:<cred_<36hex>>"
+    amount: i64,
+    fee: i64,
+    event_id: &str,        // "xfer:<idempotency_key>"
+    ts_ms: u64,
+) -> Result<TransferReceipt, BillingError>
+```
+
+- 无手续费时一个 WAL 帧写两条分录：`from_provider -amount`、`to_consumer +amount`；`sum == 0`。
+- 有手续费时写三条：`from_provider -amount`、`to_consumer +(amount - fee)`、`platform +fee`；满足 `debit = credit + fee`。
+- `Transfer` 不计入 `total_earned` / `today_contributed`（现有统计只汇总 `EntryKind::Credit`），避免把内部划转误算为新增贡献。
+- 幂等：新增 `transfers: HashMap<String, TransferReceipt>`（按 `event_id` 索引，WAL 回放时重建）；重复 `event_id` 返回首次回执，不重复记账。
+
+### 6.2 校验顺序（fail-closed）
+
+1. `amount > 0`、`fee >= 0`、`amount > fee`，单次不超过 `transfer.max_per_tx`（默认 10,000 分）、当日累计不超过 `transfer.max_per_day`（默认 50,000 分）；`fee_bps` 默认 0（平台内消费不收手续费）。
+2. `from_provider` 必须等于请求账号的 `provider:<owner_id>`，`to_consumer` 的 `credential_hash` 必须属于该账号 `account_id` 且已 `risk.link` 到同一 `subject_id`、未 `disabled`。
+3. 源账户 `available = balance - hold - pending >= amount`；不足返回 409 `insufficient_points`，**不得动用 `pending` 或 `hold`**。
+4. 两个账户状态均非 `Suspended`，账本未 poisoned。
+5. 全部校验通过后原子提交一个 WAL 帧；提交失败回滚内存 `seq` 与状态，返回 5xx。
+
+### 6.3 用户接口与规则口径
+
+`POST /api/v1/account/transfers`（持 `acc-`，且已同意当前条款）：
+
+```json
+// 请求
+{ "credential_hash": "cred_<36hex>", "amount": 500, "idempotency_key": "<uuid>" }
+// 响应
+{ "transfer_id": "xfer:<uuid>", "from": "provider:<owner_id>", "to": "consumer:<cred_<36hex>>",
+  "amount": 500, "fee": 0, "provider_available": 1200, "consumer_available": 500 }
+```
+
+- **不可撤回**：划转完成即生效，不设撤回窗口；误操作只能由运营按申诉流程 `Ledger::adjust` 冲正并写审计。产品条款须写明「积分仅限平台内使用、不可转让、不可兑换现金、划转不可撤回」。
+- `GET /api/v1/account/wallet` 的合并流水中同时体现 `kind: "transfer"` 的正负双向分录（`side` 为 `provider`/`consumer`，附 `counterparty`），总额仍与账本逐条一致。
+- **自交易不计分**：划转后的消费若经同一自然人的 edge 转发，`finalize` 的 `same_subject` 仍命中并释放 hold（`risk:same_subject`），消费侧不扣实际积分、贡献侧不记分；划转动作本身是内部账户转移，不受 `same_subject` 拦截。
+
+## 7. P0-3：消费端配置签发与用量查询
+
+### 7.1 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/api/v1/account/connection?credential_hash=` | 返回平台入口 `endpoint`、`port`、`proxy_user`、`credential_hash`、`expires_in_ms`、当前 `consumer_available`；**不返回明文密码** |
+| `POST` | `/api/v1/account/credentials` | 既有接口扩展：`self_issued` 时额外一次性返回 `proxy_user` 与 `proxy_pass`（明文，仅此一次）；`bound` 时不返回密码 |
+| `POST` | `/api/v1/account/credentials/{credential_hash}/rotate` | 轮换 `proxy_pass`，旧密码立即失效并返回新明文一次；写 `billing.account.credential.rotate` 审计 |
+| `DELETE` | `/api/v1/account/credentials/{credential_hash}` | 吊销凭证：`disabled = true`，同步授权集使进程内网关立即拒绝；账本历史流水与余额保留，写 `billing.account.credential.revoke` 审计 |
+| `GET` | `/api/v1/account/usage?credential_hash=&from=&to=` | 按 UTC 日聚合消费扣减（`Capture` 的 `amount`/`billable_bytes`）、关联 edge 数与待成熟贡献分；仅返回本账号数据 |
+
+所有接口要求有效 `acc-` 会话与当前条款版本（`require_account(..., true)`），拒绝 `wlt-`/`dev-`/运营 RBAC 令牌；不支持通过 URL 查询参数传递明文密码。
+
+### 7.2 客户端配置模板
+
+`/portal`「获取连接配置」以一次性弹窗展示 `proxy_pass`（一键复制、关闭即销毁明文，与 `pair-` 一致），并给出 Clash/Mihomo 片段，入口地址由部署配置提供、不硬编码：
+
+```yaml
+proxies:
+  - name: "喵节点-消费"
+    type: http
+    server: "<platform-endpoint>"
+    port: <port>
+    username: "cred_<36hex>"          # 可追加 -region-us 等 targeting 后缀
+    password: "<proxy_pass>"          # 仅展示一次
+```
+
+文案须与官网一致：不承诺出口 IP、不承诺解锁或匿名、积分仅限平台内使用不可兑换现金。
+
+## 8. 接口清单汇总
+
+| 方法 | 路径 | 作用域 | 状态 |
+|---|---|---|---|
+| `GET` | `/api/v1/billing/ingest/consumer-credentials` | ingest token | 新增 |
+| `POST` | `/api/v1/billing/ingest/reserve` | ingest token | 扩展：活跃凭证授权集二次校验 |
+| `POST` | `/api/v1/account/transfers` | `acc-` + 条款 | 新增 |
+| `GET` | `/api/v1/account/connection` | `acc-` + 条款 | 新增 |
+| `GET` | `/api/v1/account/usage` | `acc-` + 条款 | 新增 |
+| `POST` | `/api/v1/account/credentials` | `acc-` + 条款 | 扩展：一次性返回 `proxy_user`/`proxy_pass` |
+| `POST` | `/api/v1/account/credentials/{credential_hash}/rotate` | `acc-` + 条款 | 新增 |
+| `DELETE` | `/api/v1/account/credentials/{credential_hash}` | `acc-` + 条款 | 新增 |
+| `GET` | `/api/v1/account/wallet` | `acc-` + 条款 | 扩展：划转双向分录与 `counterparty` |
+
+## 9. 安全、隐私与错误码
+
+- 明文 `proxy_pass` 仅出现在签发/轮换 HTTP 响应体；不写 `accounts.json`、WAL、审计 `diff`、日志或 Prometheus。账号库与 ingest 同步只传 `HMAC-SHA256(hmac_secret, proxy_pass)`，比对使用常量时间。
+- 运营 `/console` 只展示 `credential_hash`、`label`、`source`、启停与创建时间，不展示任何密码或摘要。
+- 账号注销时同步吊销全部消费凭证并推送授权集；审计仅记 `account_id` 与 `credential_hash`。
+
+| 错误码 | HTTP | 触发条件 |
+|---|---|---|
+| `invalid_credential_hash` | 400 | 非 `cred_<hex>` 或代理用户名凭证段含 `-` |
+| `credential_subject_conflict` | 409 | 绑定已被其他 `subject_id` 关联的凭证 |
+| `credential_revoked` | 409 | `reserve` 时凭证已吊销/禁用（含远端缓存未收敛） |
+| `insufficient_points` | 409 | 源账户 `available` 不足划转，或消费侧 `available < hold` |
+| `transfer_limit_exceeded` | 429 | 单次/每日划转限额触顶 |
+| `terms_required` | 403 | 条款版本升级后未重确认 |
+| `duplicate_transfer` | 200 | 幂等键重复，返回首次回执 |
+
+## 10. 端到端验收场景
+
+```text
+1. 设备 A 入网 join → 自动建账号与 provider:<owner_id>，产生已成熟可用积分 1000。
+2. 浏览器用 pair- 配对，接受条款 → POST /api/v1/account/credentials 得到 cred_<36hex> 与 proxy_pass（仅一次）。
+3. GET /api/v1/billing/ingest/consumer-credentials 可见该 cred_<36hex> 与密码摘要，无明文。
+4. POST /api/v1/account/transfers 划转 400 分；重复相同 idempotency_key 不重复记账；
+   尝试划转 10000 分（超过 available）返回 409 insufficient_points；pending/hold 不可划转。
+5. Clash 以 username=cred_<36hex>、password=proxy_pass 拨号，经 residential-pool 成功转发；
+   reserve 使用 consumer:<cred_<36hex>>；finalize 扣消费分，给设备 B 的 provider:<owner_B> 记贡献分。
+6. 用同一自然人名下的 edge 自连：finalize 命中 risk:same_subject，消费 hold 释放、双方不记分。
+7. DELETE /api/v1/account/credentials/{credential_hash} 后：进程内网关立即拒绝拨号；
+   远端网关携带旧缓存拨号时，控制器 reserve 返回 credential_revoked；rotate 后旧密码同样失效。
+8. /portal 统一钱包显示划转与消费双向明细、可用余额与按日用量；390px 六分区无横向溢出。
+```
+
+自动化测试清单（随实施补齐）：
+- `meow-billing`: `transfer_atomic_conservation_and_idempotency`、`transfer_rejects_pending_and_hold`、`transfer_still_blocks_self_trade`、`consumer_credential_auth_sync_and_revocation`；
+- `meow-iroh`: `gateway_uses_authorized_credential_hash_not_local_digest`；
+- `meow-controller`: ingest 授权同步端到端测试；前端静态与无头浏览器实测（签发一次性密码、划转、连接配置、吊销）。
+
+## 11. 实施顺序与开放问题
+
+**实施顺序**：P0-2 账本划转（纯 backend，无外部依赖） → P0-1 授权同步 + 入站鉴权（依赖账号库字段 + ingest 端点） → P0-3 配置/用量接口与 `/portal` 界面 → 端到端验收。
+
+**待产品/法务确认的口径**：
+1. `transfer.max_per_tx` / `transfer.max_per_day` 数值与 `fee_bps` 是否为 0（规格默认 10,000 / 50,000 / 0）。
+2. 远端网关授权同步间隔（默认 5s）与「撤销即时生效」的可接受 SLA；如需严格零延迟，需改为 WebSocket/长轮询推送，成本更高。
+3. 平台入口域名、端口与 TLS 证书（与 `docs/specs/launch-readiness-checklist.md` SEC-04 同批落地）。
+4. 条款中补充「消费额度划转不可撤回、积分仅限平台内使用」的正式表述并经法务复核。
+
+**与 P1/P2 的衔接**：P0 完成后，P1 的用户通知触达（申诉结案、条款升级、凭证吊销提醒）、用户侧对账与争议窗口、条款发布流程，以及 P2 的安装包签名与备份恢复演练即可在同一条消费链路上展开。
