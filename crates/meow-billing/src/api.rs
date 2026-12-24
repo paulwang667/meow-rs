@@ -22,10 +22,10 @@ use serde_json::{json, Value};
 
 use crate::authenticity::{
     AuthenticityError, AuthenticityPolicy, EdgeAuthenticityStore, EdgeEligibilityView,
-    EligibilityEvent, EligibilityStatus, TermsAcceptance,
+    EligibilityEvent, EligibilityStatus, IneligibilityReason, NetworkKind, TermsAcceptance,
 };
 use crate::ledger::Ledger;
-use crate::model::{BillingError, BillingEvent, EntryKind};
+use crate::model::{BillingError, BillingEvent, EntryKind, EntryState};
 use crate::onboarding::{
     complete_join, hash_invite_code, invite_audit_diff, issue_invite, revoke_invite, InviteError,
     InviteStore, JoinRequest, NewInvite, WalletScope, CURRENT_EDGE_AGREEMENT_VERSION,
@@ -2015,6 +2015,8 @@ pub fn billing_join_router(state: BillingApiState) -> Router {
         .route("/api/v1/billing/join", post(post_join))
         .route("/api/v1/billing/join/terms", get(get_join_terms))
         .route("/api/v1/billing/wallet/summary", get(get_wallet_summary))
+        .route("/api/v1/billing/wallet/edges", get(get_wallet_edges))
+        .route("/api/v1/billing/wallet/entries", get(get_wallet_entries))
         .route("/api/v1/billing/wallet/revoke", post(post_wallet_revoke))
         .with_state(state)
 }
@@ -2141,6 +2143,140 @@ async fn post_wallet_revoke(
             Err(api_err)
         }
     }
+}
+
+/// A wallet-scoped view of one edge owned by the token's owner. Operator-only
+/// fields (`accepted_by`, `revoked_by`, `revoke_reason`, manual override
+/// actor/reason) are intentionally omitted so the self-service portal cannot
+/// read back-office notes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WalletEdgeView {
+    pub edge_id: String,
+    pub active: bool,
+    pub agreement_version: String,
+    pub accepted_ts_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_ts_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eligibility: Option<WalletEligibilityView>,
+}
+
+/// Contributor-facing slice of the compliance record. `egress_ip` is already
+/// masked by the authenticity store (`/24` or `/64`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WalletEligibilityView {
+    pub status: EligibilityStatus,
+    pub reasons: Vec<IneligibilityReason>,
+    pub network_kind: NetworkKind,
+    pub asn: Option<u32>,
+    pub egress_ip: String,
+    pub updated_ts_ms: u64,
+    pub last_report_ts_ms: u64,
+}
+
+/// `GET /api/v1/billing/wallet/edges` — read-only list of edges owned by the
+/// wallet token's owner, newest active agreement first.
+async fn get_wallet_edges(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let scope = wallet_scope_from_headers(&headers, &state)
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    let mut edges: Vec<WalletEdgeView> = state
+        .ownership
+        .list()
+        .into_iter()
+        .filter(|edge| edge.owner_id == scope.owner_id)
+        .map(|edge| {
+            let eligibility =
+                state
+                    .authenticity
+                    .record(&edge.edge_id)
+                    .map(|view| WalletEligibilityView {
+                        status: view.status,
+                        reasons: view.reasons,
+                        network_kind: view.network_kind,
+                        asn: view.asn,
+                        egress_ip: view.egress_ip,
+                        updated_ts_ms: view.updated_ts_ms,
+                        last_report_ts_ms: view.last_report_ts_ms,
+                    });
+            WalletEdgeView {
+                edge_id: edge.edge_id,
+                active: edge.active,
+                agreement_version: edge.agreement_version,
+                accepted_ts_ms: edge.accepted_ts_ms,
+                revoked_ts_ms: edge.revoked_ts_ms,
+                eligibility,
+            }
+        })
+        .collect();
+    edges.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| b.accepted_ts_ms.cmp(&a.accepted_ts_ms))
+            .then_with(|| a.edge_id.cmp(&b.edge_id))
+    });
+    Ok(Json(json!({ "owner_id": scope.owner_id, "edges": edges })))
+}
+
+/// One wallet-scoped ledger row. Internal fields (`trace_id`,
+/// `credential_hash`, `rate_id`, ...) stay in the operator API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WalletEntryView {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub kind: EntryKind,
+    pub amount: i64,
+    pub state: EntryState,
+    pub edge_id: String,
+    pub billable_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mature_ts_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WalletEntriesQuery {
+    limit: Option<usize>,
+}
+
+/// `GET /api/v1/billing/wallet/entries` — recent ledger rows for the
+/// provider account of the wallet token's owner, newest first.
+async fn get_wallet_entries(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+    Query(q): Query<WalletEntriesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let scope = wallet_scope_from_headers(&headers, &state)
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    let account_id = format!("provider:{}", scope.owner_id);
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let mut all = state.ledger.entries(&account_id, None, None);
+    all.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms).then_with(|| b.seq.cmp(&a.seq)));
+    let total = all.len();
+    let entries: Vec<WalletEntryView> = all
+        .into_iter()
+        .take(limit)
+        .map(|entry| WalletEntryView {
+            seq: entry.seq,
+            ts_ms: entry.ts_ms,
+            kind: entry.kind,
+            amount: entry.amount,
+            state: entry.state,
+            edge_id: entry.edge_id,
+            billable_bytes: entry.billable_bytes,
+            reason: entry.reason,
+            mature_ts_ms: entry.mature_ts_ms,
+        })
+        .collect();
+    Ok(Json(json!({
+        "account_id": account_id,
+        "total": total,
+        "limit": limit,
+        "entries": entries,
+    })))
 }
 
 /// `POST /api/v1/billing/invites` — admin issues a one-time invite code.

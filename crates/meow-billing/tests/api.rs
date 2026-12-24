@@ -2723,6 +2723,171 @@ async fn wallet_summary_and_self_revoke_are_scoped_to_owner() {
 }
 
 #[tokio::test]
+async fn wallet_edges_and_entries_are_owner_scoped_and_redacted() {
+    let f = fixture(Arc::new(StaticAuditSource::default()));
+    let edge = "c".repeat(64);
+    let other_edge = "d".repeat(64);
+    let (status, issued, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/invites",
+        Some("admin-token"),
+        Some(json!({
+            "owner_id": "owner-portal",
+            "subject_id": "subject-portal",
+            "bootstrap": { "gateway_id": "e".repeat(64) },
+            "max_uses": 2
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let code = issued["invite_code"].as_str().unwrap();
+    let (status, joined, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/join",
+        None,
+        Some(json!({
+            "invite_code": code,
+            "endpoint_id": edge,
+            "egress_ip": "203.0.113.10",
+            "owner_consent": "self-owned",
+            "accepts_tos": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let wallet_token = joined["wallet_token"].as_str().unwrap().to_owned();
+    f.ownership
+        .bind_internal(
+            &other_edge,
+            "owner-other",
+            "residential-edge-v1",
+            "admin",
+            1,
+        )
+        .unwrap();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    f.ledger.link_edge(&edge, "owner-portal");
+    f.ledger.reserve_default("trace-portal", CRED, 10).unwrap();
+    f.ledger
+        .finalize(&meow_billing::BillingEvent {
+            trace_id: "trace-portal".into(),
+            start_ts_ms: now - 1000,
+            end_ts_ms: now,
+            credential_hash: CRED.into(),
+            edge_id: edge.clone(),
+            outcome: "established".into(),
+            bytes_out: 5 * MIB as u64,
+            bytes_in: 5 * MIB as u64,
+            billable_bytes: 10 * MIB as u64,
+        })
+        .unwrap()
+        .expect("billable settlement");
+
+    // Both new endpoints require a wallet token; operator or viewer RBAC
+    // tokens must not gain access to wallet-scoped data.
+    for path in [
+        "/api/v1/billing/wallet/edges",
+        "/api/v1/billing/wallet/entries",
+    ] {
+        for token in [None, Some("viewer-token"), Some("admin-token")] {
+            let (status, _, _) = call(&f.router, "GET", path, token, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} with {token:?}");
+        }
+    }
+
+    let (status, edges, raw_edges) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/wallet/edges",
+        Some(&wallet_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(edges["owner_id"], "owner-portal");
+    let list = edges["edges"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "only the owner's own edge is listed");
+    let only = &list[0];
+    assert_eq!(only["edge_id"], edge.as_str());
+    assert_eq!(only["active"], true);
+    assert_eq!(only["agreement_version"], "residential-edge-v1");
+    // Eligibility is masked and contains no raw egress IP.
+    assert_eq!(only["eligibility"]["egress_ip"], "203.0.113.0/24");
+    assert!(only["eligibility"]["status"].is_string());
+    // Operator-only fields never reach the wallet scope.
+    for hidden in [
+        "accepted_by",
+        "revoked_by",
+        "revoke_reason",
+        "manual_override",
+        other_edge.as_str(),
+        "203.0.113.10",
+    ] {
+        assert!(!raw_edges.contains(hidden), "leaked {hidden}");
+    }
+
+    let (status, entries, raw_entries) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/wallet/entries?limit=1",
+        Some(&wallet_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(entries["account_id"], "provider:owner-portal");
+    assert_eq!(entries["limit"], 1);
+    assert!(entries["total"].as_u64().unwrap() >= 1);
+    let rows = entries["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["kind"].is_string() && rows[0]["amount"].is_i64());
+    assert_eq!(rows[0]["edge_id"], edge.as_str());
+    for hidden in ["credential_hash", "trace_id", "rate_id", "trace-portal"] {
+        assert!(!raw_entries.contains(hidden), "leaked {hidden}");
+    }
+    // Out-of-range limits are clamped to the wallet maximum.
+    let (status, clamped, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/wallet/entries?limit=1000",
+        Some(&wallet_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(clamped["limit"], 200);
+
+    // Self-revoked edges stay visible as inactive with revoked_ts_ms.
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/wallet/revoke",
+        Some(&wallet_token),
+        Some(json!({"edge_id": edge, "reason": "portal test"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, edges, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/wallet/edges",
+        Some(&wallet_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let only = &edges["edges"][0];
+    assert_eq!(only["active"], false);
+    assert!(only["revoked_ts_ms"].as_u64().is_some());
+}
+
+#[tokio::test]
 async fn join_terms_are_public_and_report_the_current_versions() {
     let f = fixture(Arc::new(StaticAuditSource::default()));
     let (status, terms, raw) =

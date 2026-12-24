@@ -1,0 +1,2325 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>喵节点 · 贡献者门户</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b1210'/%3E%3Ccircle cx='22' cy='34' r='6' fill='%232ea56d'/%3E%3Ccircle cx='42' cy='22' r='5' fill='%2386efac'/%3E%3Ccircle cx='44' cy='44' r='5' fill='%2386efac'/%3E%3Cpath d='M27 32l11-8M27 36l12 6' stroke='%232ea56d' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+/* 喵节点 contributor portal — shared design language with
+   platform-site and the gateway console. Tokens mirror
+   crates/meow-api/static/gateway.html. No build step, no external assets. */
+
+:root {
+  color-scheme: light;
+  --bg: #f4f6f5;
+  --surface: #ffffff;
+  --surface-2: #edf2ef;
+  --surface-3: #e4ece7;
+  --ink: #141815;
+  --ink-2: #4d5751;
+  --ink-3: #737f78;
+  --line: rgba(20, 24, 21, 0.09);
+  --line-2: rgba(20, 24, 21, 0.16);
+  --accent: #0e8a54;
+  --accent-deep: #0a6a40;
+  --accent-ink: #ffffff;
+  --accent-soft: #e4f4ea;
+  --accent-line: #bfe3ce;
+  --danger-soft: #fbeeea;
+  --danger-line: #e9c2b8;
+  --danger-ink: #9c3b27;
+  --warn-soft: #fbf4e3;
+  --warn-line: #e7d5a8;
+  --warn-ink: #7a5a16;
+  --info-soft: #eaf1f8;
+  --info-line: #bfd5ea;
+  --info-ink: #2b66a0;
+  --shadow-sm: 0 1px 2px rgba(16, 40, 26, 0.06);
+  --shadow: 0 1px 2px rgba(16, 40, 26, 0.05), 0 18px 40px -22px rgba(16, 40, 26, 0.22);
+  --shadow-lg: 0 2px 4px rgba(16, 40, 26, 0.05), 0 32px 64px -28px rgba(16, 40, 26, 0.28);
+  --radius-sm: 10px;
+  --radius: 16px;
+  --radius-lg: 26px;
+  --max: 1280px;
+  --sans: "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei",
+    system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0e0c;
+  --surface: #131715;
+  --surface-2: #191e1b;
+  --surface-3: #212723;
+  --ink: #eef1ef;
+  --ink-2: #b2bbb5;
+  --ink-3: #7d8982;
+  --line: rgba(255, 255, 255, 0.08);
+  --line-2: rgba(255, 255, 255, 0.16);
+  --accent: #3cba7f;
+  --accent-deep: #2ea56d;
+  --accent-ink: #06150d;
+  --accent-soft: #11261b;
+  --accent-line: #1f4a33;
+  --danger-soft: #2a1511;
+  --danger-line: #63362c;
+  --danger-ink: #f0a794;
+  --warn-soft: #241c0d;
+  --warn-line: #5c4a20;
+  --warn-ink: #e5c67e;
+  --info-soft: #101e2b;
+  --info-line: #24425d;
+  --info-ink: #9cc9ee;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 24px 48px -24px rgba(0, 0, 0, 0.7);
+  --shadow-lg: 0 2px 4px rgba(0, 0, 0, 0.4), 0 40px 80px -32px rgba(0, 0, 0, 0.8);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: var(--sans);
+  font-size: 14.5px;
+  line-height: 1.6;
+  background: var(--bg);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+svg {
+  display: block;
+}
+
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+}
+
+.hidden {
+  display: none !important;
+}
+
+.mono {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  letter-spacing: -0.01em;
+}
+
+.muted {
+  color: var(--ink-3);
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
+a {
+  color: var(--accent-deep);
+  text-decoration: none;
+}
+
+[data-theme="dark"] a {
+  color: var(--accent);
+}
+
+a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* ── login gate ─────────────────────────────────────────────── */
+.gate {
+  position: relative;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 24px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.gate::before {
+  content: "";
+  position: absolute;
+  inset: -30% -10% auto -10%;
+  height: 90%;
+  pointer-events: none;
+  background:
+    radial-gradient(48% 52% at 78% 22%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 70%),
+    radial-gradient(40% 44% at 12% 8%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 72%);
+}
+
+[data-theme="dark"] .gate::before {
+  background:
+    radial-gradient(48% 52% at 78% 22%, color-mix(in srgb, var(--accent) 20%, transparent), transparent 70%),
+    radial-gradient(40% 44% at 12% 8%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 72%);
+}
+
+.gate-card {
+  position: relative;
+  width: 100%;
+  max-width: 440px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  padding: 34px 34px 30px;
+  box-shadow: var(--shadow-lg);
+}
+
+.gate-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 24px;
+}
+
+.gate-brand .mark {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  filter: drop-shadow(0 2px 5px rgba(10, 106, 64, 0.28));
+}
+
+.gate-brand .name {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.gate-brand .divider {
+  width: 1px;
+  height: 13px;
+  background: var(--line-2);
+}
+
+.gate-brand .tag {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.gate-card h1 {
+  font-size: 1.65rem;
+  font-weight: 720;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+  margin-bottom: 10px;
+}
+
+.gate-card p {
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--ink-2);
+  margin-bottom: 22px;
+}
+
+.gate-foot {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--ink-3);
+}
+
+.gate-foot svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--accent);
+}
+
+.gate-meta {
+  position: relative;
+  margin-top: 22px;
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+
+.gate-card label {
+  display: grid;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.form-card label {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.form-card label input,
+.form-card label select,
+.form-card label textarea {
+  margin-top: 7px;
+}
+
+.gate-card input,
+.form-card input,
+.form-card select,
+.form-card textarea,
+.search,
+.filters input,
+.filters select,
+.dialog-field input,
+.dialog-field select {
+  background: var(--surface);
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  padding: 10px 13px;
+  color: var(--ink);
+  width: 100%;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.form-card textarea {
+  min-height: 76px;
+  resize: vertical;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+[data-theme="dark"] .gate-card input,
+[data-theme="dark"] .form-card input,
+[data-theme="dark"] .form-card select,
+[data-theme="dark"] .form-card textarea,
+[data-theme="dark"] .search,
+[data-theme="dark"] .filters input,
+[data-theme="dark"] .filters select,
+[data-theme="dark"] .dialog-field input,
+[data-theme="dark"] .dialog-field select {
+  background: var(--bg);
+}
+
+.gate-card input:focus,
+.form-card input:focus,
+.form-card select:focus,
+.form-card textarea:focus,
+.search:focus,
+.filters input:focus,
+.filters select:focus,
+.dialog-field input:focus,
+.dialog-field select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+::placeholder {
+  color: var(--ink-3);
+  opacity: 0.85;
+}
+
+.form-error {
+  color: var(--danger-ink);
+  font-size: 12.5px;
+  min-height: 19px;
+  margin: 8px 0 10px;
+}
+
+/* ── chrome ─────────────────────────────────────────────────── */
+#app {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  backdrop-filter: saturate(1.4) blur(14px);
+  -webkit-backdrop-filter: saturate(1.4) blur(14px);
+  border-bottom: 1px solid var(--line);
+}
+
+.topbar-inner {
+  max-width: var(--max);
+  margin: 0 auto;
+  min-height: 64px;
+  padding: 10px 24px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-right: auto;
+  min-width: 0;
+}
+
+.brand .mark {
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  filter: drop-shadow(0 2px 5px rgba(10, 106, 64, 0.28));
+}
+
+.brand b {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.brand-divider {
+  width: 1px;
+  height: 13px;
+  background: var(--line-2);
+  flex-shrink: 0;
+}
+
+.brand-tag {
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.chip.ok::before,
+.chip.warn::before,
+.chip.danger::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.chip.ok {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-deep);
+}
+
+[data-theme="dark"] .chip.ok {
+  color: var(--accent);
+}
+
+.chip.warn {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+}
+
+.chip.danger {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+}
+
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.switch input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.switch-ui {
+  position: relative;
+  width: 34px;
+  height: 20px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--surface-3);
+  border: 1px solid var(--line-2);
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.switch-ui::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--ink-3);
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+
+.switch input:checked + .switch-ui {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+.switch input:checked + .switch-ui::after {
+  transform: translateX(14px);
+  background: var(--accent);
+}
+
+.switch input:focus-visible + .switch-ui {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: var(--shadow-sm);
+  transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease,
+    color 0.15s ease, box-shadow 0.15s ease, filter 0.15s ease;
+}
+
+.btn:hover {
+  border-color: var(--ink-3);
+  color: var(--ink);
+}
+
+.btn:active {
+  transform: translateY(1px);
+}
+
+.btn svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.btn.primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), var(--shadow-sm);
+}
+
+.btn.primary:hover {
+  background: var(--accent-deep);
+  color: var(--accent-ink);
+}
+
+[data-theme="dark"] .btn.primary:hover {
+  background: var(--accent);
+  filter: brightness(1.08);
+}
+
+.btn.ghost {
+  background: transparent;
+  border-color: var(--line-2);
+  box-shadow: none;
+  color: var(--ink-2);
+}
+
+.btn.ghost:hover {
+  background: var(--surface-2);
+  border-color: var(--line-2);
+  color: var(--ink);
+}
+
+.btn.danger {
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+  color: var(--danger-ink);
+  box-shadow: none;
+}
+
+.btn.danger:hover {
+  border-color: var(--danger-ink);
+  color: var(--danger-ink);
+  filter: none;
+}
+
+.btn.icon {
+  width: 36px;
+  padding: 0;
+}
+
+.btn.sm {
+  height: 30px;
+  padding: 0 11px;
+  font-size: 12.5px;
+}
+
+.btn.primary.sm,
+.btn.danger.sm {
+  box-shadow: none;
+}
+
+.btn.block {
+  width: 100%;
+  height: 44px;
+  font-size: 14.5px;
+}
+
+.btn.link {
+  height: auto;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  box-shadow: none;
+  color: var(--accent-deep);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+[data-theme="dark"] .btn.link {
+  color: var(--accent);
+}
+
+.btn.link:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.btn.loading .icon-refresh {
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+[data-theme="light"] .icon-sun,
+[data-theme="dark"] .icon-moon {
+  display: none;
+}
+
+.tabs {
+  max-width: var(--max);
+  margin: 0 auto;
+  padding: 0 20px 10px;
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 999px;
+  background: none;
+  color: var(--ink-2);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.tabs button:hover {
+  color: var(--ink);
+  background: var(--surface-2);
+}
+
+.tabs button.active {
+  color: var(--ink);
+  background: var(--surface-2);
+  font-weight: 650;
+}
+
+.tab-badge {
+  min-width: 18px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.tabs button.active .tab-badge {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-deep);
+}
+
+[data-theme="dark"] .tabs button.active .tab-badge {
+  color: var(--accent);
+}
+
+.tab-badge:empty {
+  display: none;
+}
+
+main {
+  flex: 1;
+  width: 100%;
+  max-width: var(--max);
+  margin: 0 auto;
+  padding: 28px 24px 44px;
+}
+
+.panel {
+  display: grid;
+  gap: 20px;
+}
+
+.panel > *,
+.grid-2 > *,
+.card,
+.stat {
+  min-width: 0;
+}
+
+.page-head {
+  display: grid;
+  gap: 6px;
+}
+
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: var(--accent-deep);
+}
+
+[data-theme="dark"] .eyebrow {
+  color: var(--accent);
+}
+
+.eyebrow::before {
+  content: "";
+  width: 14px;
+  height: 2px;
+  border-radius: 2px;
+  background: currentColor;
+}
+
+.page-title {
+  font-size: clamp(1.35rem, 2.4vw, 1.65rem);
+  font-weight: 720;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+}
+
+.page-desc {
+  max-width: 68ch;
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--ink-2);
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 20px 22px;
+  box-shadow: var(--shadow-sm);
+}
+
+.card h3 {
+  font-size: 15px;
+  font-weight: 660;
+  letter-spacing: -0.01em;
+  margin-bottom: 14px;
+}
+
+.card h4 {
+  font-size: 12px;
+  color: var(--ink-3);
+  margin: 20px 0 10px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.card-head h3 {
+  margin-bottom: 0;
+  margin-right: auto;
+}
+
+.note {
+  font-size: 13px;
+  line-height: 1.75;
+  color: var(--ink-2);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  box-shadow: none;
+}
+
+.note b {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.hint {
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--ink-3);
+  margin-top: 0;
+}
+
+.banner {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 14px 18px;
+  border-radius: var(--radius);
+  border: 1px solid var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+  font-size: 13.5px;
+  line-height: 1.65;
+}
+
+.banner.danger {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+}
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(172px, 1fr));
+  gap: 14px;
+}
+
+.stat {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 18px 20px;
+  box-shadow: var(--shadow-sm);
+}
+
+.stat .label {
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.stat .value {
+  font-family: var(--mono);
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.04em;
+  line-height: 1.15;
+  margin-top: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stat .value.accent {
+  color: var(--accent-deep);
+}
+
+[data-theme="dark"] .stat .value.accent {
+  color: var(--accent);
+}
+
+.stat .value.warn {
+  color: var(--warn-ink);
+}
+
+.stat .value.danger {
+  color: var(--danger-ink);
+}
+
+.stat .sub {
+  color: var(--ink-3);
+  font-size: 11.5px;
+  margin-top: 5px;
+}
+
+.stat.primary {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.stat.primary .value {
+  color: var(--accent-deep);
+}
+
+[data-theme="dark"] .stat.primary .value {
+  color: var(--accent);
+}
+
+.stat.primary .sub {
+  color: var(--ink-2);
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 20px;
+  align-items: start;
+}
+
+.kv {
+  display: grid;
+  grid-template-columns: 132px 1fr;
+  gap: 10px 14px;
+  font-size: 13px;
+  padding: 10px 0;
+  border-bottom: 1px dashed var(--line);
+}
+
+.kv:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.kv > span {
+  color: var(--ink-3);
+  font-size: 12.5px;
+}
+
+.kv > b {
+  font-weight: 550;
+  word-break: break-all;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.toolbar .search {
+  max-width: 340px;
+  height: 38px;
+  padding: 0 13px;
+  font-size: 13px;
+}
+
+.toolbar .grow {
+  margin-right: auto;
+}
+
+.toolbar .search.wide {
+  max-width: none;
+  flex: 1 1 360px;
+}
+
+.filters {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.filters input,
+.filters select {
+  width: auto;
+  min-width: 140px;
+  height: 38px;
+  padding: 0 12px;
+  font-size: 12.5px;
+}
+
+.filters input.grow {
+  flex: 1;
+  min-width: 190px;
+}
+
+.table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.card .table-wrap {
+  box-shadow: none;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th,
+td {
+  text-align: left;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  vertical-align: middle;
+}
+
+th {
+  color: var(--ink-3);
+  font-weight: 650;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  background: var(--surface-2);
+  position: sticky;
+  top: 0;
+}
+
+tbody tr:last-child td {
+  border-bottom: none;
+}
+
+tbody tr {
+  transition: background 0.12s ease;
+}
+
+tbody tr:hover {
+  background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+}
+
+td.actions {
+  white-space: nowrap;
+}
+
+td.actions .btn + .btn {
+  margin-left: 6px;
+}
+
+td.right,
+th.right {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.empty {
+  padding: 44px 16px;
+  text-align: center;
+  color: var(--ink-3);
+  font-size: 13px;
+}
+
+.empty.small {
+  padding: 18px 12px;
+  text-align: left;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.badge.ok {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-deep);
+}
+
+[data-theme="dark"] .badge.ok {
+  color: var(--accent);
+}
+
+.badge.warn {
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
+  color: var(--warn-ink);
+}
+
+.badge.danger {
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+  color: var(--danger-ink);
+}
+
+.badge.info {
+  background: var(--info-soft);
+  border-color: var(--info-line);
+  color: var(--info-ink);
+}
+
+.badge.neutral {
+  background: var(--surface-2);
+  border-color: var(--line-2);
+  color: var(--ink-2);
+}
+
+.badge + .badge {
+  margin-left: 4px;
+}
+
+.form-card {
+  border-color: var(--line-2);
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 14px;
+}
+
+.form-grid .full {
+  grid-column: 1 / -1;
+}
+
+.req {
+  color: var(--danger-ink);
+}
+
+.form-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 16px;
+  flex-wrap: wrap;
+}
+
+.chips {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.secret-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.secret-box code {
+  font-family: var(--mono);
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink);
+  word-break: break-all;
+  flex: 1;
+  min-width: 200px;
+}
+
+/* ── modal / toast / footer ───────────────────────────────────── */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(3, 8, 6, 0.62);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 60;
+}
+
+.modal {
+  width: 100%;
+  max-width: 450px;
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+  background: var(--surface);
+  border: 1px solid var(--line-2);
+  border-radius: 22px;
+  padding: 26px;
+  box-shadow: var(--shadow-lg);
+}
+
+.modal.wide {
+  max-width: 760px;
+}
+
+.modal h3 {
+  font-size: 17px;
+  font-weight: 680;
+  letter-spacing: -0.01em;
+  margin-bottom: 10px;
+}
+
+.modal p {
+  font-size: 13.5px;
+  color: var(--ink-2);
+  line-height: 1.7;
+  word-break: break-word;
+}
+
+.modal .table-wrap {
+  margin-top: 12px;
+  box-shadow: none;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 22px;
+  flex-wrap: wrap;
+}
+
+.dialog-fields {
+  display: grid;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.dialog-field {
+  display: grid;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.dialog-field input,
+.dialog-field select {
+  padding: 9px 12px;
+  font-size: 13px;
+}
+
+.dialog-error {
+  color: var(--danger-ink);
+  font-size: 12.5px;
+  min-height: 18px;
+  margin-top: 10px;
+}
+
+.toast {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  max-width: min(460px, calc(100vw - 44px));
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line-2);
+  color: var(--ink);
+  font-size: 13px;
+  box-shadow: var(--shadow-lg);
+  opacity: 0;
+  transform: translateY(8px);
+  pointer-events: none;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+  z-index: 80;
+}
+
+.toast.show {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.toast.ok {
+  border-color: var(--accent-line);
+}
+
+.toast.error {
+  border-color: var(--danger-line);
+  color: var(--danger-ink);
+}
+
+.site-footer {
+  width: 100%;
+  max-width: var(--max);
+  margin: 0 auto;
+  padding: 18px 24px 28px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-3);
+  font-size: 12.5px;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 760px) {
+  .topbar-inner {
+    padding: 10px 14px;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+  }
+  .brand-tag,
+  .brand-divider {
+    display: none;
+  }
+  .brand {
+    flex: 1 1 100%;
+    margin-right: 0;
+  }
+  .top-actions {
+    width: 100%;
+    justify-content: flex-start;
+    gap: 6px;
+  }
+  .top-actions .btn {
+    padding: 0 11px;
+    font-size: 12.5px;
+  }
+  .top-actions .btn.icon {
+    width: 34px;
+    padding: 0;
+  }
+  .top-actions .chip {
+    padding: 3px 8px;
+    font-size: 11.5px;
+  }
+  .tabs {
+    padding: 0 10px 8px;
+  }
+  main {
+    padding: 20px 14px 32px;
+  }
+  .site-footer {
+    padding: 16px 14px 24px;
+  }
+  .stat .value {
+    font-size: 24px;
+  }
+  .kv {
+    grid-template-columns: 108px 1fr;
+  }
+  .grid-2 {
+    grid-template-columns: 1fr;
+  }
+  .card {
+    padding: 16px;
+  }
+  .toolbar .search {
+    max-width: none;
+    flex: 1 1 200px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+</style>
+<style>
+/* portal-only additions */
+.amount-pos { color: var(--accent-deep); }
+[data-theme="dark"] .amount-pos { color: var(--accent); }
+.amount-neg { color: var(--danger-ink); }
+.row-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.cell-sub { display: block; font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
+.badges { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+.ledger-limit { width: auto; min-width: 120px; }
+.ov-guide p { font-size: 13px; line-height: 1.75; color: var(--ink-2); }
+.ov-guide p + p { margin-top: 10px; }
+</style>
+</head>
+<body>
+
+<div id="gate" class="gate hidden">
+  <form id="gate-form" class="gate-card">
+    <div class="gate-brand">
+      <svg class="mark" viewBox="0 0 64 64" aria-hidden="true">
+        <defs><linearGradient id="mg-gate-a" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1fb26b"/><stop offset="1" stop-color="#0a6a40"/></linearGradient></defs>
+        <rect width="64" height="64" rx="16" fill="url(#mg-gate-a)"/>
+        <path d="M21 32 43 19M21 32l22 13" stroke="#fff" stroke-width="4.6" stroke-linecap="round" fill="none"/>
+        <circle cx="43" cy="19" r="5.8" fill="#fff"/><circle cx="21" cy="32" r="5.8" fill="#fff"/><circle cx="43" cy="45" r="5.8" fill="#fff"/>
+      </svg>
+      <span class="name">喵节点</span>
+      <span class="divider" aria-hidden="true"></span>
+      <span class="tag">贡献者门户</span>
+    </div>
+    <h1>查看你的设备与积分</h1>
+    <p>输入设备加入时生成的钱包令牌（<span class="mono">wlt-</span> 开头），查看当前积分、贡献流水、已绑定设备与授权状态。</p>
+    <label>钱包令牌
+      <input id="gate-token" type="password" autocomplete="off" placeholder="wlt-..." spellcheck="false">
+    </label>
+    <div id="gate-error" class="form-error"></div>
+    <button type="submit" class="btn primary block">进入门户</button>
+    <div class="gate-foot">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>
+      <span>令牌只读，仅保存在当前标签页会话中，只通过 Authorization 请求头发送，不会写入 URL 或本地存储。</span>
+    </div>
+  </form>
+  <p class="gate-meta">喵节点 · 贡献者门户</p>
+</div>
+
+<div id="app" class="hidden">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="mark" viewBox="0 0 64 64" aria-hidden="true">
+          <defs><linearGradient id="mg-top-a" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1fb26b"/><stop offset="1" stop-color="#0a6a40"/></linearGradient></defs>
+          <rect width="64" height="64" rx="16" fill="url(#mg-top-a)"/>
+          <path d="M21 32 43 19M21 32l22 13" stroke="#fff" stroke-width="4.6" stroke-linecap="round" fill="none"/>
+          <circle cx="43" cy="19" r="5.8" fill="#fff"/><circle cx="21" cy="32" r="5.8" fill="#fff"/><circle cx="43" cy="45" r="5.8" fill="#fff"/>
+        </svg>
+        <b>喵节点</b>
+        <span class="brand-divider" aria-hidden="true"></span>
+        <span class="brand-tag">贡献者门户 · 我的设备与积分</span>
+      </div>
+      <div class="top-actions">
+        <span id="mode-chip" class="chip"></span>
+        <button class="btn ghost" data-action="refresh" id="btn-refresh" title="立即刷新">
+          <svg class="icon-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          刷新
+        </button>
+        <label class="switch"><input type="checkbox" id="auto-refresh" checked><span class="switch-ui" aria-hidden="true"></span>自动刷新</label>
+        <button class="btn icon ghost" id="btn-theme" data-action="theme" aria-label="切换深浅色" title="切换深浅色">
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.65 17.65l1.42 1.42M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.65 6.35l1.42-1.42"/></svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
+        <button class="btn ghost" id="btn-token" data-action="change-token">更换令牌</button>
+      </div>
+    </div>
+    <nav class="tabs" id="tabs" role="tablist" aria-label="门户分区">
+      <button role="tab" aria-selected="true" data-action="tab" data-tab="overview" class="active">概览</button>
+      <button role="tab" aria-selected="false" data-action="tab" data-tab="devices">我的设备 <span class="tab-badge" id="tb-devices"></span></button>
+      <button role="tab" aria-selected="false" data-action="tab" data-tab="ledger">积分流水</button>
+    </nav>
+  </header>
+
+  <main>
+    <section class="panel" id="panel-overview" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">概览</div>
+        <h2 class="page-title">我的贡献与积分</h2>
+        <p class="page-desc">当前积分、今日与累计贡献、已绑定设备的快照；开启自动刷新时每 15 秒拉取一次。</p>
+      </div>
+      <div id="ov-banner"></div>
+      <div class="stats" id="ov-stats"></div>
+      <div class="grid-2">
+        <div class="card" id="ov-info"></div>
+        <div class="card ov-guide" id="ov-guide"></div>
+      </div>
+      <div class="card note">
+        <b>范围说明：</b>本页只使用只读钱包令牌调用 <span class="mono">/api/v1/billing/wallet/*</span> 作用域接口，只能看到该令牌所属所有者名下的设备、积分与流水；令牌被平台撤销或邀请失效后会立即不可用。
+      </div>
+    </section>
+
+    <section class="panel hidden" id="panel-devices" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">我的设备</div>
+        <h2 class="page-title">已绑定的边缘设备</h2>
+        <p class="page-desc">这里列出令牌所属所有者名下的设备、授权状态与合规资格。撤销授权后设备会停止贡献，直到重新加入。</p>
+      </div>
+      <div class="toolbar">
+        <span id="devices-summary" class="muted"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>设备</th>
+              <th>状态</th>
+              <th>合规资格</th>
+              <th>出口地址</th>
+              <th>网络</th>
+              <th>接入时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="device-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel hidden" id="panel-ledger" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">积分流水</div>
+        <h2 class="page-title">贡献与结算流水</h2>
+        <p class="page-desc">按时间倒序展示该积分账户的最近流水；待成熟积分会在信任冻结期结束后转为可用积分。</p>
+      </div>
+      <div class="toolbar">
+        <label class="muted" for="ledger-limit">显示条数</label>
+        <select id="ledger-limit" class="search ledger-limit" aria-label="显示条数">
+          <option value="50">最近 50 条</option>
+          <option value="100">最近 100 条</option>
+          <option value="200">最近 200 条</option>
+        </select>
+        <span id="ledger-summary" class="muted"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>类型</th>
+              <th class="right">积分</th>
+              <th>状态</th>
+              <th>设备</th>
+              <th>计费流量</th>
+              <th>备注</th>
+            </tr>
+          </thead>
+          <tbody id="ledger-rows"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <span>喵节点贡献者门户 · 数据来自 /api/v1/billing/wallet/*</span>
+    <span>令牌仅保存在本标签页会话</span>
+  </footer>
+</div>
+
+<div id="modal-root"></div>
+<div id="toast" class="toast"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  var TOKEN_KEY = "meow-portal-token";
+  var THEME_KEY = "meow-portal-theme";
+  var POLL_MS = 15000;
+
+  var REASON_TEXT = {
+    "datacenter_asn": "机房 / 云网络 ASN",
+    "proxy_vpn": "代理或 VPN 网络",
+    "unclassified_network": "网络类型未识别",
+    "duplicate_egress": "出口地址重复",
+    "terms_not_accepted": "未接受使用条款",
+    "manual_hold": "人工暂停"
+  };
+
+  var NETWORK_TEXT = {
+    "residential": "家庭宽带",
+    "business": "企业网络",
+    "datacenter": "数据中心",
+    "proxy_vpn": "代理 / VPN",
+    "unknown": "未知"
+  };
+
+  var KIND_TEXT = {
+    "reservation": "预留冻结",
+    "capture": "结算扣减",
+    "release": "释放预扣",
+    "credit": "贡献收益",
+    "platform_fee": "平台服务费",
+    "reversal": "人工调整",
+    "mature": "转为可用"
+  };
+
+  var ERROR_TEXT = {
+    "unauthorized": "令牌无效或已失效",
+    "forbidden": "无权执行该操作",
+    "edge not found": "设备不存在",
+    "edge belongs to another owner": "该设备不属于当前令牌对应的账户",
+    "invalid_request": "请求参数无效"
+  };
+
+  var state = {
+    token: "",
+    loading: false,
+    billingDisabled: false,
+    tab: "overview",
+    auto: true,
+    limit: 50,
+    summary: null,
+    edges: null,
+    entries: null,
+    lastFocused: null
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  function esc(value) {
+    return String(value == null ? "" : value).replace(/[&<>"']/g, function (ch) {
+      return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch];
+    });
+  }
+
+  function storageGet(storage, key) {
+    try { return storage.getItem(key) || ""; } catch (e) { return ""; }
+  }
+  function storageSet(storage, key, value) {
+    try { storage.setItem(key, value); } catch (e) { /* private mode */ }
+  }
+  function storageRemove(storage, key) {
+    try { storage.removeItem(key); } catch (e) { /* private mode */ }
+  }
+
+  function AuthError(message) { this.name = "AuthError"; this.message = message || "unauthorized"; }
+  AuthError.prototype = Object.create(Error.prototype);
+
+  function safeArray(value) { return Array.isArray(value) ? value : []; }
+
+  function shortId(id) {
+    var s = String(id || "");
+    return s.length <= 18 ? s : s.slice(0, 10) + "\u2026" + s.slice(-6);
+  }
+
+  function fmtPoints(n) {
+    var value = Number(n);
+    if (!isFinite(value)) return "\u2014";
+    return value.toLocaleString("en-US");
+  }
+
+  function fmtSigned(n) {
+    var value = Number(n) || 0;
+    return (value > 0 ? "+" : "") + fmtPoints(value);
+  }
+
+  function fmtTime(ms) {
+    if (!ms) return "\u2014";
+    var d = new Date(Number(ms));
+    if (isNaN(d.getTime())) return "\u2014";
+    var p = function (n) { return String(n).padStart(2, "0"); };
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " +
+      p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+
+  function fmtDay(ms) {
+    if (!ms) return "\u2014";
+    var d = new Date(Number(ms));
+    if (isNaN(d.getTime())) return "\u2014";
+    var p = function (n) { return String(n).padStart(2, "0"); };
+    return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+  }
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + " B";
+    var units = ["KiB", "MiB", "GiB", "TiB"];
+    var i = -1;
+    do { n /= 1024; i += 1; } while (n >= 1024 && i < units.length - 1);
+    return n.toFixed(n >= 100 ? 0 : n >= 10 ? 1 : 2) + " " + units[i];
+  }
+
+  function errorText(code, fallbackStatus) {
+    var raw = String(code == null ? "" : code);
+    if (ERROR_TEXT[raw]) return ERROR_TEXT[raw];
+    if (/^HTTP \d+$/.test(raw)) return raw;
+    return raw || ("HTTP " + (fallbackStatus || "error"));
+  }
+
+  function badge(tone, text) {
+    return '<span class="badge ' + esc(tone || "neutral") + '">' + esc(text) + "</span>";
+  }
+
+  function statCard(label, value, tone, sub, primary) {
+    return '<div class="stat' + (primary ? " primary" : "") + '">' +
+      '<div class="label">' + esc(label) + "</div>" +
+      '<div class="value' + (tone ? " " + tone : "") + '">' + esc(value) + "</div>" +
+      (sub ? '<div class="sub">' + esc(sub) + "</div>" : "") +
+      "</div>";
+  }
+
+  function kv(label, html) {
+    return '<div class="kv"><span>' + esc(label) + "</span><b>" + html + "</b></div>";
+  }
+
+  // ── toast ─────────────────────────────────────────────────────
+  var toastTimer = null;
+  function toast(message, kind) {
+    var node = $("toast");
+    if (!node) return;
+    node.textContent = String(message || "");
+    node.className = "toast show " + (kind === "error" ? "error" : kind === "success" ? "ok" : "");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { node.className = "toast"; }, 3400);
+  }
+
+  // ── modal helpers ─────────────────────────────────────────────
+  function focusables(container) {
+    return Array.prototype.slice.call(container.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href]'
+    )).filter(function (el) { return el.offsetParent !== null || el === document.activeElement; });
+  }
+
+  function trapTab(container, e) {
+    if (e.key !== "Tab") return;
+    var list = focusables(container);
+    if (list.length === 0) return;
+    var first = list[0];
+    var last = list[list.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  var modalKeyHandler = null;
+  function onModalKey(e) {
+    if (modalKeyHandler) modalKeyHandler(e);
+  }
+
+  function closeModal() {
+    var root = $("modal-root");
+    root.innerHTML = "";
+    modalKeyHandler = null;
+    document.removeEventListener("keydown", onModalKey);
+    if (state.lastFocused && typeof state.lastFocused.focus === "function") {
+      try { state.lastFocused.focus(); } catch (e) { /* ignore */ }
+    }
+    state.lastFocused = null;
+  }
+
+  function openModal(html) {
+    var root = $("modal-root");
+    state.lastFocused = document.activeElement;
+    root.innerHTML = html;
+    return root.querySelector(".modal");
+  }
+
+  function attachModalKeys(modal, onEscape) {
+    modalKeyHandler = function (e) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onEscape();
+        return;
+      }
+      trapTab(modal, e);
+    };
+    document.addEventListener("keydown", onModalKey);
+  }
+
+  function formDialog(opts) {
+    return new Promise(function (resolve) {
+      var fields = opts.fields || [];
+      var fieldsHtml = fields.map(function (f) {
+        var control = '<input name="' + esc(f.name) + '" type="' + esc(f.type || "text") + '" value="' + esc(f.value == null ? "" : f.value) + '" placeholder="' + esc(f.placeholder || "") + '" autocomplete="off" spellcheck="false">';
+        return '<label class="dialog-field">' + esc(f.label) + (f.required ? ' <span class="req">*</span>' : "") + control + "</label>";
+      }).join("");
+      var modal = openModal(
+        '<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true" aria-label="' + esc(opts.title) + '">' +
+        "<h3>" + esc(opts.title) + "</h3>" +
+        (opts.body ? "<p>" + esc(opts.body) + "</p>" : "") +
+        '<form class="dialog-form"><div class="dialog-fields">' + fieldsHtml + "</div>" +
+        '<div class="dialog-error" data-dialog-error></div>' +
+        '<div class="modal-actions">' +
+        '<button type="button" class="btn" data-dialog="cancel">取消</button>' +
+        '<button type="submit" class="btn ' + (opts.danger ? "danger" : "primary") + '">' + esc(opts.okLabel || "确认") + "</button>" +
+        "</div></form></div></div>"
+      );
+      function done(value) {
+        closeModal();
+        resolve(value);
+      }
+      attachModalKeys(modal, function () { done(null); });
+      modal.parentNode.addEventListener("click", function (e) {
+        if (e.target === e.currentTarget) done(null);
+      });
+      modal.querySelector('[data-dialog="cancel"]').onclick = function () { done(null); };
+      modal.querySelector(".dialog-form").onsubmit = function (e) {
+        e.preventDefault();
+        var result = {};
+        var error = "";
+        fields.forEach(function (f) {
+          var el = modal.querySelector('[name="' + f.name + '"]');
+          var value = el ? String(el.value || "").trim() : "";
+          if (f.required && !value) error = error || ("请填写" + f.label);
+          result[f.name] = value;
+        });
+        if (error) {
+          modal.querySelector("[data-dialog-error]").textContent = error;
+          return;
+        }
+        done(result);
+      };
+      var firstInput = modal.querySelector("input, select");
+      try { (firstInput || modal.querySelector("button[type=submit]")).focus(); } catch (e) { /* ignore */ }
+    });
+  }
+
+  function copyText(text, okMessage) {
+    var value = String(text || "");
+    if (!value) return Promise.resolve(false);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(value).then(function () {
+        toast(okMessage || "已复制", "success");
+        return true;
+      }).catch(function () { return fallbackCopy(value, okMessage); });
+    }
+    return Promise.resolve(fallbackCopy(value, okMessage));
+  }
+
+  function fallbackCopy(value, okMessage) {
+    try {
+      var area = document.createElement("textarea");
+      area.value = value;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      var ok = document.execCommand("copy");
+      area.remove();
+      toast(ok ? (okMessage || "已复制") : "复制失败，请手动选择", ok ? "success" : "error");
+      return ok;
+    } catch (e) {
+      toast("复制失败", "error");
+      return false;
+    }
+  }
+
+  // ── api ───────────────────────────────────────────────────────
+  function api(path, opts) {
+    opts = opts || {};
+    var headers = { "Accept": "application/json" };
+    if (state.token) headers["Authorization"] = "Bearer " + state.token;
+    if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+    var init = {
+      method: opts.method || "GET",
+      headers: headers,
+      cache: "no-store",
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    };
+    return fetch(path, init).then(function (res) {
+      if (res.status === 401) throw new AuthError("unauthorized");
+      var type = (res.headers && res.headers.get && res.headers.get("content-type")) || "";
+      var parse = type.indexOf("json") >= 0
+        ? res.json().catch(function () { return null; })
+        : res.text().catch(function () { return ""; });
+      return parse.then(function (payload) {
+        if (!res.ok) {
+          var code = "";
+          if (payload && typeof payload === "object") code = payload.error || payload.message || "";
+          else if (typeof payload === "string" && payload.length < 120) code = payload.trim();
+          var err = new Error(errorText(code || ("HTTP " + res.status), res.status));
+          err.status = res.status;
+          err.code = code;
+          err.payload = payload;
+          throw err;
+        }
+        return payload;
+      });
+    });
+  }
+
+  function walletPath(suffix) {
+    return "/api/v1/billing/wallet/" + suffix;
+  }
+
+  function fetchPaths() {
+    return {
+      summary: walletPath("summary"),
+      edges: walletPath("edges"),
+      entries: walletPath("entries") + "?limit=" + encodeURIComponent(state.limit),
+    };
+  }
+
+  function refreshAll() {
+    if (state.loading) return Promise.resolve();
+    if (state.billingDisabled) {
+      renderAll();
+      return Promise.resolve();
+    }
+    state.loading = true;
+    var refreshBtn = $("btn-refresh");
+    if (refreshBtn) refreshBtn.classList.add("loading");
+    var paths = fetchPaths();
+    var jobs = Object.keys(paths).map(function (key) {
+      return api(paths[key]).then(function (payload) {
+        if (key === "summary") state.summary = payload;
+        else if (key === "edges") state.edges = payload;
+        else state.entries = payload;
+        return null;
+      }).catch(function (err) { return { key: key, err: err }; });
+    });
+    return Promise.all(jobs).then(function (results) {
+      state.loading = false;
+      if (refreshBtn) refreshBtn.classList.remove("loading");
+      for (var i = 0; i < results.length; i += 1) {
+        if (results[i] && results[i].err instanceof AuthError) { onUnauthorized(); return; }
+      }
+      var failed = results.filter(function (r) { return r && r.err; });
+      if (failed.length === results.length && failed.length > 0 && failed[0].err.status === 404) {
+        state.billingDisabled = true;
+      } else if (failed.length > 0) {
+        toast("部分数据刷新失败：" + failed[0].err.message, "error");
+      }
+      updateModeChip();
+      renderAll();
+    });
+  }
+
+  function onUnauthorized() {
+    state.loading = false;
+    state.token = "";
+    state.summary = null;
+    state.edges = null;
+    state.entries = null;
+    storageRemove(sessionStorage, TOKEN_KEY);
+    showGate("令牌无效或已失效，请重新输入。");
+  }
+
+  // ── rendering ─────────────────────────────────────────────────
+  function renderAll() {
+    renderOverview();
+    renderDevices();
+    renderLedger();
+  }
+
+  function updateModeChip() {
+    var chip = $("mode-chip");
+    if (!chip) return;
+    if (state.billingDisabled) {
+      chip.textContent = "计费未启用";
+      chip.className = "chip warn";
+      return;
+    }
+    var owner = state.summary && state.summary.owner_id;
+    chip.textContent = owner ? "只读令牌 · " + shortId(owner) : "只读令牌";
+    chip.className = "chip ok";
+  }
+
+  function renderOverview() {
+    var banner = $("ov-banner");
+    var stats = $("ov-stats");
+    var info = $("ov-info");
+    var guide = $("ov-guide");
+    if (state.billingDisabled) {
+      banner.innerHTML = '<div class="banner danger"><div><b>当前控制器未启用计费模块</b>（<span class="mono">billing.enabled=false</span> 或未配置），<span class="mono">/api/v1/billing/wallet/*</span> 路由不存在，无法读取积分与设备数据。</div></div>';
+      stats.innerHTML = "";
+      info.innerHTML = "<h3>身份与账户</h3><div class=\"muted\">计费模块未启用。</div>";
+      guide.innerHTML = "<h3>积分说明</h3><p>计费模块启用后，这里会展示积分规则与使用范围说明。</p>";
+      return;
+    }
+    var s = state.summary;
+    if (!s) {
+      banner.innerHTML = "";
+      stats.innerHTML = '<div class="stat"><div class="label">加载中\u2026</div></div>';
+      info.innerHTML = '<h3>身份与账户</h3><div class="muted">正在读取快照\u2026</div>';
+      guide.innerHTML = "<h3>积分说明</h3><p>正在读取\u2026</p>";
+      return;
+    }
+    banner.innerHTML = "";
+    stats.innerHTML =
+      statCard("可用积分", fmtPoints(s.available), "accent", "可用于平台内消费", true) +
+      statCard("冻结中", fmtPoints(s.hold), "", "进行中的预扣") +
+      statCard("待成熟", fmtPoints(s.pending), "", "信任冻结期") +
+      statCard("累计贡献", fmtPoints(s.total_earned), "", "已结算收益") +
+      statCard("今日贡献", fmtPoints(s.today_contributed), "", "UTC 结算日") +
+      statCard("流水条数", fmtPoints(s.entry_count), "", "账本条目");
+
+    var edgeList = safeArray((state.edges || {}).edges);
+    var activeEdges = edgeList.filter(function (e) { return e && e.active; });
+    var versions = [];
+    edgeList.forEach(function (e) {
+      if (e && e.agreement_version && versions.indexOf(e.agreement_version) < 0) versions.push(e.agreement_version);
+    });
+    info.innerHTML = "<h3>身份与账户</h3>" +
+      kv("贡献者标识", '<span class="mono">' + esc(s.subject_id || "\u2014") + "</span>") +
+      kv("所有者", '<span class="mono">' + esc(s.owner_id || "\u2014") + "</span>") +
+      kv("积分账户", '<span class="mono">' + esc(s.account_id || "\u2014") + "</span>") +
+      kv("绑定设备", esc(activeEdges.length + " 台生效 / 共 " + edgeList.length + " 台")) +
+      kv("协议版本", esc(versions.length ? versions.join("、") : "\u2014")) +
+      kv("当前余额", '<span class="mono">' + esc(fmtPoints(s.balance)) + "</span> 积分");
+
+    guide.innerHTML = "<h3>积分说明</h3>" +
+      "<p>积分来自你贡献的闲置网络被平台用户使用时产生的结算收益；<b>仅限平台内使用，不可转让，也不可兑换现金</b>。</p>" +
+      "<p><b>待成熟</b>指新账户或新设备的收益仍处于信任冻结期，到期后自动转为可用积分；<b>冻结中</b>是仍在进行中的预扣。</p>" +
+      "<p>出口地址只展示脱敏后的网段（IPv4 /24、IPv6 /64），用于说明合规分类结果；设备被停用或主动撤销后不再参与贡献。</p>";
+  }
+
+  function eligibilityCell(edge) {
+    var el = edge && edge.eligibility;
+    if (!el) return '<span class="muted">未评估</span>';
+    var status = el.status === "eligible" ? badge("ok", "合格") : badge("danger", "暂不合格");
+    var reasons = safeArray(el.reasons);
+    if (!reasons.length) return status;
+    var badges = reasons.map(function (r) {
+      return badge("warn", REASON_TEXT[r] || r);
+    }).join("");
+    return status + '<span class="cell-sub"><span class="badges">' + badges + "</span></span>";
+  }
+
+  function renderDevices() {
+    var summary = $("devices-summary");
+    var badgeEl = $("tb-devices");
+    var tbody = $("device-rows");
+    if (!tbody) return;
+    if (state.billingDisabled) {
+      summary.textContent = "";
+      if (badgeEl) badgeEl.textContent = "";
+      tbody.innerHTML = '<tr><td colspan="7"><div class="empty">计费模块未启用</div></td></tr>';
+      return;
+    }
+    var edges = state.edges ? safeArray(state.edges.edges) : null;
+    if (!edges) {
+      summary.textContent = "";
+      tbody.innerHTML = '<tr><td colspan="7"><div class="empty">加载中\u2026</div></td></tr>';
+      return;
+    }
+    var active = edges.filter(function (e) { return e && e.active; }).length;
+    summary.textContent = "共 " + edges.length + " 台设备 · 生效 " + active + " 台";
+    if (badgeEl) badgeEl.textContent = edges.length ? String(edges.length) : "";
+    if (!edges.length) {
+      tbody.innerHTML = '<tr><td colspan="7"><div class="empty">还没有绑定到该令牌的设备；在客户端完成加入引导后会出现在这里</div></td></tr>';
+      return;
+    }
+    tbody.innerHTML = edges.map(function (edge) {
+      var activeRow = !!edge.active;
+      var stateCell = activeRow
+        ? badge("ok", "已生效")
+        : badge("neutral", "已停用") + (edge.revoked_ts_ms ? '<span class="cell-sub">' + esc(fmtTime(edge.revoked_ts_ms)) + "</span>" : "");
+      var el = edge.eligibility;
+      var egress = el && el.egress_ip ? '<span class="mono">' + esc(el.egress_ip) + "</span>" : '<span class="muted">\u2014</span>';
+      var net = el
+        ? esc((el.asn == null ? "\u2014" : "AS" + el.asn) + " \u00b7 " + (NETWORK_TEXT[el.network_kind] || el.network_kind || "\u2014"))
+        : '<span class="muted">\u2014</span>';
+      var actions = activeRow
+        ? '<div class="row-actions"><button type="button" class="btn ghost" data-action="copy" data-copy="' + esc(edge.edge_id) + '" title="复制完整设备 ID">复制 ID</button>' +
+          '<button type="button" class="btn danger" data-action="revoke-device" data-id="' + esc(edge.edge_id) + '">撤销授权</button></div>'
+        : '<div class="row-actions"><button type="button" class="btn ghost" data-action="copy" data-copy="' + esc(edge.edge_id) + '" title="复制完整设备 ID">复制 ID</button></div>';
+      return "<tr>" +
+        '<td><span class="mono" title="' + esc(edge.edge_id) + '">' + esc(shortId(edge.edge_id)) + "</span>" +
+          '<span class="cell-sub">' + esc(edge.agreement_version || "\u2014") + "</span></td>" +
+        "<td>" + stateCell + "</td>" +
+        "<td>" + eligibilityCell(edge) + "</td>" +
+        "<td>" + egress + "</td>" +
+        "<td>" + net + "</td>" +
+        '<td class="nowrap">' + esc(fmtTime(edge.accepted_ts_ms)) + "</td>" +
+        "<td>" + actions + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  function renderLedger() {
+    var summary = $("ledger-summary");
+    var tbody = $("ledger-rows");
+    if (!tbody) return;
+    if (state.billingDisabled) {
+      summary.textContent = "";
+      tbody.innerHTML = '<tr><td colspan="7"><div class="empty">计费模块未启用</div></td></tr>';
+      return;
+    }
+    var payload = state.entries;
+    if (!payload) {
+      summary.textContent = "";
+      tbody.innerHTML = '<tr><td colspan="7"><div class="empty">加载中\u2026</div></td></tr>';
+      return;
+    }
+    var rows = safeArray(payload.entries);
+    var total = payload.total == null ? rows.length : payload.total;
+    summary.textContent = "共 " + total + " 条流水 · 展示最近 " + rows.length + " 条";
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="7"><div class="empty">还没有积分流水；设备产生可计费的贡献后会出现结算记录</div></td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows.map(function (e) {
+      var amount = Number(e.amount) || 0;
+      var amountCell = '<b class="mono ' + (amount >= 0 ? "amount-pos" : "amount-neg") + '">' + esc(fmtSigned(amount)) + "</b>";
+      var kindLabel = KIND_TEXT[e.kind] || e.kind || "\u2014";
+      var stateCell = e.state === "pending"
+        ? badge("warn", "待成熟") + (e.mature_ts_ms ? '<span class="cell-sub">' + esc(fmtDay(e.mature_ts_ms)) + " 成熟</span>" : "")
+        : badge("ok", "已生效");
+      return "<tr>" +
+        '<td class="nowrap">' + esc(fmtTime(e.ts_ms)) + "</td>" +
+        "<td>" + badge("info", kindLabel) + "</td>" +
+        '<td class="right">' + amountCell + "</td>" +
+        "<td>" + stateCell + "</td>" +
+        '<td><span class="mono" title="' + esc(e.edge_id || "") + '">' + esc(e.edge_id ? shortId(e.edge_id) : "\u2014") + "</span></td>" +
+        "<td>" + esc(e.billable_bytes ? fmtBytes(e.billable_bytes) : "\u2014") + "</td>" +
+        "<td>" + esc(e.reason || "\u2014") + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  // ── actions ───────────────────────────────────────────────────
+  function switchTab(tab) {
+    var known = ["overview", "devices", "ledger"];
+    if (known.indexOf(tab) < 0) tab = "overview";
+    state.tab = tab;
+    var buttons = document.querySelectorAll("#tabs [data-tab]");
+    for (var i = 0; i < buttons.length; i += 1) {
+      var active = buttons[i].dataset.tab === tab;
+      buttons[i].classList.toggle("active", active);
+      buttons[i].setAttribute("aria-selected", active ? "true" : "false");
+    }
+    var panels = document.querySelectorAll("main .panel");
+    for (var j = 0; j < panels.length; j += 1) {
+      panels[j].classList.toggle("hidden", panels[j].id !== "panel-" + tab);
+    }
+  }
+
+  function revokeDevice(edgeId) {
+    var edge = safeArray((state.edges || {}).edges).filter(function (e) { return e && e.edge_id === edgeId; })[0];
+    if (!edge) return Promise.resolve();
+    return formDialog({
+      title: "撤销这台设备的授权？",
+      danger: true,
+      body: "撤销设备 " + shortId(edgeId) + " 的授权后，该设备将停止贡献并退出调度，直到使用新的邀请重新加入；已经结算的积分不受影响。",
+      okLabel: "撤销授权",
+      fields: [{ name: "reason", label: "撤销原因（选填）", required: false, placeholder: "例如：设备不再使用 / 更换网络" }],
+    }).then(function (values) {
+      if (!values) return false;
+      var body = { edge_id: edgeId };
+      if (values.reason) body.reason = values.reason;
+      return api(walletPath("revoke"), { method: "POST", body: body }).then(function () {
+        toast("已撤销设备授权", "success");
+        return refreshAll().then(function () { return true; });
+      }).catch(function (err) {
+        if (err instanceof AuthError) { onUnauthorized(); return false; }
+        toast(err.message || "撤销失败", "error");
+        return false;
+      });
+    });
+  }
+
+  function handleAction(btn) {
+    var action = btn.dataset.action;
+    if (action === "tab") { switchTab(btn.dataset.tab); return Promise.resolve(); }
+    if (action === "copy") { return copyText(btn.dataset.copy || "", "已复制设备 ID"); }
+    if (action === "theme") {
+      applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
+      return Promise.resolve();
+    }
+    if (action === "refresh") { return refreshAll(); }
+    if (action === "change-token") {
+      state.token = "";
+      state.summary = null;
+      state.edges = null;
+      state.entries = null;
+      storageRemove(sessionStorage, TOKEN_KEY);
+      showGate("");
+      return Promise.resolve();
+    }
+    if (action === "revoke-device") { return revokeDevice(btn.dataset.id || ""); }
+    return Promise.resolve();
+  }
+
+  // ── theme ─────────────────────────────────────────────────────
+  function applyTheme(theme) {
+    var value = theme === "light" ? "light" : "dark";
+    document.documentElement.dataset.theme = value;
+    var btn = $("btn-theme");
+    if (btn) {
+      var next = value === "light" ? "深色" : "浅色";
+      btn.setAttribute("aria-label", "切换到" + next + "模式");
+      btn.setAttribute("title", "切换到" + next + "模式");
+    }
+    storageSet(localStorage, THEME_KEY, value);
+  }
+
+  // ── gate ──────────────────────────────────────────────────────
+  function showGate(message) {
+    $("app").classList.add("hidden");
+    $("gate").classList.remove("hidden");
+    $("gate-error").textContent = message || "";
+    $("gate-token").value = "";
+    try { $("gate-token").focus(); } catch (e) { /* ignore */ }
+  }
+
+  function hideGate() {
+    $("gate").classList.add("hidden");
+    $("app").classList.remove("hidden");
+    $("gate-error").textContent = "";
+  }
+
+  function submitGate() {
+    var value = $("gate-token").value.trim();
+    if (!value) {
+      $("gate-error").textContent = "请输入钱包令牌";
+      return;
+    }
+    if (value.indexOf("wlt-") !== 0) {
+      $("gate-error").textContent = "钱包令牌应以 wlt- 开头，可在客户端加入完成页找到";
+      return;
+    }
+    $("gate-error").textContent = "";
+    state.token = value;
+    state.billingDisabled = false;
+    api(walletPath("summary")).then(function (summary) {
+      state.summary = summary;
+      storageSet(sessionStorage, TOKEN_KEY, value);
+      hideGate();
+      updateModeChip();
+      switchTab(state.tab);
+      return refreshAll();
+    }).catch(function (err) {
+      state.token = "";
+      state.summary = null;
+      if (err instanceof AuthError) {
+        $("gate-error").textContent = "令牌不正确或已失效，请重试";
+        return;
+      }
+      if (err.status === 404) {
+        state.billingDisabled = true;
+        storageSet(sessionStorage, TOKEN_KEY, value);
+        hideGate();
+        updateModeChip();
+        renderAll();
+        return;
+      }
+      $("gate-error").textContent = "连接失败：" + err.message;
+    });
+  }
+
+  // ── bootstrap ─────────────────────────────────────────────────
+  function bootstrap() {
+    var savedTheme = storageGet(localStorage, THEME_KEY);
+    if (savedTheme !== "light" && savedTheme !== "dark") {
+      savedTheme = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    }
+    applyTheme(savedTheme);
+
+    document.addEventListener("click", function (e) {
+      var target = e.target;
+      var btn = target && target.closest ? target.closest("[data-action]") : null;
+      if (!btn) return;
+      Promise.resolve(handleAction(btn)).catch(function (err) {
+        if (err instanceof AuthError) onUnauthorized();
+        else toast(err.message || "操作失败", "error");
+      });
+    });
+
+    document.addEventListener("change", function (e) {
+      if (!e.target) return;
+      if (e.target.id === "auto-refresh") {
+        state.auto = !!e.target.checked;
+        if (state.auto) refreshAll();
+      }
+      if (e.target.id === "ledger-limit") {
+        var next = Number(e.target.value) || 50;
+        state.limit = next;
+        refreshAll();
+      }
+    });
+
+    document.addEventListener("submit", function (e) {
+      var form = e.target;
+      if (!form) return;
+      if (form.id === "gate-form") { e.preventDefault(); submitGate(); return; }
+    });
+
+    setInterval(function () {
+      if (state.auto && !document.hidden && state.token && !state.billingDisabled) refreshAll();
+    }, POLL_MS);
+
+    state.token = storageGet(sessionStorage, TOKEN_KEY);
+    renderAll();
+    if (state.token) {
+      hideGate();
+      refreshAll();
+      return;
+    }
+    // Probe the public join terms route: 404 means billing is disabled,
+    // 200 means the portal can be used once a wallet token is entered.
+    fetch("/api/v1/billing/join/terms", { cache: "no-store" }).then(function (res) {
+      if (res.status === 404) {
+        state.billingDisabled = true;
+        showGate("当前控制器未启用计费模块（/api/v1/billing/* 不可用）。");
+        return;
+      }
+      showGate("");
+    }).catch(function () {
+      showGate("");
+    });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bootstrap);
+  } else {
+    bootstrap();
+  }
+})();
+</script>
+</body>
+</html>
