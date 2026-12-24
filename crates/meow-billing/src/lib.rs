@@ -25,8 +25,8 @@ pub use account::{
     AccountState, AccountStore, AppealTicket, Contact, DeviceCredential, DeviceScope,
     MemoryAccountStore, PairingCode, RefreshSession, UserAccount, ACCESS_TOKEN_PREFIX,
     ACCOUNT_STATE_VERSION, CURRENT_PLATFORM_TERMS_VERSION, CURRENT_PRIVACY_VERSION,
-    DEVICE_TOKEN_PREFIX, MAX_ACTIVE_PAIRING_CODES, PAIRING_CODE_PREFIX, PAIRING_CODE_TTL_MS,
-    REFRESH_TOKEN_PREFIX,
+    DEVICE_TOKEN_PREFIX, MAX_ACTIVE_PAIRING_CODES, MAX_CONSUMER_CREDENTIALS, PAIRING_CODE_PREFIX,
+    PAIRING_CODE_TTL_MS, REFRESH_TOKEN_PREFIX,
 };
 pub use authenticity::{
     host_matches_blocklist, mask_ip, AuthenticityError, AuthenticityPolicy, AuthenticitySnapshot,
@@ -42,7 +42,8 @@ pub use ledger::{
 };
 pub use model::{
     Account, AccountSnapshot, AccountStatus, BillingError, BillingEvent, EntryKind, EntryState,
-    LedgerEntry, OwnerType, ReconcileDiff, Reservation, Settlement,
+    LedgerEntry, OwnerType, ReconcileDiff, Reservation, Settlement, TransferPolicy,
+    TransferReceipt,
 };
 pub use onboarding::{
     complete_join, generate_invite_code, generate_report_token, generate_wallet_token,

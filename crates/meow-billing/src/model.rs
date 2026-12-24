@@ -84,6 +84,12 @@ pub enum EntryKind {
     /// Release a pending provider credit into the spendable balance once its
     /// trust freeze expires (P2-3). Does not change the account balance.
     Mature,
+    /// Internal transfer leg between `provider:<owner>` (negative) and
+    /// `consumer:<cred>` (positive), written in one atomic WAL frame (P0-2).
+    /// Does not count as newly contributed or consumed traffic.
+    Transfer,
+    /// Optional platform fee leg of an internal transfer (`amount >= 0`).
+    TransferFee,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +157,39 @@ pub struct Settlement {
     pub rated_bytes: u64,
     pub consumer_coeff_bps: u32,
     pub provider_coeff_bps: u32,
+}
+
+/// Configurable transfer policy injected by the controller (P0-2). Per-call
+/// injection keeps the ledger free of hard-coded production limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferPolicy {
+    pub max_per_tx: i64,
+    pub max_per_day: i64,
+    pub fee_bps: u16,
+}
+
+impl TransferPolicy {
+    pub fn validate(&self) -> Result<(), BillingError> {
+        if self.max_per_tx <= 0 || self.max_per_day < self.max_per_tx || self.fee_bps >= 10_000 {
+            return Err(BillingError::Invariant("invalid transfer policy".into()));
+        }
+        Ok(())
+    }
+
+    pub fn fee_for(&self, amount: i64) -> i64 {
+        (amount as i128 * self.fee_bps as i128 / 10_000) as i64
+    }
+}
+
+/// Immutable receipt of one `provider:<owner>` → `consumer:<cred>` transfer,
+/// keyed by `event_id` for idempotency. Rebuilt from WAL entries on replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferReceipt {
+    pub transfer_id: String,
+    pub from: String,
+    pub to: String,
+    pub amount: i64,
+    pub fee: i64,
 }
 
 /// Audit-vs-ledger reconciliation report (report-only in P1).

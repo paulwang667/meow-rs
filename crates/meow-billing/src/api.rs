@@ -448,7 +448,20 @@ pub struct BillingApiState {
     pub accounts: Arc<dyn AccountStore>,
     /// HMAC key for optional contact digests (32 bytes from controller config).
     pub account_secret: [u8; 32],
+    /// P0-2: injected consumption policy (transfer limits and fee).
+    pub transfer_policy: crate::model::TransferPolicy,
+    /// P0-2: per-account consumer credential cap (from controller config).
+    pub max_consumer_credentials: usize,
+    /// P0-2: global consumption switch; `false` blocks new transfers.
+    pub consumption_enabled: bool,
 }
+
+/// Default transfer policy used when the controller does not override it.
+pub const DEFAULT_TRANSFER_POLICY: crate::model::TransferPolicy = crate::model::TransferPolicy {
+    max_per_tx: 10_000,
+    max_per_day: 50_000,
+    fee_bps: 0,
+};
 
 #[derive(Debug)]
 pub(crate) struct ApiError(pub(crate) StatusCode, pub(crate) &'static str);

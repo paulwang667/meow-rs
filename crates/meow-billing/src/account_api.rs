@@ -25,11 +25,12 @@ use crate::account::{
     validate_consumer_credential_hash, validate_contact, AccountScope, AppealTicket,
     ConsumerCredential, Contact, PairingCode, RefreshSession, ACCESS_TOKEN_PREFIX,
     ACCESS_TOKEN_TTL_MS, CURRENT_PLATFORM_TERMS_VERSION, CURRENT_PRIVACY_VERSION,
-    DEVICE_TOKEN_PREFIX, MAX_ACTIVE_PAIRING_CODES, MAX_CONSUMER_CREDENTIALS, PAIRING_CODE_PREFIX,
-    PAIRING_CODE_TTL_MS, REFRESH_TOKEN_PREFIX, REFRESH_TOKEN_TTL_MS,
+    DEVICE_TOKEN_PREFIX, MAX_ACTIVE_PAIRING_CODES, PAIRING_CODE_PREFIX, PAIRING_CODE_TTL_MS,
+    REFRESH_TOKEN_PREFIX, REFRESH_TOKEN_TTL_MS,
 };
 use crate::api::{now_ms, ApiError, BillingApiState, BillingAuditRecord};
-use crate::model::{EntryKind, EntryState};
+use crate::ledger::{consumer_account, provider_account};
+use crate::model::{BillingError, EntryKind, EntryState, LedgerEntry};
 use crate::onboarding::{hash_invite_code, WALLET_TOKEN_PREFIX};
 use crate::risk::utc_day;
 
@@ -48,6 +49,7 @@ pub fn account_router(state: BillingApiState) -> Router {
         .route("/api/v1/account/logout", post(post_logout))
         .route("/api/v1/account/me", get(get_me))
         .route("/api/v1/account/wallet", get(get_wallet))
+        .route("/api/v1/account/transfers", post(post_transfer))
         .route(
             "/api/v1/account/credentials",
             get(get_credentials).post(post_credential),
@@ -610,6 +612,24 @@ struct UnifiedEntryView {
     reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mature_ts_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    counterparty: Option<String>,
+}
+
+fn transfer_counterparty(state: &BillingApiState, entry: &LedgerEntry) -> Option<String> {
+    if entry.kind != EntryKind::Transfer {
+        return None;
+    }
+    state
+        .ledger
+        .transfer_receipt(&entry.event_id)
+        .map(|receipt| {
+            if entry.amount < 0 {
+                receipt.to
+            } else {
+                receipt.from
+            }
+        })
 }
 
 #[derive(Serialize)]
@@ -719,6 +739,7 @@ async fn get_wallet(
                 billable_bytes: entry.billable_bytes,
                 reason: entry.reason.clone(),
                 mature_ts_ms: entry.mature_ts_ms,
+                counterparty: transfer_counterparty(&state, entry),
             });
         }
         total_available = total_available.saturating_add(view.available);
@@ -758,6 +779,7 @@ async fn get_wallet(
                 billable_bytes: entry.billable_bytes,
                 reason: entry.reason.clone(),
                 mature_ts_ms: entry.mature_ts_ms,
+                counterparty: transfer_counterparty(&state, entry),
             });
         }
         total_available = total_available.saturating_add(view.available);
@@ -779,6 +801,127 @@ async fn get_wallet(
         limit,
         entries,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferRequest {
+    credential_hash: String,
+    amount: i64,
+    idempotency_key: String,
+}
+
+/// `POST /api/v1/account/transfers` — move spendable points from this
+/// account's `provider:<owner>` into one of its `consumer:<cred>` accounts.
+/// Only the same subject is allowed; no self-service reversal exists.
+async fn post_transfer(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+    Json(body): Json<TransferRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, true)?;
+    if !state.consumption_enabled {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "consumption_disabled",
+        ));
+    }
+    validate_consumer_credential_hash(body.credential_hash.trim())
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid_credential_hash"))?;
+    if body.idempotency_key.is_empty()
+        || body.idempotency_key.len() > 128
+        || !body
+            .idempotency_key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+    {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_idempotency_key"));
+    }
+    let snap = state.accounts.snapshot();
+    let account = snap
+        .find_account(&scope.account_id)
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    if !snap.consumer_credentials.iter().any(|cred| {
+        cred.account_id == scope.account_id && cred.credential_hash == body.credential_hash
+    }) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "credential_not_found"));
+    }
+    let linked = state.risk.list().iter().any(|link| {
+        link.kind == "credential"
+            && link.value == body.credential_hash
+            && link.subject_id == scope.subject_id
+    });
+    if !linked {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "credential_subject_conflict",
+        ));
+    }
+    let from = provider_account(&account.owner_id);
+    let to = consumer_account(&body.credential_hash);
+    let event_id = format!("xfer:{}", body.idempotency_key);
+    let fee = state.transfer_policy.fee_for(body.amount);
+    let is_new = state.ledger.transfer_receipt(&event_id).is_none();
+    let receipt = state
+        .ledger
+        .transfer(
+            &from,
+            &to,
+            body.amount,
+            fee,
+            &event_id,
+            now_ms(),
+            state.transfer_policy,
+        )
+        .map_err(|err| match err {
+            BillingError::TransferLimitExceeded(_) => {
+                ApiError(StatusCode::TOO_MANY_REQUESTS, "transfer_limit_exceeded")
+            }
+            BillingError::InsufficientPoints => {
+                ApiError(StatusCode::CONFLICT, "insufficient_points")
+            }
+            BillingError::Suspended(_) => ApiError(StatusCode::CONFLICT, "account_suspended"),
+            BillingError::InvalidAmount(_) => ApiError(StatusCode::BAD_REQUEST, "invalid_amount"),
+            _ => ApiError(StatusCode::INTERNAL_SERVER_ERROR, "transfer_failed"),
+        })?;
+    if receipt.from != from || receipt.to != to {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "duplicate_transfer_conflict",
+        ));
+    }
+    if is_new {
+        audit(
+            &state,
+            &account_actor(&scope),
+            "billing.account.transfer",
+            &event_id,
+            "ok",
+            Some(json!({
+                "from": from,
+                "to": to,
+                "amount": receipt.amount,
+                "fee": receipt.fee,
+            })),
+        );
+    }
+    let provider_available = state
+        .ledger
+        .account(&from)
+        .map_or(0, |(_, snap)| snap.available);
+    let consumer_available = state
+        .ledger
+        .account(&to)
+        .map_or(0, |(_, snap)| snap.available);
+    Ok(Json(json!({
+        "transfer_id": receipt.transfer_id,
+        "from": receipt.from,
+        "to": receipt.to,
+        "amount": receipt.amount,
+        "fee": receipt.fee,
+        "provider_available": provider_available,
+        "consumer_available": consumer_available,
+    })))
 }
 
 #[derive(Serialize)]
@@ -888,7 +1031,7 @@ async fn post_credential(
             .iter()
             .filter(|cred| cred.account_id == scope.account_id)
             .count()
-            >= MAX_CONSUMER_CREDENTIALS
+            >= state.max_consumer_credentials
     {
         return Err(ApiError(StatusCode::CONFLICT, "credential_limit_reached"));
     }

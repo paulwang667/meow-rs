@@ -16,7 +16,7 @@ use meow_billing::api::{
     BillingAudit, BillingAuditRecord, BillingAuth, BillingEdgeAuthenticity, BillingEdgeOwnership,
     BillingIngestAuth, BillingIngestState, BillingPricingControl, BillingPrincipal,
     BillingRiskControl, BillingRole, EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView,
-    PricingControlError, RiskControlError, StaticAuditSource,
+    PricingControlError, RiskControlError, StaticAuditSource, DEFAULT_TRANSFER_POLICY,
 };
 use meow_billing::{
     default_reserve_points, hash_contact, hash_invite_code, AccountState, AccountStore,
@@ -24,7 +24,8 @@ use meow_billing::{
     EdgeEligibilityView, EligibilityEvent, EligibilityStatus, EntryKind, IdentityGraph,
     IdentityLink, Invite, InviteBootstrap, InviteStore, Ledger, MemoryAccountStore,
     MemoryInviteStore, MemoryLedger, NetworkDirectory, NewRateCard, PairingCode, PricingSnapshot,
-    ProviderQuality, RateCard, RateTable, RiskPolicy, CURRENT_PLATFORM_TERMS_VERSION,
+    ProviderQuality, RateCard, RateTable, RiskPolicy, TransferPolicy,
+    CURRENT_PLATFORM_TERMS_VERSION, MAX_CONSUMER_CREDENTIALS,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -362,6 +363,7 @@ impl BillingEdgeAuthenticity for TestAuthenticity {
 
 struct Fixture {
     router: Router,
+    state: BillingApiState,
     accounts: Arc<MemoryAccountStore>,
     invites: Arc<MemoryInviteStore>,
     ownership: Arc<TestOwnership>,
@@ -403,6 +405,9 @@ fn fixture() -> Fixture {
         invites: Arc::clone(&invites) as Arc<dyn InviteStore>,
         accounts: Arc::clone(&accounts) as Arc<dyn AccountStore>,
         account_secret: SECRET,
+        transfer_policy: DEFAULT_TRANSFER_POLICY,
+        max_consumer_credentials: MAX_CONSUMER_CREDENTIALS,
+        consumption_enabled: true,
     };
     let ingest_state = BillingIngestState {
         ledger: Arc::clone(&ledger),
@@ -414,8 +419,9 @@ fn fixture() -> Fixture {
     Fixture {
         router: billing_router(state.clone())
             .merge(billing_join_router(state.clone()))
-            .merge(account_router(state))
+            .merge(account_router(state.clone()))
             .merge(billing_ingest_router(ingest_state)),
+        state,
         accounts,
         invites,
         ownership,
@@ -1860,4 +1866,272 @@ async fn login_sessions_list_and_single_session_revocation() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn transfer_api_requires_same_subject_and_writes_wallet_entries() {
+    let f = fixture();
+    let joined = join_fresh(&f, EDGE1, "owner-u1").await;
+    let dev = joined["device_token"].as_str().unwrap();
+    let code = mint_pair_code(&f, dev).await;
+    let (acc, _) = pair(&f, &code).await;
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&acc),
+        None,
+        Some(json!({ "label": "daily" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "issue failed: {body}");
+    let cred = body["credential_hash"].as_str().unwrap().to_owned();
+    f.ledger
+        .adjust("provider:owner-u1", 2000, "grant", 1)
+        .unwrap();
+
+    let req = json!({
+        "credential_hash": cred,
+        "amount": 500,
+        "idempotency_key": "k1",
+    });
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/transfers",
+        Some(&acc),
+        None,
+        Some(req.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "transfer failed: {body}");
+    assert_eq!(body["transfer_id"], "xfer:k1");
+    assert_eq!(body["from"], "provider:owner-u1");
+    assert_eq!(body["to"], format!("consumer:{cred}"));
+    assert_eq!(body["amount"], 500);
+    assert_eq!(body["fee"], 0);
+    assert_eq!(body["provider_available"], 1500);
+    assert_eq!(body["consumer_available"], 500);
+
+    let (status, repeat, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/transfers",
+        Some(&acc),
+        None,
+        Some(req.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(repeat["transfer_id"], "xfer:k1");
+    assert_eq!(repeat["provider_available"], 1500);
+
+    let (status, wallet, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/wallet?limit=50",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let transfer_entries: Vec<_> = wallet["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "transfer")
+        .collect();
+    assert_eq!(transfer_entries.len(), 2);
+    assert!(transfer_entries.iter().any(|e| e["side"] == "provider"
+        && e["amount"] == -500
+        && e["counterparty"] == format!("consumer:{cred}")));
+    assert!(transfer_entries.iter().any(|e| e["side"] == "consumer"
+        && e["amount"] == 500
+        && e["counterparty"] == "provider:owner-u1"));
+
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/transfers",
+        Some(&acc),
+        None,
+        Some(json!({ "credential_hash": cred, "amount": 20_000, "idempotency_key": "k2" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"], "transfer_limit_exceeded");
+
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/transfers",
+        Some(&acc),
+        None,
+        Some(json!({ "credential_hash": cred, "amount": 1600, "idempotency_key": "k3" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "insufficient_points");
+
+    // A credential belonging to another account must not be reachable.
+    let other = join_fresh(&f, EDGE2, "owner-u2").await;
+    let other_code = mint_pair_code(&f, other["device_token"].as_str().unwrap()).await;
+    let (acc2, _) = pair(&f, &other_code).await;
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&acc2),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cred2 = body["credential_hash"].as_str().unwrap();
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/transfers",
+        Some(&acc),
+        None,
+        Some(json!({ "credential_hash": cred2, "amount": 100, "idempotency_key": "k4" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "credential_not_found");
+
+    let audit = f.audit.0.lock().unwrap();
+    assert!(audit
+        .iter()
+        .any(|r| r.action == "billing.account.transfer" && r.target == "xfer:k1"));
+}
+
+#[tokio::test]
+async fn transfer_still_blocks_self_trade_points() {
+    let f = fixture();
+    let joined = join_fresh(&f, EDGE2, "owner-u2").await;
+    let code = mint_pair_code(&f, joined["device_token"].as_str().unwrap()).await;
+    let (acc, _) = pair(&f, &code).await;
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&acc),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "issue failed: {body}");
+    let cred = body["credential_hash"].as_str().unwrap().to_owned();
+    assert!(f.risk.graph.same_subject(&cred, "owner-u2", EDGE2));
+
+    f.ledger.link_edge(EDGE2, "owner-u2");
+    f.ledger
+        .adjust("provider:owner-u2", 2000, "grant", 1)
+        .unwrap();
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/transfers",
+        Some(&acc),
+        None,
+        Some(json!({ "credential_hash": cred, "amount": 500, "idempotency_key": "self-1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "transfer failed: {body}");
+
+    settle_ingest(&f, "trace-self-xfer", &cred, EDGE2, 10, 10 * 1024 * 1024).await;
+    let provider_entries = f.ledger.entries("provider:owner-u2", None, None);
+    assert!(!provider_entries.iter().any(|e| e.kind == EntryKind::Credit));
+    let consumer_entries = f.ledger.entries(&format!("consumer:{cred}"), None, None);
+    assert!(consumer_entries
+        .iter()
+        .any(|e| e.reason.as_deref() == Some("risk:same_subject")));
+}
+
+#[tokio::test]
+async fn consumption_switch_and_policy_are_configurable() {
+    let f = fixture();
+    let joined = join_fresh(&f, EDGE1, "owner-u1").await;
+    let dev = joined["device_token"].as_str().unwrap();
+    let code = mint_pair_code(&f, dev).await;
+    let (acc, _) = pair(&f, &code).await;
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&acc),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cred = body["credential_hash"].as_str().unwrap().to_owned();
+    f.ledger
+        .adjust("provider:owner-u1", 2000, "grant", 1)
+        .unwrap();
+
+    let mut disabled = f.state.clone();
+    disabled.consumption_enabled = false;
+    let (status, body, _) = call(
+        &account_router(disabled),
+        "POST",
+        "/api/v1/account/transfers",
+        Some(&acc),
+        None,
+        Some(json!({ "credential_hash": cred, "amount": 100, "idempotency_key": "off" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"], "consumption_disabled");
+
+    let mut tuned = f.state.clone();
+    tuned.transfer_policy = TransferPolicy {
+        max_per_tx: 100,
+        max_per_day: 150,
+        fee_bps: 1000,
+    };
+    let router = account_router(tuned);
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        "/api/v1/account/transfers",
+        Some(&acc),
+        None,
+        Some(json!({ "credential_hash": cred, "amount": 100, "idempotency_key": "fee-1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "tuned transfer failed: {body}");
+    assert_eq!(body["fee"], 10);
+    assert_eq!(body["consumer_available"], 90);
+
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        "/api/v1/account/transfers",
+        Some(&acc),
+        None,
+        Some(json!({ "credential_hash": cred, "amount": 60, "idempotency_key": "fee-2" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"], "transfer_limit_exceeded");
+
+    let (status, body, _) = call(
+        &router,
+        "POST",
+        "/api/v1/account/transfers",
+        Some(&acc),
+        None,
+        Some(json!({ "credential_hash": cred, "amount": 50, "idempotency_key": "fee-3" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "second tuned transfer failed: {body}"
+    );
+    assert_eq!(body["fee"], 5);
+    assert_eq!(body["consumer_available"], 135);
 }

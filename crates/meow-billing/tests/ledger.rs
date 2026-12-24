@@ -1,9 +1,12 @@
 //! P1 ledger acceptance tests: conservation, idempotency, WAL recovery,
 //! reservation lifecycle, rejection paths and reconciliation.
 
+use std::sync::Arc;
+
 use meow_billing::{
     consumer_account, provider_account, AccountStatus, BillingError, BillingEvent, EntryKind,
-    Ledger, LedgerCounters, MIB, MIN_BILLABLE_BYTES, PLATFORM_ACCOUNT, RESERVATION_TTL_MS,
+    IdentityGraph, Ledger, LedgerCounters, RiskPolicy, TransferPolicy, MIB, MIN_BILLABLE_BYTES,
+    PLATFORM_ACCOUNT, RESERVATION_TTL_MS,
 };
 use proptest::prelude::*;
 
@@ -448,6 +451,152 @@ fn reconcile_reports_missing_extra_and_bytes_mismatch() {
         diff.bytes_mismatch,
         vec![("t-mismatch".into(), 3 * MIB as u64, 2 * MIB as u64)]
     );
+}
+
+#[test]
+fn transfer_atomic_conservation_and_idempotency_and_wal_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.wal");
+    let from = provider_account(OWNER);
+    let to = consumer_account(CRED);
+    let policy = TransferPolicy {
+        max_per_tx: 10_000,
+        max_per_day: 50_000,
+        fee_bps: 0,
+    };
+    {
+        let ledger = Ledger::open(&path).unwrap();
+        ledger.adjust(&from, 1000, "grant", 1).unwrap();
+        let receipt = ledger
+            .transfer(&from, &to, 400, 0, "xfer:key-1", 10, policy)
+            .unwrap();
+        assert_eq!(receipt.amount, 400);
+        assert_eq!(receipt.fee, 0);
+        assert_eq!(
+            ledger
+                .transfer(&from, &to, 400, 0, "xfer:key-1", 10, policy)
+                .unwrap(),
+            receipt
+        );
+        assert_eq!(ledger.account(&from).unwrap().1.balance, 600);
+        assert_eq!(ledger.account(&to).unwrap().1.balance, 400);
+        let entries = ledger.event("xfer:key-1").unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.iter().map(|e| e.amount).sum::<i64>(), 0);
+        assert!(entries.iter().all(|e| e.kind == EntryKind::Transfer));
+        assert!(!entries.iter().any(|e| e.kind == EntryKind::Credit));
+
+        let fee_policy = TransferPolicy {
+            fee_bps: 1000,
+            ..policy
+        };
+        let fee_receipt = ledger
+            .transfer(&from, &to, 100, 10, "xfer:key-2", 11, fee_policy)
+            .unwrap();
+        assert_eq!(fee_receipt.fee, 10);
+        let fee_entries = ledger.event("xfer:key-2").unwrap();
+        assert_eq!(fee_entries.len(), 3);
+        assert_eq!(fee_entries.iter().map(|e| e.amount).sum::<i64>(), 0);
+        assert_eq!(ledger.account(PLATFORM_ACCOUNT).unwrap().1.balance, 10);
+    }
+
+    let reopened = Ledger::open(&path).unwrap();
+    assert_eq!(reopened.account(&from).unwrap().1.available, 500);
+    assert_eq!(reopened.account(&to).unwrap().1.available, 490);
+    assert_eq!(reopened.transfer_receipt("xfer:key-1").unwrap().amount, 400);
+    assert_eq!(reopened.transfer_receipt("xfer:key-2").unwrap().fee, 10);
+    assert_eq!(
+        reopened
+            .transfer(&from, &to, 400, 0, "xfer:key-1", 20, policy)
+            .unwrap()
+            .amount,
+        400
+    );
+    assert_eq!(reopened.account(&from).unwrap().1.available, 500);
+}
+
+#[test]
+fn transfer_rejects_pending_until_maturity() {
+    let policy = TransferPolicy {
+        max_per_tx: 10_000,
+        max_per_day: 50_000,
+        fee_bps: 0,
+    };
+    let from = provider_account(OWNER);
+    let to = consumer_account("cred_99999999");
+    let risk = RiskPolicy {
+        trust_freeze_ms: 60_000,
+        ..RiskPolicy::default()
+    };
+    let ledger = Ledger::with_store_and_risk(
+        Box::new(meow_billing::MemoryLedger::default()),
+        risk,
+        Arc::new(IdentityGraph::new()),
+    )
+    .unwrap();
+    ledger.link_edge(EDGE, OWNER);
+    ledger
+        .adjust(&consumer_account(CRED), 20_000, "grant", 1)
+        .unwrap();
+    ledger.reserve("t1", CRED, 1000, 2).unwrap();
+    ledger
+        .finalize(&event("t1", CRED, EDGE, "established", 10 * MIB as u64))
+        .unwrap();
+    let earned = ledger.account(&from).unwrap().1.balance;
+    assert!(earned > 0);
+    assert_eq!(ledger.account(&from).unwrap().1.pending, earned);
+    assert_eq!(ledger.account(&from).unwrap().1.available, 0);
+    assert!(matches!(
+        ledger.transfer(&from, &to, 100, 0, "xfer:pending", 3, policy),
+        Err(BillingError::InsufficientPoints)
+    ));
+    ledger.mature_pending(200 + 60_000).unwrap();
+    assert_eq!(ledger.account(&from).unwrap().1.available, earned);
+    ledger
+        .transfer(&from, &to, 50, 0, "xfer:available", 12, policy)
+        .unwrap();
+    assert_eq!(ledger.account(&from).unwrap().1.available, earned - 50);
+    assert_eq!(ledger.account(&to).unwrap().1.available, 50);
+}
+
+#[test]
+fn transfer_enforces_limits_and_suspended_accounts() {
+    let from = provider_account(OWNER);
+    let to = consumer_account("cred_99999999");
+    let policy = TransferPolicy {
+        max_per_tx: 100,
+        max_per_day: 150,
+        fee_bps: 1000,
+    };
+    let ledger = Ledger::with_store(Box::new(meow_billing::MemoryLedger::default())).unwrap();
+    ledger.adjust(&from, 1000, "grant", 1).unwrap();
+    assert!(matches!(
+        ledger.transfer(&from, &to, 101, 10, "xfer:too-big", 2, policy),
+        Err(BillingError::TransferLimitExceeded(_))
+    ));
+    ledger
+        .transfer(&from, &to, 100, 10, "xfer:first", 2, policy)
+        .unwrap();
+    assert!(matches!(
+        ledger.transfer(&from, &to, 60, 6, "xfer:daily", 3, policy),
+        Err(BillingError::TransferLimitExceeded(_))
+    ));
+    ledger
+        .transfer(&from, &to, 50, 5, "xfer:second", 3, policy)
+        .unwrap();
+    assert_eq!(ledger.account(PLATFORM_ACCOUNT).unwrap().1.balance, 15);
+    assert_eq!(ledger.account(&to).unwrap().1.balance, 135);
+    ledger.set_account_status(&to, AccountStatus::Suspended);
+    assert!(matches!(
+        ledger.transfer(&from, &to, 10, 1, "xfer:suspended-to", 4, policy),
+        Err(BillingError::Suspended(_))
+    ));
+    ledger.set_account_status(&to, AccountStatus::Active);
+    ledger.set_account_status(&from, AccountStatus::Suspended);
+    assert!(matches!(
+        ledger.transfer(&from, &to, 10, 1, "xfer:suspended-from", 4, policy),
+        Err(BillingError::Suspended(_))
+    ));
 }
 
 proptest! {

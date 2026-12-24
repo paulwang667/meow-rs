@@ -12,13 +12,14 @@ use meow_billing::api::{
     BillingEdgeOwnership, BillingIngestAuth, BillingIngestState, BillingPricingControl,
     BillingPrincipal, BillingRiskControl, BillingRole, BillingRuntimeMetrics, EdgeOwnerError,
     EdgeOwnershipChange, EdgeOwnershipView, PricingControlError, RiskControlError,
-    StaticAuditSource,
+    StaticAuditSource, DEFAULT_TRANSFER_POLICY,
 };
 use meow_billing::{
     consumer_account, provider_account, AccountStatus, AuthenticityPolicy, EdgeAuthenticityStore,
     IdentityError, IdentityGraph, IdentityLink, InviteStore, Ledger, MemoryAccountStore,
     MemoryInviteStore, MemoryLedger, NetworkDirectory, NetworkEntry, NetworkKind, NewRateCard,
-    PricingSnapshot, ProviderQuality, RateCard, RateTable, RiskPolicy, MIB,
+    PricingSnapshot, ProviderQuality, RateCard, RateTable, RiskPolicy, MAX_CONSUMER_CREDENTIALS,
+    MIB,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -400,6 +401,9 @@ fn fixture_with(
         invites: Arc::clone(&invites) as Arc<dyn InviteStore>,
         accounts: Arc::new(MemoryAccountStore::new()),
         account_secret: [0x11; 32],
+        transfer_policy: DEFAULT_TRANSFER_POLICY,
+        max_consumer_credentials: MAX_CONSUMER_CREDENTIALS,
+        consumption_enabled: true,
     };
     Fixture {
         router: billing_router(state.clone()).merge(billing_join_router(state)),
@@ -1301,6 +1305,9 @@ async fn ingest_risk_rejections_are_429_and_pending_credit_is_visible() {
         invites: Arc::new(MemoryInviteStore::new()),
         accounts: Arc::new(MemoryAccountStore::new()),
         account_secret: [0x11; 32],
+        transfer_policy: DEFAULT_TRANSFER_POLICY,
+        max_consumer_credentials: MAX_CONSUMER_CREDENTIALS,
+        consumption_enabled: true,
     };
     let ingest = billing_ingest_router(BillingIngestState {
         ledger: Arc::clone(&ledger),
@@ -2309,6 +2316,9 @@ async fn prometheus_exposes_maturity_and_ingest_failure_metrics() {
         invites: Arc::new(MemoryInviteStore::new()),
         accounts: Arc::new(MemoryAccountStore::new()),
         account_secret: [0x11; 32],
+        transfer_policy: DEFAULT_TRANSFER_POLICY,
+        max_consumer_credentials: MAX_CONSUMER_CREDENTIALS,
+        consumption_enabled: true,
     };
     let api = billing_router(state);
     let (status, _, text) = call(

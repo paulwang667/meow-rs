@@ -57,6 +57,8 @@ pub enum BillingError {
     Unavailable,
     #[error("risk control rejected: {0}")]
     RiskRejected(String),
+    #[error("transfer limit exceeded: {0}")]
+    TransferLimitExceeded(String),
 }
 
 /// Sink injected into the gateway data plane for pre-dial authorization and

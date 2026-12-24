@@ -19,7 +19,8 @@ use parking_lot::Mutex;
 
 use crate::model::{
     Account, AccountSnapshot, AccountStatus, BillingError, BillingEvent, EntryKind, EntryState,
-    LedgerEntry, OwnerType, ReconcileDiff, Reservation, Settlement,
+    LedgerEntry, OwnerType, ReconcileDiff, Reservation, Settlement, TransferPolicy,
+    TransferReceipt,
 };
 use crate::pricing::{default_reserve_points, is_billable, RATE_ID, RESERVATION_TTL_MS};
 use crate::rates::{PriceQuote, RateTable, BPS_SCALE};
@@ -131,6 +132,10 @@ struct State {
     daily_edge_credit: HashMap<(u64, String), i64>,
     /// `(utc_day, consumer_account) -> cumulative reservation holds`.
     daily_account_reserve: HashMap<(u64, String), i64>,
+    /// `(utc_day, provider_account) -> cumulative transfer debits` (P0-2).
+    daily_transfer: HashMap<(u64, String), i64>,
+    /// `event_id -> transfer receipt` for idempotent internal transfers (P0-2).
+    transfers: HashMap<String, TransferReceipt>,
     /// `(consumer_entity, provider_entity) -> settlement timestamps` for
     /// high-frequency and circular-flow detection.
     settled_flows: HashMap<(String, String), Vec<u64>>,
@@ -238,6 +243,8 @@ impl Ledger {
             pending_lots: BTreeMap::new(),
             daily_edge_credit: HashMap::new(),
             daily_account_reserve: HashMap::new(),
+            daily_transfer: HashMap::new(),
+            transfers: HashMap::new(),
             settled_flows: HashMap::new(),
             risk_rejected: 0,
             compliance_rejected: 0,
@@ -251,6 +258,7 @@ impl Ledger {
         for entry in &entries {
             apply_entry(&mut state, entry);
         }
+        rebuild_transfers(&mut state);
         state.seq = entries.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
         state.counters.seq = state.seq;
         state.counters.entries = entries.len() as u64;
@@ -990,6 +998,141 @@ impl Ledger {
         Ok(())
     }
 
+    /// Atomically move spendable points from `provider:<owner>` to
+    /// `consumer:<cred>` in one WAL frame (P0-2, spec §6).
+    ///
+    /// `event_id` must be `xfer:<idempotency_key>`; repeating it returns the
+    /// first receipt without writing a second batch. Only `available`
+    /// (`balance - hold - pending`) is debited; `hold` and `pending` are never
+    /// touched. With a fee, three legs are written so that
+    /// `debit = credit + fee` holds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transfer(
+        &self,
+        from_provider: &str,
+        to_consumer: &str,
+        amount: i64,
+        fee: i64,
+        event_id: &str,
+        ts_ms: u64,
+        policy: TransferPolicy,
+    ) -> Result<TransferReceipt, BillingError> {
+        policy.validate()?;
+        if amount <= 0 || fee < 0 || amount <= fee {
+            return Err(BillingError::InvalidAmount(
+                "transfer requires amount > fee >= 0".into(),
+            ));
+        }
+        if !event_id.starts_with("xfer:") {
+            return Err(BillingError::InvalidAmount(
+                "transfer event_id must start with xfer:".into(),
+            ));
+        }
+        if amount > policy.max_per_tx {
+            return Err(BillingError::TransferLimitExceeded("max_per_tx".into()));
+        }
+        let mut state = self.state.lock();
+        self.ensure_writable()?;
+        if let Some(receipt) = state.transfers.get(event_id) {
+            return Ok(receipt.clone());
+        }
+        let Some((from_account, from_snap)) = state
+            .accounts
+            .get(from_provider)
+            .map(|a| (a.clone(), state.snapshots.get(from_provider).copied()))
+        else {
+            return Err(BillingError::InsufficientPoints);
+        };
+        if from_account.status == AccountStatus::Suspended {
+            return Err(BillingError::Suspended(from_provider.to_owned()));
+        }
+        if state
+            .accounts
+            .get(to_consumer)
+            .is_some_and(|a| a.status == AccountStatus::Suspended)
+        {
+            return Err(BillingError::Suspended(to_consumer.to_owned()));
+        }
+        if from_snap.is_none_or(|s| s.available < amount) {
+            return Err(BillingError::InsufficientPoints);
+        }
+        let day = utc_day(ts_ms);
+        let used = state
+            .daily_transfer
+            .get(&(day, from_provider.to_owned()))
+            .copied()
+            .unwrap_or(0);
+        if used.saturating_add(amount) > policy.max_per_day {
+            return Err(BillingError::TransferLimitExceeded("max_per_day".into()));
+        }
+
+        let start_seq = state.seq;
+        let mut entries = Vec::with_capacity(3);
+        entries.push(make_entry(
+            &mut state,
+            event_id,
+            from_provider,
+            EntryKind::Transfer,
+            -amount,
+            ts_ms,
+            "",
+            "",
+            0,
+            Some("transfer".into()),
+        ));
+        entries.push(make_entry(
+            &mut state,
+            event_id,
+            to_consumer,
+            EntryKind::Transfer,
+            amount - fee,
+            ts_ms,
+            "",
+            "",
+            0,
+            Some("transfer".into()),
+        ));
+        if fee > 0 {
+            entries.push(make_entry(
+                &mut state,
+                event_id,
+                PLATFORM_ACCOUNT,
+                EntryKind::TransferFee,
+                fee,
+                ts_ms,
+                "",
+                "",
+                0,
+                Some("transfer_fee".into()),
+            ));
+        }
+        let waiter = match self.submit(&entries) {
+            Ok(waiter) => waiter,
+            Err(e) => {
+                state.seq = start_seq;
+                return Err(e);
+            }
+        };
+        for entry in &entries {
+            apply_entry(&mut state, entry);
+        }
+        let receipt = TransferReceipt {
+            transfer_id: event_id.to_owned(),
+            from: from_provider.to_owned(),
+            to: to_consumer.to_owned(),
+            amount,
+            fee,
+        };
+        state.transfers.insert(event_id.to_owned(), receipt.clone());
+        drop(state);
+        Self::await_commit(&waiter)?;
+        Ok(receipt)
+    }
+
+    pub fn transfer_receipt(&self, event_id: &str) -> Option<TransferReceipt> {
+        self.state.lock().transfers.get(event_id).cloned()
+    }
+
     pub fn account(&self, account_id: &str) -> Option<(Account, AccountSnapshot)> {
         let state = self.state.lock();
         Some((
@@ -1513,7 +1656,7 @@ fn apply_entry(state: &mut State, entry: &LedgerEntry) {
                     .push(entry.ts_ms);
             }
         }
-        EntryKind::PlatformFee => {
+        EntryKind::PlatformFee | EntryKind::TransferFee => {
             snap.balance = snap.balance.saturating_add(entry.amount);
             state.counters.total_fees = state.counters.total_fees.saturating_add(entry.amount);
         }
@@ -1570,6 +1713,15 @@ fn apply_entry(state: &mut State, entry: &LedgerEntry) {
             state.matured_lots = state.matured_lots.saturating_add(1);
             state.matured_points = state.matured_points.saturating_add(entry.amount.max(0));
         }
+        EntryKind::Transfer => {
+            snap.balance = snap.balance.saturating_add(entry.amount);
+            if entry.amount < 0 {
+                let day = utc_day(entry.ts_ms);
+                let account = entry.account_id.clone();
+                let used = state.daily_transfer.entry((day, account)).or_default();
+                *used = used.saturating_add(entry.amount.unsigned_abs() as i64);
+            }
+        }
     }
     snap.available = snap.balance - snap.hold - snap.pending;
     state.entries.push(entry.clone());
@@ -1578,6 +1730,48 @@ fn apply_entry(state: &mut State, entry: &LedgerEntry) {
             .counters
             .total_debits
             .saturating_add(entry.amount.unsigned_abs() as i64);
+    }
+}
+
+/// Rebuild the idempotent transfer receipt index from replayed WAL entries.
+fn rebuild_transfers(state: &mut State) {
+    let mut groups: BTreeMap<&str, Vec<&LedgerEntry>> = BTreeMap::new();
+    for entry in &state.entries {
+        if matches!(entry.kind, EntryKind::Transfer | EntryKind::TransferFee) {
+            groups
+                .entry(entry.event_id.as_str())
+                .or_default()
+                .push(entry);
+        }
+    }
+    for (event_id, group) in groups {
+        let Some(from) = group
+            .iter()
+            .find(|e| e.kind == EntryKind::Transfer && e.amount < 0)
+        else {
+            continue;
+        };
+        let Some(to) = group
+            .iter()
+            .find(|e| e.kind == EntryKind::Transfer && e.amount > 0)
+        else {
+            continue;
+        };
+        let fee = group
+            .iter()
+            .filter(|e| e.kind == EntryKind::TransferFee)
+            .map(|e| e.amount)
+            .sum();
+        state.transfers.insert(
+            event_id.to_owned(),
+            TransferReceipt {
+                transfer_id: event_id.to_owned(),
+                from: from.account_id.clone(),
+                to: to.account_id.clone(),
+                amount: from.amount.unsigned_abs() as i64,
+                fee,
+            },
+        );
     }
 }
 
@@ -1737,5 +1931,34 @@ mod tests {
             let _ = open_count(&ledger, &consumer_a);
             let _ = open_count(&ledger, &consumer_b);
         }
+    }
+
+    #[test]
+    fn transfer_does_not_consume_source_hold() {
+        let ledger = Ledger::with_store(Box::new(MemoryLedger::default())).unwrap();
+        let from = provider_account(OWNER);
+        let to = consumer_account(CRED);
+        ledger.adjust(&from, 1000, "grant", 1).unwrap();
+        {
+            let mut state = ledger.state.lock();
+            let snap = state.snapshots.get_mut(&from).unwrap();
+            snap.hold = 600;
+            snap.available = 400;
+        }
+        let policy = TransferPolicy {
+            max_per_tx: 10_000,
+            max_per_day: 50_000,
+            fee_bps: 0,
+        };
+        assert!(matches!(
+            ledger.transfer(&from, &to, 500, 0, "xfer:hold", 2, policy),
+            Err(BillingError::InsufficientPoints)
+        ));
+        ledger
+            .transfer(&from, &to, 400, 0, "xfer:ok", 3, policy)
+            .unwrap();
+        let snap = ledger.account(&from).unwrap().1;
+        assert_eq!(snap.hold, 600);
+        assert_eq!(snap.available, 0);
     }
 }

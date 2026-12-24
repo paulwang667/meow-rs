@@ -185,7 +185,11 @@ pub fn build_daily_report(day: u64, entries: &[LedgerEntry]) -> DailyReport {
                 matured_points = matured_points.saturating_add(entry.amount.max(0));
                 matured_lots = matured_lots.saturating_add(1);
             }
-            EntryKind::Reservation | EntryKind::Release | EntryKind::Reversal => {}
+            EntryKind::Reservation
+            | EntryKind::Release
+            | EntryKind::Reversal
+            | EntryKind::Transfer
+            | EntryKind::TransferFee => {}
         }
     }
 
