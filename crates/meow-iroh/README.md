@@ -316,7 +316,7 @@ starting `meow` (with the `iroh` feature):
 | `MEOW_BILLING_ENDPOINT` | controller base URL (`https://cp.example.com:9091`); unset disables the sink |
 | `MEOW_BILLING_TOKEN` / `MEOW_BILLING_TOKEN_FILE` | dedicated ingest token (file trailing newline trimmed; keep it 0600) |
 | `MEOW_BILLING_CA_CERT` | PEM CA bundle used to verify the controller certificate |
-| `MEOW_BILLING_SPOOL` | durable spool file, default `billing-spool.json` |
+| `MEOW_BILLING_SPOOL` | durable spool log (JSON Lines), default `billing-spool.json` |
 | `MEOW_BILLING_TIMEOUT_MS` | per-request HTTP timeout, default `2000` |
 | `MEOW_BILLING_RETRY_INTERVAL_SECS` | spool replay interval, default `5` |
 | `MEOW_BILLING_WORKERS` | parallel settlement delivery workers, default `4` |
@@ -327,7 +327,13 @@ starting `meow` (with the `iroh` feature):
 delivers them in parallel, spools transient failures and replays at-least-once
 (`trace_id` keeps settlement idempotent), while `reserve` stays synchronous on
 its own priority worker and defaults to the P1 fail-open degradation unless
-`MEOW_BILLING_FAIL_CLOSED` is set. Covered by `tests/remote_billing.rs`.
+`MEOW_BILLING_FAIL_CLOSED` is set. The spool is an append-only JSON Lines log
+(0600 in a 0700 directory): each spooled operation is one append + fsync, acks
+are appended in batches, and the log is compacted when dead records outnumber
+live ones or the backlog drains, so steady-state spool I/O is O(1) per
+operation regardless of backlog size. On startup a torn trailing record is
+truncated, a legacy JSON-array spool is migrated in place, and an unreadable
+file is moved aside as `.corrupt`. Covered by `tests/remote_billing.rs`.
 
 **Edge authorization (P2-2).** At startup and every
 `MEOW_BILLING_RETRY_INTERVAL_SECS` tick the maintenance worker polls

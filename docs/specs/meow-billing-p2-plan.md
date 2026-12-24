@@ -31,7 +31,7 @@ P2 要解决的是「把单机可信账本升级为可多实例运营的站内�
 - 方案：
   - `meow-billing::api` 新增独立 ingest 路由：`POST /api/v1/billing/ingest/{reserve,finalize,release}`，用独立 `BillingIngestAuth`（专用 Bearer token，与 SEC-03 RBAC 分开；未配置 token 不挂载，fail-closed）。
   - controller `billing.ingest_token`（`SecretRef` env/file）启用 ingest，并在 `BillingRuntime` 合并路由。
-  - `meow-iroh` 新增 `RemoteBillingSink`：独立 OS 线程持有 `reqwest::blocking` 客户端（避开 tokio 上下文限制），同步 `reserve` 返回授权结果；`finalize`/`release` 在 2xx 或幂等重复时直接成功，网络/5xx 时持久化到本地 spool 文件（0600，原子重写 + fsync）后成功返回，后台按间隔重放，直到 controller 恢复；spool 上限溢出返回 `Unavailable` 触发告警与降级。
+  - `meow-iroh` 新增 `RemoteBillingSink`：独立 OS 线程持有 `reqwest::blocking` 客户端（避开 tokio 上下文限制），同步 `reserve` 返回授权结果；`finalize`/`release` 在 2xx 或幂等重复时直接成功，网络/5xx 时追加到本地 spool 日志（0600，单条 append + fsync）后成功返回，后台按间隔重放，直到 controller 恢复；spool 上限溢出返回 `Unavailable` 触发告警与降级。
   - `BillingSink` 增加默认 `fail_closed() -> bool`；`pool.rs` 在预扣返回非拒绝类错误且 `fail_closed` 时拒绝拨号，否则保持 P1 降级。
   - gateway 进程（`meow` 内核）启动时按 `MEOW_BILLING_*` 环境变量自动装配 `ChannelBillingSink(RemoteBillingSink)`。
 - 验收：
@@ -41,8 +41,8 @@ P2 要解决的是「把单机可信账本升级为可多实例运营的站内�
   - 无/错 ingest token 返回 401；未配置 `ingest_token` 时路由不存在。
 - 落地记录：
   - ingest token 由 controller 独立 `AuthStore` 承载（常量时间校验），与 SEC-03 RBAC token 完全不相交；`billing.ingest_token` 仅接受 `SecretRef`，为空在校验阶段拒绝。
-  - `RemoteBillingSink` 的 HTTP 客户端构建/释放在独立 OS 线程内完成，规避 `reqwest::blocking` 在 Tokio 上下文中的运行时限制；spool 为单个 JSON 文件原子重写，目录 0700、文件 0600，损坏时移为 `.corrupt` 后重新开始。
-  - 对账/告警：进入离线时发一次 `BillingUnavailable` 告警；重放成功记日志并压缩 spool 为 `[]`。
+  - `RemoteBillingSink` 的 HTTP 客户端构建/释放在独立 OS 线程内完成，规避 `reqwest::blocking` 在 Tokio 上下文中的运行时限制；spool 为单个追加日志（JSON Lines，目录 0700、文件 0600），旧版 JSON 数组文件启动时自动迁移，尾部半写记录截断回最后完整记录，损坏时移为 `.corrupt` 后重新开始。
+  - 对账/告警：进入离线时发一次 `BillingUnavailable` 告警；重放成功追加批量 ack 记录（一次 write + fsync），积压清空或死记录达到阈值时压缩日志（清空时为空文件）。
   - 测试：`meow-billing` ingest API 单测；`meow-iroh` 5 项配置/spool 单测 + 4 项真实 HTTP 集成测试（结算与错误码、断线 spool 与重启重放、永久错误/上限、fail_closed 透传）+ 真实 relay e2e fail-closed 拒绝；`meow-controller` e2e 验证专用 token、WAL 结算与真实 BoringSSL HTTPS + CA 校验下的远程 sink。
 
 ### P2-2 权威 owner 归属与授权协议 — 已完成（2026-12-22）
@@ -126,8 +126,8 @@ P2 要解决的是「把单机可信账本升级为可多实例运营的站内�
 - `RemoteBillingConfig { endpoint, token, ca_cert_pem, timeout, spool_path, retry_interval, workers, max_spool, fail_closed }`，`Debug` 脱敏 token；`from_env()` 读取：
   - `MEOW_BILLING_ENDPOINT`（设置即启用）、`MEOW_BILLING_TOKEN` 或 `MEOW_BILLING_TOKEN_FILE`、`MEOW_BILLING_CA_CERT`、`MEOW_BILLING_SPOOL`（默认 `billing-spool.json`）、`MEOW_BILLING_TIMEOUT_MS`（默认 2000）、`MEOW_BILLING_RETRY_INTERVAL_SECS`（默认 5）、`MEOW_BILLING_WORKERS`（默认 4）、`MEOW_BILLING_MAX_SPOOL`（默认 20000）、`MEOW_BILLING_FAIL_CLOSED`。
 - 每个计费线程自带 `reqwest::blocking::Client` 并在自身 OS 线程构建/析构（规避 tokio 上下文限制）：预留专用线程（`reserve` 通过私有优先通道同步回执，不排在结算或维护任务之后）、固定大小交付 worker 池（默认 4，`finalize`/`release` 入有界队列即返回，HTTP 投递、spool 写入与告警由池并行异步完成）、维护线程（按重试间隔重放 spool 与刷新授权集/黑名单，与在线计费互不阻塞）。
-- `finalize`/`release` 传输失败或 5xx 时由交付 worker 写入 spool（原子重写 + fsync，同一 spool 锁串行；目录 0700、文件 0600）后继续（至少一次，不同 trace 的完成顺序不保证）；首次进入离线时发一次 `BillingUnavailable` 告警；spool 满或写盘失败丢弃该笔、计入 `spool_errors` 并告警；交付队列（8192）满在入队处返回 `Backpressure` 并告警。4xx 除 408/429 外视为永久错误，不重放，记日志丢弃。
-- 周期重放 spool，成功即从文件移除；重复投递依赖账本 `trace_id` 幂等。
+- `finalize`/`release` 传输失败或 5xx 时由交付 worker 追加到 spool 日志（JSON Lines，单条 write + fsync，同一 spool 锁串行；目录 0700、文件 0600，O(1) 与积压量无关）后继续（至少一次，不同 trace 的完成顺序不保证）；首次进入离线时发一次 `BillingUnavailable` 告警；spool 满或写盘失败丢弃该笔、计入 `spool_errors` 并告警；交付队列（8192）满在入队处返回 `Backpressure` 并告警。4xx 除 408/429 外视为永久错误，不重放，记日志丢弃。
+- 周期重放 spool，成功或永久失败后追加一条批量 ack 记录并从内存队列移除；死记录达到 `COMPACT_MIN_DEAD_OPS`（256）且超过活跃记录数，或积压清空时压缩日志（原子重写仅含活跃 `Op` 记录；清空时为空文件），追加与确认的均摊 I/O 为 O(1)；重复投递依赖账本 `trace_id` 幂等。ack 追加失败时不丢失内存队列，下轮重放会幂等重试。
 - `meow-app` 在 `iroh` feature 下调用 `meow_iroh::install_remote_billing_from_env()`，用 `ChannelBillingSink` 包裹后再 `set_billing_sink`；未设置 `MEOW_BILLING_ENDPOINT` 时不改变现有行为。
 
 ### 4.3 controller 装配（`crates/meow-controller`）

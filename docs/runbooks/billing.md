@@ -56,6 +56,8 @@
 | `meow_billing_ingest_dropped_total` | counter | 永久拒绝（如 409/422）被丢弃的操作数 |
 | `meow_billing_ingest_errors_total` | counter | spool 写入失败或溢出拒绝次数 |
 
+spool 文件为追加日志（JSONL，目录 0700、文件 0600）：每条 finalize/release 追加一条 `Op` 记录并 fsync，重放/永久丢弃成功后追加批量 `Ack` 记录；积压排空或死记录达到 256 且多于活跃记录时原子压缩（排空时为空文件），因此每条操作的落盘开销与积压量无关。启动时自动截断尾部半写记录、就地迁移旧版 JSON 数组 spool，完全无法解析的文件移为 `.corrupt`。排查积压可直接查看该日志行数与文件大小。
+
 建议告警：
 
 - `meow_billing_ingest_pending > 100` 持续 5 分钟，或 `rate(meow_billing_ingest_errors_total[5m]) > 0`：controller 不可达 / ingest token 或 TLS 故障。
@@ -98,7 +100,7 @@
 |---|---|---|
 | `billing_reconcile_drift` 告警 | `GET /api/v1/billing/reconcile`、审计 `billing.reconcile`、网关 `/api/iroh/audit` 与 spool 指标 | 确认差异明细；spool 积压等待重放；确认多记/漏记后 admin `adjust` 冲正，不改自动对账为自动补账 |
 | ingest 401 增长 | controller `billing.ingest_token` 与网关 `MEOW_BILLING_TOKEN(_FILE)` 是否同步轮换 | 更新 token 文件（0600）并重启相应进程；旧 token 立即失效 |
-| `meow_billing_ingest_pending` 持续高 | controller 进程/HTTPS 端口、CA 证书、`meow_billing_ingest_failures`、网关日志 | 恢复 controller 可达性；sink 会按 `MEOW_BILLING_RETRY_INTERVAL_SECS` 重放，`trace_id` 保证幂等；spool 满或写盘失败会丢弃该笔并计数告警（`meow_billing_ingest_errors_total`） |
+| `meow_billing_ingest_pending` 持续高 | controller 进程/HTTPS 端口、CA 证书、`meow_billing_ingest_failures`、网关日志与 spool 追加日志 | 恢复 controller 可达性；sink 会按 `MEOW_BILLING_RETRY_INTERVAL_SECS` 重放，`trace_id` 保证幂等；spool 追加/压缩失败日志 `billing spool compaction failed`，spool 满或写盘失败会丢弃该笔并计数告警（`meow_billing_ingest_errors_total`） |
 | `BillingBackpressure` 告警 / `meow_billing_ingest_errors_total` 增长 | delivery 队列（8192）或 `ChannelBillingSink` 队列是否满、controller 延迟 | 排查 controller/网络延迟；可按 `MEOW_BILLING_WORKERS`（默认 4）提高交付并发并重启网关；背压丢单为“宁漏记不阻塞转发”的设计取舍 |
 | 报表总量为 0 | `day` 时区是否为 UTC；事件 `end_ts_ms` 是否落在该日；`settled_events` | 用 UTC 日期重查；确认事件已完成结算而非仅预扣 |
 | pending 未解冻 | `sweep_interval_secs`、`trust_freeze_ms`、账本写日志 | 检查 controller 日志 `billing sweep/maturity failed`；WAL 可写后重启进程会重放 pending lot 并继续周期解冻 |
