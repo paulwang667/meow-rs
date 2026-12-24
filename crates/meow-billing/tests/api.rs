@@ -404,6 +404,7 @@ fn fixture_with(
         transfer_policy: DEFAULT_TRANSFER_POLICY,
         max_consumer_credentials: MAX_CONSUMER_CREDENTIALS,
         consumption_enabled: true,
+        experience: Default::default(),
     };
     Fixture {
         router: billing_router(state.clone()).merge(billing_join_router(state)),
@@ -1310,6 +1311,7 @@ async fn ingest_risk_rejections_are_429_and_pending_credit_is_visible() {
         transfer_policy: DEFAULT_TRANSFER_POLICY,
         max_consumer_credentials: MAX_CONSUMER_CREDENTIALS,
         consumption_enabled: true,
+        experience: Default::default(),
     };
     let ingest = billing_ingest_router(BillingIngestState {
         ledger: Arc::clone(&ledger),
@@ -2324,6 +2326,7 @@ async fn prometheus_exposes_maturity_and_ingest_failure_metrics() {
         transfer_policy: DEFAULT_TRANSFER_POLICY,
         max_consumer_credentials: MAX_CONSUMER_CREDENTIALS,
         consumption_enabled: true,
+        experience: Default::default(),
     };
     let api = billing_router(state);
     let (status, _, text) = call(

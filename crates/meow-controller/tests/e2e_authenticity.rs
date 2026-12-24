@@ -150,6 +150,7 @@ fn config(
             accounts_file: None,
             account: Default::default(),
             consumption: Default::default(),
+            experience: Default::default(),
             authenticity,
             edge_owners,
             grants: vec![BillingGrantConfig {

@@ -1,10 +1,10 @@
 # P0 消费闭环配置口径变更说明（同步开发）
 
-Status: 已定稿，P0-1 + P0-2 合并任务已实施 — 对应 `docs/specs/consumption-loop-design.md`（Accepted，提交 `38e36441`）
+Status: 已定稿，P0-1 + P0-2 合并任务、P0-3 与 P1 已实施 — 对应 `docs/specs/consumption-loop-design.md`（Accepted，提交 `38e36441`）
 Date: 2026-12-24
 受众：控制器 / 账本 / 网关 / 门户研发、运维
 
-> **实施进度**：P0-2（账本划转 + 消费配置注入）与 P0-1（消费凭证授权同步 + 入站鉴权 + 轮换/吊销）已合并落地并联合验收；仅 P0-3 的 `GET /api/v1/account/connection`、`GET /api/v1/account/usage` 与 `/portal` 连接配置/用量界面待实施。
+> **实施进度**：P0-2 与 P0-1 已合并落地并联合验收；P0-3（`GET /api/v1/account/connection`、`GET /api/v1/account/usage` 与 `/portal` 连接配置/用量界面）与 P1（站内通知、用户侧对账与争议窗口、版本化条款发布、自助邀请及 `/portal`、`/console` 界面）均已实施。
 
 ## 1. 变更摘要
 
@@ -35,6 +35,12 @@ billing:
     auth_fail_closed: false              # 授权同步失败时的消费拨号降级
     portal_endpoint: null                # 客户端连接入口域名，部署注入
     portal_port: 443                     # 客户端连接入口端口
+  experience:                            # 新增：P1 体验与防刷配置块
+    dispute_window_days: 7               # 用户侧结算争议窗口（UTC 天）
+    self_invite_daily_limit: 3           # 自助邀请每日上限
+    self_invite_total_limit: 20          # 自助邀请累计上限
+    self_invite_min_account_age_ms: 86400000  # 账号最小年龄（24 小时）
+    self_invite_gateway_id: null         # 自助邀请 bootstrap 使用的 64-hex edge id
 ```
 
 ### 逐项定义
@@ -50,8 +56,13 @@ billing:
 | `billing.consumption.auth_fail_closed` | `bool` | `false` | Q5 | 网关 `RemoteBillingConfig`；`false` 保留上一版快照并告警，`true` 同步失败即拒绝消费拨号 |
 | `billing.consumption.portal_endpoint` | `Option<String>` | `null` | Q6 | 控制器注入 `GET /api/v1/account/connection` 响应，不在客户端硬编码 |
 | `billing.consumption.portal_port` | `u16` | `443` | Q6 | 同上 |
+| `billing.experience.dispute_window_days` | `u64` | `7` | Q10 | `/api/v1/account/statements` 与 `statements/dispute`，`1..=90` |
+| `billing.experience.self_invite_daily_limit` | `usize` | `3` | P1 | 每日自助邀请上限，`1..=100` |
+| `billing.experience.self_invite_total_limit` | `usize` | `20` | P1 | 累计自助邀请上限，`>= daily_limit` 且 `<= 1000` |
+| `billing.experience.self_invite_min_account_age_ms` | `u64` | `86400000` | P1 | 账号需使用满 24 小时才允许自助邀请 |
+| `billing.experience.self_invite_gateway_id` | `Option<String>` | `null` | P1 | 自助邀请 bootstrap 的 64-hex edge id；未配置时返回 `invite_bootstrap_unavailable` |
 
-**启动校验（fail-closed）**：`max_per_tx > 0`、`max_per_day >= max_per_tx`、`0 <= fee_bps < 10000`、`auth_refresh_interval_ms >= 1000`。配置变更走现有重载或重启流程，**不承诺热更新**。
+**启动校验（fail-closed）**：`max_per_tx > 0`、`max_per_day >= max_per_tx`、`0 <= fee_bps < 10000`、`auth_refresh_interval_ms >= 1000`，以及 `billing.experience.validate()`（争议窗口 `1..=90`、每日邀请 `1..=100`、累计上限 `>= daily_limit && <= 1000`、`self_invite_gateway_id` 须为 64 位小写十六进制）。配置变更走现有重载或重启流程，**不承诺热更新**。
 
 ## 3. 代码落点映射（实施必读）
 
@@ -118,7 +129,8 @@ billing:
 | 协议与 targeting（Q7） | 沿用既有 listeners 与 `targeting` 配置，首期默认 Mixed/HTTP + TCP + `-region-xx` 后缀 |
 | 多实例拓扑（Q8） | 每个网关实例配置 `MEOW_BILLING_ENDPOINT` / `MEOW_BILLING_TOKEN` 指向同一控制器，无额外协议 |
 | 条款表述（Q9） | 通过 `CURRENT_PLATFORM_TERMS_VERSION` 升级与法务复核落地，升级后 `403 terms_required` 强制重确认 |
-| 争议窗口（Q10） | P0 沿用现有 admin RBAC 与申诉工单，完整争议窗口留 P1 |
+| 争议窗口（Q10） | 窗口天数由 `billing.experience.dispute_window_days` 配置；冲正仍走 admin RBAC 与申诉工单，不提供用户自助冲正 |
+| 站内通知与条款生效 | 通知仅站内投放，不发短信/邮件/OTP；关闭通知不影响 `403 terms_required`；版本仅在 `effective_ts_ms <= now` 后生效 |
 
 ## 5. 兼容性与迁移
 
@@ -133,10 +145,11 @@ billing:
 |---|---|---|---|
 | **P0-2 账本划转（已完成）** | `meow-billing` + `meow-controller` | `EntryKind::Transfer`/`TransferFee`、`Ledger::transfer`（单 WAL 帧、按 `xfer:` 幂等）、`POST /api/v1/account/transfers`、消费配置注入与启动校验、`wallet` 合并流水 `counterparty` | `transfer_atomic_conservation_and_idempotency_and_wal_replay`、`transfer_rejects_pending_until_maturity`、`transfer_does_not_consume_source_hold`、`transfer_enforces_limits_and_suspended_accounts`、`transfer_api_requires_same_subject_and_writes_wallet_entries`、`transfer_still_blocks_self_trade_points`、`consumption_switch_and_policy_are_configurable`、`consumption_config_defaults_and_validation` |
 | **P0-1 授权同步与入站鉴权（已完成，与 P0-2 合并验收）** | `meow-common` + `meow-billing` + `meow-controller` + `meow-iroh` + `meow-listener` | `ConsumerCredential` 双摘要与禁用字段、`GET /api/v1/billing/ingest/consumer-credentials`、控制器持久化后推送、`AuthConfig::authenticate_inbound`、`pool.rs` 权威 `credential_hash` 解析、`MEOW_BILLING_AUTH_*`、`reserve` 二次校验、凭证 `rotate`/`DELETE` | `consumer_credential_auth_sync_and_revocation`（联合验收）、`remote_sink_polls_consumer_credentials_and_installs_auth`、`longest_prefix_resolution_and_constant_time_verification`、`inbound_auth_accepts_static_and_consumer_credentials_with_targeting`；吊销后进程内立即拒绝、远端最迟 1 个同步周期收敛 |
-| **P0-3 配置与用量（待实施）** | `meow-controller/static/portal.html` + `account_api` | `GET /api/v1/account/connection`、`GET /api/v1/account/usage`、一次性密码弹窗与 Clash/Mihomo 片段 | 规格 §10 端到端场景 8；前端静态测试与无头浏览器实测；390px 六分区无横向溢出 |
+| **P0-3 配置与用量（已完成）** | `meow-controller/static/portal.html` + `account_api` | `GET /api/v1/account/connection`、`GET /api/v1/account/usage?days=`、一次性密码弹窗与 Clash/Mihomo 片段 | 规格 §10 端到端场景 8；`connection_usage_statements_and_dispute_window`；前端静态测试与无头浏览器实测；390px 九分区无横向溢出 |
+| **P1 体验与运营闭环（已完成）** | `meow-billing` + `meow-controller` + `portal.html` / `console.html` | `account_experience.rs` 四类 `#[serde(default)]` 集合、站内通知/偏好、按日对账与争议窗口、版本化公告与提前激活、自助邀请限额与防刷、`billing.experience` 配置 | 规格 §10 场景 9–11；`notifications_preferences_and_appeal_resolution_delivery`、`announcement_transition_terms_reaccept_and_notifications`、`self_service_invite_quota_and_anti_abuse`；`portal_ui_test.cjs` 17 项、`console_ui_test.cjs` 7 项；390px 九/十一分区无头浏览器实测 |
 
 ## 7. 上线前物理待办
 
-与配置口径无关、但阻断生产放行的外部依赖：`docs/specs/launch-readiness-checklist.md` SEC-04 生产 FQDN/TLS 证书、`portal_endpoint` 正式域名与端口注入、条款补充表述（「积分仅限平台内使用、不可转让、不可兑换现金、划转不可撤回」）的法务复核。
+与配置口径无关、但阻断生产放行的外部依赖：`docs/specs/launch-readiness-checklist.md` SEC-04 生产 FQDN/TLS 证书、`portal_endpoint` 正式域名与端口注入、`self_invite_gateway_id` 正式 edge id、条款补充表述（「积分仅限平台内使用、不可转让、不可兑换现金、划转不可撤回」）的法务复核。
 
 **关联文档**：`docs/specs/consumption-loop-design.md`（规格主体）、`docs/specs/consumption-loop-decision-interview.md`（Q1–Q12 结论映射留档）、`docs/specs/account-system-design.md`、`docs/runbooks/billing.md`。

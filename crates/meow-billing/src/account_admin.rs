@@ -12,6 +12,10 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::account_experience::{
+    notify_active_accounts, push_notification, Announcement, MAX_ANNOUNCEMENTS,
+    NOTIFICATION_ANNOUNCEMENT, NOTIFICATION_APPEAL_RESOLVED, NOTIFICATION_TERMS_UPDATED,
+};
 use crate::api::{
     audit, now_ms, require, ApiError, BillingApiState, BillingRole, CurrentPrincipal,
 };
@@ -31,6 +35,14 @@ pub(crate) fn account_admin_routes() -> Router<BillingApiState> {
         .route(
             "/api/v1/billing/appeals/{ticket_id}/resolve",
             post(post_appeal_resolve),
+        )
+        .route(
+            "/api/v1/billing/announcements",
+            get(get_announcements).post(post_announcement),
+        )
+        .route(
+            "/api/v1/billing/announcements/{version}/activate",
+            post(post_activate_announcement),
         )
 }
 
@@ -165,6 +177,20 @@ async fn post_appeal_resolve(
             ticket.resolution = Some(resolution.clone());
             ticket.resolved_by = Some(actor.id.clone());
             ticket.resolved_ts_ms = Some(ts);
+            let recipient = ticket.account_id.clone();
+            push_notification(
+                snapshot,
+                &recipient,
+                NOTIFICATION_APPEAL_RESOLVED,
+                if status == "resolved" {
+                    "申诉已结案"
+                } else {
+                    "申诉已驳回"
+                },
+                &resolution,
+                Some("/portal"),
+                ts,
+            );
             found = true;
             Ok(())
         })
@@ -285,4 +311,180 @@ async fn get_appeals(
     Ok(Json(
         json!({ "total": total, "limit": limit, "appeals": appeals }),
     ))
+}
+
+/// `GET /api/v1/billing/announcements` — viewer lists versioned publications.
+async fn get_announcements(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Viewer)?;
+    let ts = now_ms();
+    let items: Vec<Value> = state
+        .accounts
+        .snapshot()
+        .announcements
+        .iter()
+        .map(|a| {
+            json!({
+                "version": a.version,
+                "kind": a.kind,
+                "title": a.title,
+                "summary": a.summary,
+                "notice_ts_ms": a.notice_ts_ms,
+                "effective_ts_ms": a.effective_ts_ms,
+                "published_ts_ms": a.published_ts_ms,
+                "published_by": a.published_by,
+                "requires_reaccept": a.requires_reaccept,
+                "active": a.active,
+                "effective": a.effective_ts_ms <= ts,
+            })
+        })
+        .collect();
+    Ok(Json(
+        json!({ "total": items.len(), "announcements": items }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishAnnouncementRequest {
+    version: String,
+    /// `terms` | `points_rules` | `announcement`.
+    kind: String,
+    title: String,
+    summary: String,
+    /// Notice / transition period in milliseconds before the version takes effect.
+    #[serde(default)]
+    notice_period_ms: u64,
+    #[serde(default)]
+    requires_reaccept: bool,
+}
+
+fn validate_text(text: &str, max: usize) -> bool {
+    !text.trim().is_empty() && text.len() <= max && !text.chars().any(char::is_control)
+}
+
+/// `POST /api/v1/billing/announcements` — admin publishes a versioned terms,
+/// points-rules or notice update with a transition period. Announces it in the
+/// user inbox immediately; terms/points-rules become binding at `effective_ts_ms`.
+async fn post_announcement(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Json(body): Json<PublishAnnouncementRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Admin)?;
+    if body.version.len() > 64
+        || body.version.chars().any(char::is_control)
+        || !["terms", "points_rules", "announcement"].contains(&body.kind.as_str())
+        || !validate_text(&body.title, 200)
+        || !validate_text(&body.summary, 2000)
+        || body.notice_period_ms > 30 * 86_400_000
+    {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_announcement"));
+    }
+    if body.kind != "terms" && body.requires_reaccept {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_announcement"));
+    }
+    let ts = now_ms();
+    let effective_ts_ms = ts.saturating_add(body.notice_period_ms);
+    let mut sent = 0usize;
+    state
+        .accounts
+        .update(&mut |snap| {
+            if snap.announcements.len() >= MAX_ANNOUNCEMENTS {
+                return Err("announcement_limit_reached".into());
+            }
+            if snap.announcements.iter().any(|a| a.version == body.version) {
+                return Err("announcement_version_exists".into());
+            }
+            snap.announcements.push(Announcement {
+                version: body.version.clone(),
+                kind: body.kind.clone(),
+                title: body.title.clone(),
+                summary: body.summary.clone(),
+                notice_ts_ms: ts,
+                effective_ts_ms,
+                published_ts_ms: ts,
+                published_by: actor.id.clone(),
+                requires_reaccept: body.requires_reaccept,
+                active: true,
+            });
+            sent = notify_active_accounts(
+                snap,
+                NOTIFICATION_ANNOUNCEMENT,
+                &body.title,
+                &body.summary,
+                Some("/portal"),
+                ts,
+            );
+            Ok(())
+        })
+        .map_err(|e| match e.as_str() {
+            "announcement_version_exists" => {
+                ApiError(StatusCode::CONFLICT, "announcement_version_exists")
+            }
+            _ => ApiError(StatusCode::CONFLICT, "announcement_limit_reached"),
+        })?;
+    audit(
+        &state,
+        &actor.id,
+        "billing.announcement.publish",
+        &body.version,
+        "ok",
+        Some(json!({ "kind": body.kind, "effective_ts_ms": effective_ts_ms, "notified": sent })),
+    );
+    Ok(Json(json!({
+        "version": body.version,
+        "effective_ts_ms": effective_ts_ms,
+        "notified": sent,
+    })))
+}
+
+/// `POST /api/v1/billing/announcements/{version}/activate` — admin activates
+/// a pending publication early, notifying users that it is now binding.
+async fn post_activate_announcement(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Path(version): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require(&actor, BillingRole::Admin)?;
+    let ts = now_ms();
+    let mut activated = false;
+    state
+        .accounts
+        .update(&mut |snap| {
+            let item = snap
+                .announcements
+                .iter_mut()
+                .find(|a| a.version == version)
+                .ok_or("announcement not found")?;
+            if !item.active {
+                return Err("announcement inactive".into());
+            }
+            item.effective_ts_ms = ts;
+            let kind = if item.kind == "terms" {
+                NOTIFICATION_TERMS_UPDATED
+            } else {
+                NOTIFICATION_ANNOUNCEMENT
+            };
+            let title = item.title.clone();
+            let body = format!("{} 已生效，请查看变更内容。", item.version);
+            notify_active_accounts(snap, kind, &title, &body, Some("/portal"), ts);
+            activated = true;
+            Ok(())
+        })
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "announcement_not_found"))?;
+    if !activated {
+        return Err(ApiError(StatusCode::NOT_FOUND, "announcement_not_found"));
+    }
+    audit(
+        &state,
+        &actor.id,
+        "billing.announcement.activate",
+        &version,
+        "ok",
+        Some(json!({ "effective_ts_ms": ts })),
+    );
+    Ok(Json(json!({ "version": version, "effective_ts_ms": ts })))
 }

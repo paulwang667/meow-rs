@@ -338,6 +338,18 @@ pub struct AccountState {
     pub appeals: Vec<AppealTicket>,
     #[serde(default)]
     pub consumer_credentials: Vec<ConsumerCredential>,
+    /// P1: in-app notification inbox (`account_experience.rs`).
+    #[serde(default)]
+    pub notifications: Vec<crate::account_experience::Notification>,
+    /// P1: per-account notification preferences; absent means all enabled.
+    #[serde(default)]
+    pub notification_prefs: Vec<crate::account_experience::NotificationPrefs>,
+    /// P1: versioned terms / points rules / announcements with notice period.
+    #[serde(default)]
+    pub announcements: Vec<crate::account_experience::Announcement>,
+    /// P1: self-service invite issuance ledger for rate limiting.
+    #[serde(default)]
+    pub self_invite_issuances: Vec<crate::account_experience::SelfInviteIssuance>,
 }
 
 fn default_state_version() -> u32 {
@@ -548,6 +560,17 @@ impl AccountState {
         self.appeals.sort_by(|a, b| a.ticket_id.cmp(&b.ticket_id));
         self.consumer_credentials
             .sort_by(|a, b| a.credential_hash.cmp(&b.credential_hash));
+        self.notifications.sort_by(|a, b| {
+            a.created_ts_ms
+                .cmp(&b.created_ts_ms)
+                .then_with(|| a.seq.cmp(&b.seq))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        self.notification_prefs
+            .sort_by(|a, b| a.account_id.cmp(&b.account_id));
+        self.announcements.sort_by(|a, b| a.version.cmp(&b.version));
+        self.self_invite_issuances
+            .sort_by(|a, b| a.ts_ms.cmp(&b.ts_ms).then_with(|| a.id.cmp(&b.id)));
     }
 }
 

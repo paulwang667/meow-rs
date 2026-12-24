@@ -301,6 +301,20 @@ a:hover {
   margin-top: 7px;
 }
 
+.form-card label.checkbox-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  align-self: end;
+  padding-bottom: 11px;
+}
+
+.form-card label.checkbox-line input {
+  width: auto;
+  margin-top: 0;
+  accent-color: var(--accent);
+}
+
 .gate-card input,
 .form-card input,
 .form-card select,
@@ -1478,6 +1492,7 @@ th.right {
       <button role="tab" aria-selected="false" data-action="tab" data-tab="compliance">合规 <span class="tab-badge" id="tb-compliance"></span></button>
       <button role="tab" aria-selected="false" data-action="tab" data-tab="rates">费率</button>
       <button role="tab" aria-selected="false" data-action="tab" data-tab="reports">报表与对账</button>
+      <button role="tab" aria-selected="false" data-action="tab" data-tab="announcements">条款与公告 <span class="tab-badge" id="tb-announcements"></span></button>
     </nav>
   </header>
 
@@ -1757,6 +1772,57 @@ th.right {
         <div id="reconcile-result"></div>
       </div>
     </section>
+
+    <section class="panel hidden" id="panel-announcements" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">条款与公告</div>
+        <h2 class="page-title">版本化发布与过渡期管理</h2>
+        <p class="page-desc">发布条款、积分规则或站内公告；发布时立即向活跃账号投放站内通知，条款与积分规则在过渡期结束后生效，需要用户重新确认。</p>
+      </div>
+      <form id="announcement-form" class="card form-card" style="margin-bottom:20px">
+        <h3>发布新版本（需要 admin）</h3>
+        <div class="form-grid">
+          <label>版本号 <span class="req">*</span>
+            <input name="version" required maxlength="64" placeholder="例如 terms-2026-12" autocomplete="off">
+          </label>
+          <label>类型 <span class="req">*</span>
+            <select name="kind" required>
+              <option value="terms">服务条款</option>
+              <option value="points_rules">积分规则</option>
+              <option value="announcement">站内公告</option>
+            </select>
+          </label>
+          <label>过渡期（小时）
+            <input name="notice_hours" type="number" min="0" max="720" step="1" value="168" inputmode="numeric">
+          </label>
+          <label class="checkbox-line"><input name="requires_reaccept" type="checkbox"> 生效后要求用户重新确认条款</label>
+          <label class="full">标题 <span class="req">*</span>
+            <input name="title" required maxlength="200" placeholder="展示在站内通知与公告列表中的标题" autocomplete="off">
+          </label>
+          <label class="full">摘要 <span class="req">*</span>
+            <textarea name="summary" required maxlength="2000" rows="3" placeholder="说明变更内容、生效时间与用户需要采取的动作"></textarea>
+          </label>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn primary">发布版本</button>
+          <span class="muted">过渡期 0 小时表示立即生效；条款类版本在生效后未确认的账号将收到 403 terms_required。</span>
+        </div>
+      </form>
+      <div class="toolbar">
+        <span id="announcements-summary" class="muted"></span>
+        <span class="grow"></span>
+        <button type="button" class="btn" data-action="refresh">刷新</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>版本</th><th>类型</th><th>标题</th><th>摘要</th><th>发布时间</th><th>生效时间 / 状态</th><th>发布人</th><th>操作</th>
+          </tr></thead>
+          <tbody id="announcement-rows"></tbody>
+        </table>
+      </div>
+      <p class="hint">发布与提前激活均需要 admin 角色并写入审计日志；提前激活会立即向活跃账号推送生效通知。所有站内通知不依赖短信、邮件或 OTP。</p>
+    </section>
   </main>
 
   <footer class="site-footer">
@@ -1835,6 +1901,7 @@ th.right {
       report: null,
       userAccounts: null,
       appeals: null,
+      announcements: null,
     },
     reportDay: "",
     account: null,
@@ -2172,6 +2239,7 @@ th.right {
       report: billingPath("reports/daily") + (state.reportDay ? "?day=" + encodeURIComponent(state.reportDay) : ""),
       userAccounts: billingPath("user-accounts?limit=200"),
       appeals: billingPath("appeals?limit=200"),
+      announcements: billingPath("announcements"),
     };
     return paths;
   }
@@ -3276,6 +3344,78 @@ th.right {
     });
   }
 
+  function renderAnnouncements() {
+    var box = $("announcement-rows");
+    var summary = $("announcements-summary");
+    if (state.billingDisabled) {
+      box.innerHTML = emptyRow(8, "计费模块未启用");
+      summary.textContent = "";
+      return;
+    }
+    var payload = state.data.announcements;
+    if (!payload) {
+      box.innerHTML = emptyRow(8, "正在读取发布记录\u2026");
+      summary.textContent = "";
+      return;
+    }
+    var all = safeArray(payload.announcements);
+    var effective = all.filter(function (a) { return a.effective; }).length;
+    summary.textContent = "共 " + all.length + " 个版本 · 已生效 " + effective + " 个";
+    if (!all.length) {
+      box.innerHTML = emptyRow(8, "暂无版本化发布记录");
+      return;
+    }
+    var kindLabel = { terms: "服务条款", points_rules: "积分规则", announcement: "站内公告" };
+    box.innerHTML = all.map(function (a) {
+      var status = !a.active ? badge("danger", "已停用")
+        : a.effective ? badge("ok", "已生效")
+        : badge("warn", "过渡期");
+      return "<tr>" +
+        '<td class="mono">' + esc(a.version) + "</td>" +
+        "<td>" + esc(kindLabel[a.kind] || a.kind || "\u2014") + "</td>" +
+        "<td>" + esc(a.title) + "</td>" +
+        '<td class="detail-cell" title="' + esc(a.summary) + '">' + esc(a.summary) + "</td>" +
+        '<td class="nowrap">' + esc(fmtTime(a.published_ts_ms)) + "</td>" +
+        '<td class="nowrap">' + status + '<div class="muted">' + esc(fmtTime(a.effective_ts_ms)) + "</div></td>" +
+        '<td class="mono">' + esc(a.published_by || "\u2014") + "</td>" +
+        '<td class="actions">' + (a.active && !a.effective ?
+          '<button type="button" class="btn sm" data-action="announcement-activate" data-version="' + esc(a.version) + '">提前激活</button>' :
+          '<span class="muted">\u2014</span>') + "</td></tr>";
+    }).join("");
+  }
+
+  function submitAnnouncement() {
+    var form = $("announcement-form");
+    if (!form) return Promise.resolve();
+    var values = new FormData(form);
+    var hours = Number(values.get("notice_hours") || 0);
+    var body = {
+      version: String(values.get("version") || "").trim(),
+      kind: String(values.get("kind") || ""),
+      title: String(values.get("title") || "").trim(),
+      summary: String(values.get("summary") || "").trim(),
+      notice_period_ms: Math.round(Math.max(0, Math.min(720, isNaN(hours) ? 0 : hours)) * 3600000),
+      requires_reaccept: !!values.get("requires_reaccept"),
+    };
+    return runMutation(function () {
+      return api(billingPath("announcements"), { method: "POST", body: body });
+    }, function () { form.reset(); });
+  }
+
+  function activateAnnouncement(version) {
+    formDialog({
+      title: "提前激活 " + version + "？",
+      body: "激活后该版本立即生效，并向所有活跃账号推送站内通知；若版本要求重新确认条款，未确认账号将收到 403 terms_required。此操作写入审计日志且不可撤销。",
+      okLabel: "立即激活",
+      danger: true,
+    }).then(function (values) {
+      if (!values) return false;
+      return runMutation(function () {
+        return api(billingPath("announcements/" + encodeURIComponent(version) + "/activate"), { method: "POST" });
+      });
+    });
+  }
+
   function emptyRow(cols, message) {
     return '<tr><td colspan="' + cols + '"><div class="empty">' + esc(message) + "</div></td></tr>";
   }
@@ -3290,6 +3430,7 @@ th.right {
     renderCompliance();
     renderRates();
     renderReports();
+    renderAnnouncements();
     updateTabBadges();
   }
 
@@ -3300,12 +3441,14 @@ th.right {
     var comp = state.data.compEdges || {};
     var userAccounts = state.data.userAccounts || {};
     var appeals = state.data.appeals || {};
+    var announcements = state.data.announcements || {};
     setBadge("tb-invites", safeArray(invites.invites).length);
     setBadge("tb-user-accounts", safeArray(userAccounts.accounts).length);
     setBadge("tb-appeals", safeArray(appeals.appeals).filter(function (a) { return a.status === "open"; }).length);
     setBadge("tb-edges", safeArray(edges.edges).length);
     setBadge("tb-risk", safeArray(links.links).length);
     setBadge("tb-compliance", safeArray(comp.edges).length);
+    setBadge("tb-announcements", safeArray(announcements.announcements).length);
   }
 
   function setBadge(id, n) {
@@ -3484,6 +3627,7 @@ th.right {
       return loadReport("");
     }
     if (action === "reconcile") { runReconcile(); return Promise.resolve(); }
+    if (action === "announcement-activate") { activateAnnouncement(btn.dataset.version || ""); return Promise.resolve(); }
     return Promise.resolve();
   }
 
@@ -3531,6 +3675,7 @@ th.right {
       if (form.id === "account-form") { e.preventDefault(); loadAccount(); return; }
       if (form.id === "adjust-form") { e.preventDefault(); submitAdjust(); return; }
       if (form.id === "risk-form") { e.preventDefault(); submitRiskLink(); return; }
+      if (form.id === "announcement-form") { e.preventDefault(); submitAnnouncement(); return; }
     });
 
     setInterval(function () {

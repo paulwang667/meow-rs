@@ -7,6 +7,7 @@
 pub mod account;
 pub mod account_admin;
 pub mod account_api;
+pub mod account_experience;
 pub mod api;
 pub mod authenticity;
 pub mod ledger;

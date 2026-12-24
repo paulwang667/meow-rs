@@ -14,12 +14,12 @@ use std::time::Duration;
 
 use axum::Router;
 use meow_billing::api::{
-    account_router, billing_ingest_router, billing_join_router, billing_router, AuditSnapshot,
-    AuditSource, AuthenticityControlError, BillingApiState, BillingAudit, BillingAuditRecord,
-    BillingAuth, BillingEdgeAuthenticity, BillingEdgeOwnership, BillingIngestAuth,
-    BillingIngestState, BillingPricingControl, BillingPrincipal, BillingRiskControl, BillingRole,
-    BillingRuntimeMetrics, EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView,
-    PricingControlError, RiskControlError,
+    account_router, billing_ingest_router, billing_join_router, billing_router,
+    AccountExperienceConfig, AuditSnapshot, AuditSource, AuthenticityControlError, BillingApiState,
+    BillingAudit, BillingAuditRecord, BillingAuth, BillingEdgeAuthenticity, BillingEdgeOwnership,
+    BillingIngestAuth, BillingIngestState, BillingPricingControl, BillingPrincipal,
+    BillingRiskControl, BillingRole, BillingRuntimeMetrics, EdgeOwnerError, EdgeOwnershipChange,
+    EdgeOwnershipView, PricingControlError, RiskControlError,
 };
 use meow_billing::{
     hash_invite_code, utc_date, utc_day, AccountState, AccountStore, AuthenticityError,
@@ -1383,6 +1383,15 @@ pub fn build(
         },
         max_consumer_credentials: cfg.account.max_consumer_credentials,
         consumption_enabled: cfg.consumption.enabled,
+        experience: AccountExperienceConfig {
+            portal_endpoint: cfg.consumption.portal_endpoint.clone(),
+            portal_port: cfg.consumption.portal_port,
+            dispute_window_days: cfg.experience.dispute_window_days,
+            self_invite_daily_limit: cfg.experience.self_invite_daily_limit,
+            self_invite_total_limit: cfg.experience.self_invite_total_limit,
+            self_invite_min_account_age_ms: cfg.experience.self_invite_min_account_age_ms,
+            self_invite_gateway_id: cfg.experience.self_invite_gateway_id.clone(),
+        },
     };
     // P2-1: gateway ingest is mounted only with a dedicated token. The token
     // lives in its own AuthStore so it is disjoint from RBAC principals.

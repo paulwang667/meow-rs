@@ -90,6 +90,7 @@ fn config(dir: &Path) -> ControllerConfig {
                 ..Default::default()
             },
             consumption: Default::default(),
+            experience: Default::default(),
             authenticity: meow_controller::config::AuthenticityConfig {
                 require_verification: false,
                 ..Default::default()

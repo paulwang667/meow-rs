@@ -1,6 +1,6 @@
-# 喵节点消费闭环设计规格（P0）
+# 喵节点消费闭环设计规格（P0 + P1）
 
-Status: Accepted — 按默认口径定稿，可调项配置化（2026-12-24）
+Status: Accepted — P0-1/P0-2/P0-3 与 P1 已实施，可调项配置化（2026-12-24）
 Date: 2026-12-24
 关联文档：`docs/specs/account-system-design.md`（Accepted，阶段 A–D 已实施）、`docs/specs/meow-billing-p1.md`、`docs/specs/meow-billing-p2-plan.md`、`docs/runbooks/billing.md`
 
@@ -27,7 +27,7 @@ Date: 2026-12-24
 |---|---|
 | **消费凭证与网关鉴权不通** | **P0-1 已实施**：`cred_<36hex>` 签发同时一次性下发 `ps_<32hex>` 代理密码；账号库保存带 HMAC 密钥的 `proxy_pass_digest` 与入站派生 `inbound_digest`；通过 ingest 授权同步与 `meow_common::consumer_auth` 进程内快照把「用户名 → 入站摘要 → 权威 `credential_hash`」推送到网关与入站鉴权。 |
 | **贡献积分无法变成消费额度** | **P0-2 已实施**：`Ledger::transfer` 单 WAL 帧原子划转、`POST /api/v1/account/transfers` 同主体限额划转、`GET /api/v1/account/wallet` 划转双向分录与 `counterparty`。 |
-| **消费端无配置与用量入口** | **部分实施**：`POST /api/v1/account/credentials` 已一次性返回 `proxy_user`/`proxy_pass`，并新增 `POST .../rotate` 与 `DELETE /api/v1/account/credentials/{credential_hash}`；`GET /api/v1/account/connection`、`GET /api/v1/account/usage` 与 `/portal` 连接配置/用量界面属于 P0-3，待实施。 |
+| **消费端无配置与用量入口** | **P0-3 已实施**：`GET /api/v1/account/connection` 返回入口、端口、凭证列表与 Clash/Mihomo 模板（绝不明文返回 `proxy_pass`）；`GET /api/v1/account/usage?days=7` 按 UTC 日聚合 `Capture` 消费积分与计费字节；`POST .../rotate` 与 `DELETE /api/v1/account/credentials/{credential_hash}` 触发一次性密码弹窗或吊销通知；`/portal` 已接入连接配置、用量、通知、对账与自助邀请分区。 |
 
 授权同步复用既有 ingest 通道：`meow-controller/src/billing.rs` 的 `sync_gateway_authorization` 在进程内推送可调度 edge 集合与域名黑名单，`meow-iroh/src/remote_billing.rs` 由远端网关轮询 `GET /api/v1/billing/ingest/edges/authorized`；P0-1 扩展同一通道下发 `GET /api/v1/billing/ingest/consumer-credentials`，不另起一套控制面。
 
@@ -193,11 +193,11 @@ pub fn transfer(
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `GET` | `/api/v1/account/connection?credential_hash=` | 返回平台入口 `endpoint`、`port`、`proxy_user`、`credential_hash`、`expires_in_ms`、当前 `consumer_available`；**不返回明文密码** |
+| `GET` | `/api/v1/account/connection` | 返回 `configured`、`endpoint`、`port`、`consumption_enabled`、`clash_template`（含 `<proxy_pass>` 占位符）、`credentials`（含 `proxy_user`、`can_dial`、`available_points`）与 `notice`；**不返回明文密码** |
 | `POST` | `/api/v1/account/credentials` | 既有接口扩展：`self_issued` 时额外一次性返回 `proxy_user` 与 `proxy_pass`（明文，仅此一次）；`bound` 时不返回密码 |
-| `POST` | `/api/v1/account/credentials/{credential_hash}/rotate` | 轮换 `proxy_pass`，旧密码立即失效并返回新明文一次；写 `billing.account.credential.rotate` 审计 |
-| `DELETE` | `/api/v1/account/credentials/{credential_hash}` | 吊销凭证：`disabled = true`，同步授权集使进程内网关立即拒绝；账本历史流水与余额保留，写 `billing.account.credential.revoke` 审计 |
-| `GET` | `/api/v1/account/usage?credential_hash=&from=&to=` | 按 UTC 日聚合消费扣减（`Capture` 的 `amount`/`billable_bytes`）、关联 edge 数与待成熟贡献分；仅返回本账号数据 |
+| `POST` | `/api/v1/account/credentials/{credential_hash}/rotate` | 轮换 `proxy_pass`，旧密码立即失效并返回新明文一次；同步授权集并推送 `credential_rotated` 站内通知 |
+| `DELETE` | `/api/v1/account/credentials/{credential_hash}` | 吊销凭证：`disabled = true`，同步授权集使进程内网关立即拒绝；账本历史流水与余额保留，推送 `credential_revoked` 站内通知 |
+| `GET` | `/api/v1/account/usage?days=` | 按 UTC 日聚合所有活跃消费凭证的 `Capture` 扣减（`points`、`billable_bytes`、`sessions`），默认 7 天、上限 90 天；仅返回本账号数据 |
 
 所有接口要求有效 `acc-` 会话与当前条款版本（`require_account(..., true)`），拒绝 `wlt-`/`dev-`/运营 RBAC 令牌；不支持通过 URL 查询参数传递明文密码。
 
@@ -224,8 +224,18 @@ proxies:
 | `GET` | `/api/v1/billing/ingest/consumer-credentials` | ingest token | 已实现（P0-1） |
 | `POST` | `/api/v1/billing/ingest/reserve` | ingest token | 已实现：活跃凭证授权集二次校验（P0-1） |
 | `POST` | `/api/v1/account/transfers` | `acc-` + 条款 | 已实现（P0-2） |
-| `GET` | `/api/v1/account/connection` | `acc-` + 条款 | P0-3 待实施 |
-| `GET` | `/api/v1/account/usage` | `acc-` + 条款 | P0-3 待实施 |
+| `GET` | `/api/v1/account/connection` | `acc-` + 条款 | 已实现（P0-3） |
+| `GET` | `/api/v1/account/usage?days=` | `acc-` + 条款 | 已实现（P0-3） |
+| `GET` | `/api/v1/account/statements?days=` | `acc-` + 条款 | 已实现（P1 用户侧对账） |
+| `POST` | `/api/v1/account/statements/dispute` | `acc-` + 条款 | 已实现（P1 争议窗口） |
+| `GET` | `/api/v1/account/notifications` | `acc-` + 条款 | 已实现（P1 站内通知） |
+| `POST` | `/api/v1/account/notifications/read-all` | `acc-` + 条款 | 已实现（P1） |
+| `POST` | `/api/v1/account/notifications/{notification_id}/read` | `acc-` + 条款 | 已实现（P1） |
+| `GET` / `PUT` | `/api/v1/account/notifications/preferences` | `acc-` + 条款 | 已实现（P1 订阅偏好） |
+| `GET` | `/api/v1/account/announcements` | `acc-` + 条款 | 已实现（P1 版本化公告与生效条款） |
+| `GET` / `POST` | `/api/v1/account/invites` | `acc-` + 条款 | 已实现（P1 自助邀请额度与签发） |
+| `GET` / `POST` | `/api/v1/billing/announcements` | 运营 viewer / admin | 已实现（P1 条款/规则/公告发布） |
+| `POST` | `/api/v1/billing/announcements/{version}/activate` | 运营 admin | 已实现（P1 提前激活） |
 | `POST` | `/api/v1/account/credentials` | `acc-` + 条款 | 已实现：一次性返回 `proxy_user`/`proxy_pass`（P0-1） |
 | `POST` | `/api/v1/account/credentials/{credential_hash}/rotate` | `acc-` + 条款 | 已实现（P0-1） |
 | `DELETE` | `/api/v1/account/credentials/{credential_hash}` | `acc-` + 条款 | 已实现（P0-1） |
@@ -260,14 +270,18 @@ proxies:
 6. 用同一自然人名下的 edge 自连：finalize 命中 risk:same_subject，消费 hold 释放、双方不记分。
 7. DELETE /api/v1/account/credentials/{credential_hash} 后：进程内网关立即拒绝拨号；
    远端网关携带旧缓存拨号时，控制器 reserve 返回 credential_revoked；rotate 后旧密码同样失效。
-8. /portal 统一钱包显示划转与消费双向明细、可用余额与按日用量；390px 六分区无横向溢出。
+8. /portal 统一钱包显示划转与消费双向明细、可用余额与按日用量；390px 九分区无横向溢出。
+9. 申诉结案、凭证轮换/吊销、条款升级与公告发布均向活跃账号投递站内通知；用户可整体关闭或按类别静音，但 `403 terms_required` 不受影响。
+10. 用户侧按 UTC 日查看贡献/消费/划转/手续费/人工调整对账，在争议窗口内提交 `statement_dispute` 工单；超窗返回 409。
+11. 老用户按每日/累计/账号年龄限额生成一次性 `inv-` 邀请码（不返积分、不设多级分销）；运营发布带过渡期的条款版本，提前激活后未确认账号被拦截。
 ```
 
-自动化测试清单（P0-1 + P0-2 已补齐；P0-3 随界面补齐）：
+自动化测试清单（P0-1/P0-2/P0-3 + P1 已补齐）：
 - `meow-common`: `consumer_auth::tests::longest_prefix_resolution_and_constant_time_verification`、`auth::tests::inbound_auth_accepts_static_and_consumer_credentials_with_targeting`；
 - `meow-billing`: `transfer_atomic_conservation_and_idempotency_and_wal_replay`、`transfer_rejects_pending_until_maturity`、`transfer_does_not_consume_source_hold`、`transfer_still_blocks_self_trade_points`、`consumer_credential_auth_sync_and_revocation`（签发→授权同步→划转→reserve→轮换/吊销联合验收）；
 - `meow-iroh`: `remote_sink_polls_consumer_credentials_and_installs_auth`（远端授权同步与收敛）；
-- `meow-controller` / 前端：P0-3 连接配置与用量页面静态测试与无头浏览器实测。
+- `meow-billing`: `connection_usage_statements_and_dispute_window`、`notifications_preferences_and_appeal_resolution_delivery`、`announcement_transition_terms_reaccept_and_notifications`、`self_service_invite_quota_and_anti_abuse`（P0-3 + P1 集成验收）；
+- `meow-controller` / 前端：`portal_ui_test.cjs`（17 项）、`console_ui_test.cjs`（7 项），以及 390px 九分区 / 十一分区无头浏览器实测（一次性密码弹窗、通知偏好、结算争议、自助邀请、条款发布与提前激活）。
 
 ## 11. 配置化口径（按默认定稿，可调）
 
@@ -289,6 +303,12 @@ billing:
     auth_fail_closed: false              # 同步失败时的消费拨号降级策略
     portal_endpoint: null                # 客户端连接入口域名，由部署注入
     portal_port: 443                     # 客户端连接入口端口
+  experience:
+    dispute_window_days: 7               # 用户侧结算争议窗口（UTC 天）
+    self_invite_daily_limit: 3           # 自助邀请每日上限
+    self_invite_total_limit: 20          # 自助邀请累计上限
+    self_invite_min_account_age_ms: 86400000  # 账号最小年龄（24 小时）
+    self_invite_gateway_id: null         # 自助邀请 bootstrap 使用的 64-hex gateway_id
 ```
 
 | 配置项 | 默认值 | 对应访谈问题 | 消费方 / 生效方式 |
@@ -301,8 +321,13 @@ billing:
 | `billing.consumption.auth_refresh_interval_ms` | `5000` | Q4 | 网关 `MEOW_BILLING_AUTH_REFRESH_INTERVAL_MS` → `RemoteBillingConfig.auth_refresh_interval`；启动加载，下限 1000 ms 防止击穿 ingest |
 | `billing.consumption.auth_fail_closed` | `false` | Q5 | 网关 `MEOW_BILLING_AUTH_FAIL_CLOSED` → `RemoteBillingConfig.auth_fail_closed`（未设置则继承 `MEOW_BILLING_FAIL_CLOSED`）；`false` 保留上一版快照 + 告警，`true` 同步失败即拒绝消费拨号 |
 | `billing.consumption.portal_endpoint` / `portal_port` | `null` / `443` | Q6 | 控制器注入 `/api/v1/account/connection` 响应，不硬编码客户端配置 |
+| `billing.experience.dispute_window_days` | `7` | Q10 | `/api/v1/account/statements` 与 `statements/dispute`；`1..=90` |
+| `billing.experience.self_invite_daily_limit` | `3` | P1 | `/api/v1/account/invites` 每日自助邀请上限；`1..=100` |
+| `billing.experience.self_invite_total_limit` | `20` | P1 | 账号累计自助邀请上限；`>= daily_limit` 且 `<= 1000` |
+| `billing.experience.self_invite_min_account_age_ms` | `86400000` | P1 | 账号需使用满 24 小时才允许自助邀请 |
+| `billing.experience.self_invite_gateway_id` | `null` | P1 | 自助邀请 bootstrap 的 64-hex edge id；未配置时返回 `invite_bootstrap_unavailable` |
 
-**启动校验**：`max_per_tx > 0`、`max_per_day >= max_per_tx`、`0 <= fee_bps < 10000`、`auth_refresh_interval_ms >= 1000`。配置变更走现有配置重载或重启流程，不承诺热更新。
+**启动校验**：`max_per_tx > 0`、`max_per_day >= max_per_tx`、`0 <= fee_bps < 10000`、`auth_refresh_interval_ms >= 1000`，以及 `billing.experience.validate()` 的全部范围检查。配置变更走现有配置重载或重启流程，不承诺热更新。
 
 **不通过配置开关的口径（安全与产品不变量）**：
 - `reserve` 对活跃凭证授权集的二次校验始终启用（C6），不提供关闭选项；进程内授权推送在吊销/轮换响应返回前完成。
@@ -310,12 +335,14 @@ billing:
 - 协议与 targeting（Q7）：沿用既有 listeners 与 `targeting` 配置，不新增消费专用开关；首期默认 Mixed/HTTP + TCP + targeting 后缀。
 - 多实例拓扑（Q8）：每个网关实例配置 `endpoint` / `token` 指向控制器并拉取同一授权集，无额外协议。
 - 条款表述（Q9）：通过条款文本与 `CURRENT_PLATFORM_TERMS_VERSION` 版本升级落地，不做运行时豁免开关；升级后 `403 terms_required` 强制重确认。
-- 争议窗口与冲正审批（Q10）：P0 沿用现有 admin RBAC 与申诉工单，完整争议窗口留 P1。
+- 争议窗口与冲正审批（Q10）：争议窗口由 `billing.experience.dispute_window_days` 配置，冲正仍沿用 admin RBAC 与申诉工单，不开放用户自助冲正。
 
 ## 12. 实施顺序与后续依赖
 
-**实施顺序**：P0-2 账本划转 + 消费配置注入（**已实施**）与 P0-1 授权同步 + 入站鉴权（**已实施**，两者合并为一个交付任务，联合验收场景 1–7）→ P0-3 配置/用量接口与 `/portal` 界面（待实施，完成场景 8）→ 通过 `billing.consumption.enabled` 灰度放量。配置落点见 `docs/specs/consumption-config-change-note.md`。
+**实施顺序**：P0-2 账本划转 + 消费配置注入（**已实施**）与 P0-1 授权同步 + 入站鉴权（**已实施**，两者合并为一个交付任务，联合验收场景 1–7）→ P0-3 配置/用量接口与 `/portal` 界面（**已实施**，完成场景 8）→ P1 站内通知、用户侧对账与争议窗口、版本化条款发布、自助邀请（**已实施**，完成场景 9–11，`/portal` 与 `/console` 均已接入）→ 通过 `billing.consumption.enabled` 灰度放量。配置落点见 `docs/specs/consumption-config-change-note.md`。
 
-**上线前仍为物理待办**：生产 FQDN/TLS 证书（`docs/specs/launch-readiness-checklist.md` SEC-04）、`portal_endpoint` 正式域名与端口、条款补充表述的法务复核；不依赖访谈会议排期。
+**P1 数据模型与不变量**：`accounts.json` 新增 `notifications`、`notification_prefs`、`announcements`、`self_invite_issuances` 四个 `#[serde(default)]` 集合，向后兼容；通知上限 200 条、公告 50 条、邀请记录 500 条。条款版本仅在 `effective_ts_ms <= now` 后生效，过渡期内旧条款仍有效；提前激活会向活跃账号推送 `terms_updated` / `announcement` 通知。站内通知不依赖短信、邮件或 OTP，关闭通知不影响 `terms_required` 与申诉处理。
 
-**与 P1/P2 的衔接**：P0 完成后，P1 的用户通知触达（申诉结案、条款升级、凭证吊销提醒）、用户侧对账与争议窗口、条款发布流程，以及 P2 的安装包签名与备份恢复演练即可在同一条消费链路上展开。
+**上线前仍为物理待办**：生产 FQDN/TLS 证书（`docs/specs/launch-readiness-checklist.md` SEC-04）、`portal_endpoint` 正式域名与端口、`self_invite_gateway_id` 正式 edge id、条款补充表述的法务复核；不依赖访谈会议排期。
+
+**与 P2 的衔接**：P2 的三平台安装包与自动更新签名校验、WAL 与 0600 状态文件备份恢复演练、正式域名/TLS 与运营主体及投诉渠道公示，在同一条消费链路上展开。

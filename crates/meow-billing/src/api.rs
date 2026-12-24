@@ -432,6 +432,40 @@ impl BillingEdgeAuthenticity for EdgeAuthenticityStore {
     }
 }
 
+/// P0-3 / P1 injected experience policy. Defaults keep existing tests and
+/// single-process deployments working without extra configuration.
+#[derive(Debug, Clone)]
+pub struct AccountExperienceConfig {
+    /// Client-facing proxy endpoint for `/api/v1/account/connection`.
+    pub portal_endpoint: Option<String>,
+    /// Client-facing proxy port (default 443).
+    pub portal_port: u16,
+    /// Days after a daily statement closes during which a dispute is accepted.
+    pub dispute_window_days: u64,
+    /// Self-service invite cap per account per UTC day.
+    pub self_invite_daily_limit: usize,
+    /// Self-service invite cap per account over its lifetime.
+    pub self_invite_total_limit: usize,
+    /// Minimum account age before self-service invites are allowed (ms).
+    pub self_invite_min_account_age_ms: u64,
+    /// 64-hex gateway endpoint ID embedded in self-service invite bootstrap.
+    pub self_invite_gateway_id: Option<String>,
+}
+
+impl Default for AccountExperienceConfig {
+    fn default() -> Self {
+        Self {
+            portal_endpoint: None,
+            portal_port: 443,
+            dispute_window_days: crate::account_experience::DEFAULT_DISPUTE_WINDOW_DAYS,
+            self_invite_daily_limit: 3,
+            self_invite_total_limit: 20,
+            self_invite_min_account_age_ms: 86_400_000,
+            self_invite_gateway_id: None,
+        }
+    }
+}
+
 /// Shared state behind every billing handler.
 #[derive(Clone)]
 pub struct BillingApiState {
@@ -454,6 +488,8 @@ pub struct BillingApiState {
     pub max_consumer_credentials: usize,
     /// P0-2: global consumption switch; `false` blocks new transfers.
     pub consumption_enabled: bool,
+    /// P0-3 / P1: connection endpoint, dispute window and self-invite policy.
+    pub experience: AccountExperienceConfig,
 }
 
 /// Default transfer policy used when the controller does not override it.

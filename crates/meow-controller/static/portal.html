@@ -1200,6 +1200,37 @@ th.right {
   min-width: 200px;
 }
 
+.config-code {
+  margin: 0;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+}
+
+.pref-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px 14px;
+  margin-top: 12px;
+}
+
+.pref-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+
 /* ── modal / toast / footer ───────────────────────────────────── */
 .modal-backdrop {
   position: fixed;
@@ -1478,6 +1509,9 @@ th.right {
       <button role="tab" aria-selected="false" aria-controls="panel-eligibility" data-action="tab" data-tab="eligibility">合规资格</button>
       <button role="tab" aria-selected="false" aria-controls="panel-devices" data-action="tab" data-tab="devices">我的设备 <span class="tab-badge" id="tb-devices"></span></button>
       <button role="tab" aria-selected="false" aria-controls="panel-account" data-action="tab" data-tab="account">账号与安全</button>
+      <button role="tab" aria-selected="false" aria-controls="panel-connect" data-action="tab" data-tab="connect">连接与用量</button>
+      <button role="tab" aria-selected="false" aria-controls="panel-notifications" data-action="tab" data-tab="notifications">通知中心 <span class="tab-badge" id="tb-notifications"></span></button>
+      <button role="tab" aria-selected="false" aria-controls="panel-statements" data-action="tab" data-tab="statements">对账与争议</button>
       <button role="tab" aria-selected="false" aria-controls="panel-appeals" data-action="tab" data-tab="appeals">申诉与帮助 <span class="tab-badge" id="tb-appeals"></span></button>
     </nav>
   </header>
@@ -1496,6 +1530,7 @@ th.right {
         <div class="card" id="pair-issue"></div>
         <div class="card" id="pair-use"></div>
       </div>
+      <div class="card" id="pair-invite"></div>
       <div class="card note">
         <b>配对码规则：</b>10 分钟有效、一次性使用、同一账号最多 5 个活跃配对码；服务端仅保存 SHA-256 摘要，明文只展示一次。配对成功后签发 15 分钟访问令牌与 HttpOnly 刷新 Cookie，可随时在「账号与安全」退出当前会话。
       </div>
@@ -1619,6 +1654,54 @@ th.right {
         </table>
       </div>
     </section>
+
+    <section class="panel hidden" id="panel-connect" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">连接与用量</div>
+        <h2 class="page-title">消费连接配置与按日用量</h2>
+        <p class="page-desc">使用自助签发的消费凭证作为代理用户名，代理密码仅在签发或轮换时显示一次；明文不落盘、不重发。积分仅限平台内使用，不可提现或转让。</p>
+      </div>
+      <div class="card" id="connect-summary"></div>
+      <div class="card" id="connect-config"></div>
+      <div class="card" id="connect-usage"></div>
+    </section>
+
+    <section class="panel hidden" id="panel-notifications" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">通知中心</div>
+        <h2 class="page-title">站内触达与条款公告</h2>
+        <p class="page-desc">申诉结案、条款升级、凭证吊销/轮换与规则公告会送达站内收件箱；可按需静音类别，不依赖短信或邮箱验证码。</p>
+      </div>
+      <div class="card" id="notification-list"></div>
+      <div class="card" id="notification-prefs"></div>
+      <div class="card" id="announcement-list"></div>
+    </section>
+
+    <section class="panel hidden" id="panel-statements" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">对账与争议</div>
+        <h2 class="page-title">按日结算明细与争议窗口</h2>
+        <p class="page-desc">按 UTC 日汇总贡献、消费与划转流水；在争议窗口内可对具体结算日发起争议，工单会进入统一申诉流程并获得结案通知。</p>
+      </div>
+      <div class="card" id="statement-summary"></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>结算日</th>
+              <th class="right">贡献</th>
+              <th class="right">消费</th>
+              <th class="right">划入</th>
+              <th class="right">划出</th>
+              <th class="right">手续费</th>
+              <th>争议状态</th>
+            </tr>
+          </thead>
+          <tbody id="statement-rows"></tbody>
+        </table>
+      </div>
+      <div class="card form-card" id="statement-dispute-card"></div>
+    </section>
   </main>
 
   <footer class="site-footer">
@@ -1637,7 +1720,7 @@ th.right {
   var TOKEN_KEY = "meow-portal-token";
   var THEME_KEY = "meow-portal-theme";
   var POLL_MS = 15000;
-  var TABS = ["pair", "ledger", "eligibility", "devices", "account", "appeals"];
+  var TABS = ["pair", "ledger", "eligibility", "devices", "account", "connect", "notifications", "statements", "appeals"];
 
   var REASON_TEXT = {
     "datacenter_asn": "机房 / 云网络 ASN",
@@ -1701,7 +1784,16 @@ th.right {
     "credential_subject_conflict": "该消费凭证已关联其他主体，无法绑定",
     "credential_conflict": "消费凭证绑定冲突",
     "credential_limit_reached": "消费凭证数量已达上限",
-    "credential_bind_failed": "消费凭证绑定失败，请稍后重试"
+    "credential_bind_failed": "消费凭证绑定失败，请稍后重试",
+    "credential_not_found": "消费凭证不存在或不属于当前账号",
+    "insufficient_points": "可用积分不足，请先划转或等待积分成熟",
+    "consumption_disabled": "消费功能暂未开放",
+    "invalid_statement_date": "结算日期格式无效",
+    "statement_dispute_window_closed": "该结算日已超出争议窗口",
+    "invite_limit_exceeded": "自助邀请额度已达上限",
+    "invite_account_too_new": "账号需使用满 24 小时后再生成邀请码",
+    "invite_bootstrap_unavailable": "运营尚未配置自助邀请入口",
+    "announcement_version_exists": "该版本号已发布"
   };
 
   var state = {
@@ -1724,6 +1816,13 @@ th.right {
     devices: null,
     sessions: null,
     appeals: null,
+    connection: null,
+    usage: null,
+    notifications: null,
+    notificationPrefs: null,
+    announcements: null,
+    statements: null,
+    inviteLimits: null,
     pairCode: null,
     lastFocused: null
   };
@@ -2063,7 +2162,14 @@ th.right {
       terms: accountPath("terms"),
       devices: accountPath("devices"),
       sessions: accountPath("sessions"),
-      appeals: accountPath("appeals")
+      appeals: accountPath("appeals"),
+      connection: accountPath("connection"),
+      usage: accountPath("usage") + "?days=7",
+      notifications: accountPath("notifications") + "?limit=50",
+      notificationPrefs: accountPath("notifications/preferences"),
+      announcements: accountPath("announcements"),
+      statements: accountPath("statements") + "?days=30",
+      inviteLimits: accountPath("invites")
     };
   }
 
@@ -2089,10 +2195,20 @@ th.right {
           else if (key === "terms") state.terms = payload;
           else if (key === "devices") state.devices = payload;
           else if (key === "sessions") state.sessions = payload;
+          else if (key === "connection") state.connection = payload;
+          else if (key === "usage") state.usage = payload;
+          else if (key === "notifications") state.notifications = payload;
+          else if (key === "notificationPrefs") state.notificationPrefs = payload;
+          else if (key === "announcements") state.announcements = payload;
+          else if (key === "statements") state.statements = payload;
+          else if (key === "inviteLimits") state.inviteLimits = payload;
           else state.appeals = payload;
           return null;
         }).catch(function (err) {
-          if ((key === "unified" || key === "credentials" || key === "sessions") && err.status === 404) {
+          if ((key === "unified" || key === "credentials" || key === "sessions" ||
+               key === "connection" || key === "usage" || key === "notifications" ||
+               key === "notificationPrefs" || key === "announcements" ||
+               key === "statements" || key === "inviteLimits") && err.status === 404) {
             state[key] = null;
             return null;
           }
@@ -2140,6 +2256,13 @@ th.right {
     state.devices = null;
     state.sessions = null;
     state.appeals = null;
+    state.connection = null;
+    state.usage = null;
+    state.notifications = null;
+    state.notificationPrefs = null;
+    state.announcements = null;
+    state.statements = null;
+    state.inviteLimits = null;
     state.pairCode = null;
     state.termsBlocked = false;
     showGate(message || "请重新配对后继续。");
@@ -2157,6 +2280,10 @@ th.right {
     renderEligibility();
     renderDevices();
     renderAccount();
+    renderConnect();
+    renderNotifications();
+    renderStatements();
+    renderPairInvite();
     renderAppeals();
     updateTabBadges();
   }
@@ -2187,6 +2314,11 @@ th.right {
       var open = safeArray((state.appeals || {}).appeals).filter(function (a) { return a && a.status === "open"; }).length;
       appealBadge.textContent = open ? String(open) : "";
     }
+    var ntfBadge = $("tb-notifications");
+    if (ntfBadge) {
+      var unread = Number((state.notifications || {}).unread) || 0;
+      ntfBadge.textContent = unread ? String(unread) : "";
+    }
   }
 
   function renderTermsBanner() {
@@ -2197,7 +2329,7 @@ th.right {
       el.innerHTML = "";
       return;
     }
-    var version = (state.terms && state.terms.terms_version) || "当前版本";
+    var version = (state.announcements && state.announcements.terms_version) || (state.terms && state.terms.terms_version) || "当前版本";
     var url = (state.terms && state.terms.terms_url) || "/terms.html";
     el.className = "banner";
     el.innerHTML = "<div><b>需要重新确认平台条款（" + esc(version) + "）</b>：" +
@@ -2523,6 +2655,232 @@ th.right {
     }).join("");
   }
 
+  function renderConnect() {
+    var summaryEl = $("connect-summary");
+    var configEl = $("connect-config");
+    var usageEl = $("connect-usage");
+    if (!summaryEl || !configEl || !usageEl) return;
+    var conn = state.connection;
+    if (!conn) {
+      summaryEl.innerHTML = '<div class="empty small">当前后端未提供连接配置接口</div>';
+      configEl.innerHTML = "";
+      usageEl.innerHTML = "";
+      return;
+    }
+    var endpoint = conn.endpoint || "<尚未配置入口域名>";
+    summaryEl.innerHTML = "<div class=\"card-head\"><h3>消费入口</h3>" +
+      (conn.configured ? badge("ok", "已配置") : badge("warn", "待配置入口域名")) +
+      (conn.consumption_enabled ? badge("info", "消费已启用") : badge("neutral", "消费暂未启用")) + "</div>" +
+      kv("入口地址", '<span class="mono">' + esc(endpoint) + "</span>") +
+      kv("端口", '<span class="mono">' + esc(conn.port || 443) + "</span>") +
+      '<p class="hint" style="margin-top:12px">代理用户名即 <span class="mono">cred_</span> 凭证标识，可在 Clash / Mihomo 等客户端中配合一次性代理密码使用；支持 <span class="mono">-region-xx</span> 等目标后缀。</p>';
+
+    var creds = safeArray(conn.credentials);
+    var credRows = creds.length
+      ? creds.map(function (c) {
+          return "<tr>" +
+            '<td><span class="mono">' + esc(c.proxy_user) + "</span></td>" +
+            "<td>" + esc(c.label || "\u2014") + "</td>" +
+            "<td>" + (c.can_dial ? badge("ok", "可拨号") : badge("neutral", "已吊销")) + "</td>" +
+            '<td class="right">' + esc(c.available_points) + "</td>" +
+            "<td>" + (c.can_dial
+              ? '<button type="button" class="btn ghost sm" data-action="rotate-credential" data-id="' + esc(c.credential_hash) + '">轮换密码</button>' +
+                ' <button type="button" class="btn ghost sm" data-action="revoke-consumer" data-id="' + esc(c.credential_hash) + '">吊销</button>'
+              : '<span class="muted">\u2014</span>') + "</td>" +
+            "</tr>";
+        }).join("")
+      : '<tr><td colspan="5"><div class="empty small">尚未签发消费凭证，请在「账号与安全」自助签发</div></td></tr>';
+    configEl.innerHTML = "<div class=\"card-head\"><h3>客户端配置片段</h3>" +
+      '<button type="button" class="btn ghost sm" data-action="copy-template">复制模板</button></div>' +
+      '<pre class="config-code" id="clash-template">' + esc(conn.clash_template || "") + "</pre>" +
+      '<div class="table-wrap" style="margin-top:14px"><table><thead><tr><th>代理用户名</th><th>备注</th><th>状态</th><th class="right">可用积分</th><th>操作</th></tr></thead><tbody>' + credRows + "</tbody></table></div>" +
+      '<p class="hint" style="margin-top:10px">' + esc(conn.notice || "") + "</p>";
+
+    var usage = state.usage || {};
+    var daily = safeArray(usage.daily);
+    var usageRows = daily.length
+      ? daily.map(function (d) {
+          return "<tr><td>" + esc(d.date) + "</td>" +
+            '<td class="right">' + esc(d.points) + "</td>" +
+            '<td class="right">' + esc(d.billable_bytes) + "</td>" +
+            '<td class="right">' + esc(d.sessions) + "</td></tr>";
+        }).join("")
+      : '<tr><td colspan="4"><div class="empty small">近 7 天暂无已结算消费</div></td></tr>';
+    usageEl.innerHTML = "<div class=\"card-head\"><h3>近 7 天用量</h3><span class=\"hint\">" +
+      esc(usage.from_date || "\u2014") + " ~ " + esc(usage.to_date || "\u2014") + "</span></div>" +
+      kv("累计消费积分", '<span class="mono">' + esc(usage.total_points || 0) + "</span>") +
+      kv("累计计费流量（字节）", '<span class="mono">' + esc(usage.total_billable_bytes || 0) + "</span>") +
+      '<div class="table-wrap" style="margin-top:14px"><table><thead><tr><th>UTC 日</th><th class="right">消费积分</th><th class="right">计费字节</th><th class="right">连接数</th></tr></thead><tbody>' + usageRows + "</tbody></table></div>";
+  }
+
+  function showSecretModal(payload, title) {
+    var user = String(payload.proxy_user || "");
+    var pass = String(payload.proxy_pass || "");
+    var tpl = (state.connection && state.connection.clash_template) || "";
+    var snippet = tpl.replace("<proxy_user>", user).replace("<proxy_pass>", pass);
+    var modal = openModal(
+      '<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true" aria-label="' + esc(title) + '">' +
+      "<h3>" + esc(title) + "</h3>" +
+      "<p>此代理密码仅显示一次，关闭后无法再次查看；如需新密码请轮换凭证。可将下方片段直接填入客户端。</p>" +
+      '<div class="secret-box"><div>代理用户名：<code>' + esc(user) + "</code></div>" +
+      '<div>代理密码：<code>' + esc(pass) + "</code></div></div>" +
+      '<pre class="config-code">' + esc(snippet) + "</pre>" +
+      '<div class="modal-actions">' +
+      '<button type="button" class="btn" data-action="copy-secret" data-copy="' + esc(snippet) + '">复制配置片段</button>' +
+      '<button type="button" class="btn primary" data-dialog="done">我已保存</button>' +
+      "</div></div></div>"
+    );
+    attachModalKeys(modal, closeModal);
+    modal.parentNode.addEventListener("click", function (e) {
+      if (e.target === e.currentTarget) closeModal();
+    });
+    var done = modal.querySelector('[data-dialog="done"]');
+    if (done) {
+      done.onclick = function () { closeModal(); refreshAll(); };
+    }
+    try { if (done) done.focus(); } catch (e) { /* ignore */ }
+  }
+
+  var NOTIFICATION_KIND_TEXT = {
+    "appeal_resolved": "申诉结案",
+    "terms_updated": "条款升级",
+    "credential_revoked": "凭证吊销",
+    "credential_rotated": "密码轮换",
+    "eligibility_changed": "资格变化",
+    "points_unfrozen": "积分解冻",
+    "announcement": "平台公告"
+  };
+
+  function renderNotifications() {
+    var listEl = $("notification-list");
+    var prefsEl = $("notification-prefs");
+    var annEl = $("announcement-list");
+    if (!listEl || !prefsEl || !annEl) return;
+    var data = state.notifications;
+    var items = safeArray(data && data.notifications);
+    var rows = items.length
+      ? items.map(function (n) {
+          var kind = NOTIFICATION_KIND_TEXT[n.kind] || n.kind || "通知";
+          return "<tr>" +
+            "<td>" + (n.read_ts_ms ? badge("neutral", "已读") : badge("info", "未读")) + "</td>" +
+            "<td>" + esc(kind) + "</td>" +
+            "<td><b>" + esc(n.title) + "</b><span class=\"cell-sub\">" + esc(n.body || "") + "</span></td>" +
+            '<td class="nowrap">' + esc(fmtTime(n.created_ts_ms)) + "</td>" +
+            "<td>" + (n.read_ts_ms ? '<span class="muted">\u2014</span>' :
+              '<button type="button" class="btn ghost sm" data-action="read-notification" data-id="' + esc(n.id) + '">标为已读</button>') + "</td>" +
+            "</tr>";
+        }).join("")
+      : '<tr><td colspan="5"><div class="empty small">暂无站内通知</div></td></tr>';
+    listEl.innerHTML = "<div class=\"card-head\"><h3>站内收件箱</h3>" +
+      "<span class=\"hint\">未读 " + esc((data && data.unread) || 0) + " / " + esc((data && data.total) || 0) + "</span>" +
+      '<button type="button" class="btn ghost sm" data-action="read-all-notifications">全部已读</button></div>' +
+      '<div class="table-wrap"><table><thead><tr><th>状态</th><th>类型</th><th>内容</th><th>时间</th><th>操作</th></tr></thead><tbody>' + rows + "</tbody></table></div>";
+
+    var prefs = state.notificationPrefs;
+    var muted = safeArray(prefs && prefs.muted_kinds);
+    var kinds = safeArray(prefs && prefs.available_kinds);
+    prefsEl.innerHTML = "<div class=\"card-head\"><h3>通知偏好</h3>" +
+      (prefs ? badge("ok", prefs.enabled ? "已开启" : "已关闭") : badge("neutral", "默认全部开启")) + "</div>" +
+      "<p class=\"hint\">站内收件箱可整体关闭或按类别静音；关闭后不影响申诉处理与条款重确认要求。</p>" +
+      '<div class="form-actions">' +
+      '<button type="button" class="btn" data-action="toggle-notification-master">' +
+      (prefs && !prefs.enabled ? "重新开启站内通知" : "关闭全部站内通知") + "</button></div>" +
+      (kinds.length
+        ? '<div class="pref-grid">' + kinds.map(function (k) {
+            var checked = muted.indexOf(k) < 0 && (!prefs || prefs.enabled);
+            return '<label class="pref-item"><input type="checkbox" data-action="toggle-notification-kind" data-kind="' + esc(k) + '"' +
+              (checked ? " checked" : "") + (prefs && !prefs.enabled ? " disabled" : "") + "> " +
+              esc(NOTIFICATION_KIND_TEXT[k] || k) + "</label>";
+          }).join("") + "</div>"
+        : "");
+
+    var anns = state.announcements || {};
+    var visible = safeArray(anns.announcements);
+    var history = safeArray(anns.history);
+    var annRows = visible.length
+      ? visible.map(function (a) {
+          return "<tr><td><span class=\"mono\">" + esc(a.version) + "</span></td>" +
+            "<td>" + esc(a.title) + "<span class=\"cell-sub\">" + esc(a.summary || "") + "</span></td>" +
+            "<td>" + (a.pending ? badge("warn", "过渡期") : badge("ok", "已生效")) + "</td>" +
+            "<td>" + (a.requires_reaccept ? badge("info", "需重确认") : '<span class="muted">\u2014</span>') + "</td></tr>";
+        }).join("")
+      : '<tr><td colspan="4"><div class="empty small">暂无生效公告</div></td></tr>';
+    annEl.innerHTML = "<div class=\"card-head\"><h3>条款与积分规则变更</h3>" +
+      '<span class="hint">当前条款 ' + esc(anns.terms_version || "\u2014") + "</span></div>" +
+      '<div class="table-wrap"><table><thead><tr><th>版本</th><th>说明</th><th>状态</th><th>确认</th></tr></thead><tbody>' + annRows + "</tbody></table></div>" +
+      (history.length
+        ? '<p class="hint" style="margin-top:10px">历史版本：' + history.map(function (h) {
+            return esc(h.version) + "（" + esc(fmtTime(h.effective_ts_ms)) + "）";
+          }).join(" · ") + "</p>"
+        : "");
+  }
+
+  function renderStatements() {
+    var summaryEl = $("statement-summary");
+    var tbody = $("statement-rows");
+    var formEl = $("statement-dispute-card");
+    if (!summaryEl || !tbody || !formEl) return;
+    var st = state.statements;
+    if (!st) {
+      summaryEl.innerHTML = '<div class="empty small">当前后端未提供用户侧对账接口</div>';
+      tbody.innerHTML = "";
+      formEl.innerHTML = "";
+      return;
+    }
+    var windowDays = st.dispute_window_days || 7;
+    summaryEl.innerHTML = "<div class=\"card-head\"><h3>结算周期与争议窗口</h3>" +
+      badge("info", "UTC 自然日") + "</div>" +
+      kv("争议窗口", '<span class="mono">' + esc(windowDays) + " 天</span>") +
+      kv("未结申诉", '<span class="mono">' + esc(st.open_appeals || 0) + "</span>") +
+      '<p class="hint" style="margin-top:12px">统计积分仅在平台内闭环，不提现、不转让；结算争议由运营人工核验并可按申诉规则冲正。</p>' +
+      (safeArray(st.adjustments).length
+        ? '<div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>调整日</th><th class="right">积分</th><th>原因</th></tr></thead><tbody>' +
+          safeArray(st.adjustments).map(function (a) {
+            return "<tr><td>" + esc(a.date) + '</td><td class="right">' + esc(a.amount) + "</td><td>" + esc(a.reason || "\u2014") + "</td></tr>";
+          }).join("") + "</tbody></table></div>"
+        : "");
+    var periods = safeArray(st.periods);
+    tbody.innerHTML = periods.length
+      ? periods.map(function (p) {
+          return "<tr><td>" + esc(p.date) + "</td>" +
+            '<td class="right">' + esc(p.contributed) + "</td>" +
+            '<td class="right">' + esc(p.consumed) + "</td>" +
+            '<td class="right">' + esc(p.transferred_in) + "</td>" +
+            '<td class="right">' + esc(p.transferred_out) + "</td>" +
+            '<td class="right">' + esc(p.fees) + "</td>" +
+            "<td>" + (p.dispute_open
+              ? badge("ok", "可争议至 " + esc(p.dispute_deadline_date))
+              : badge("neutral", "已过窗口")) + "</td></tr>";
+        }).join("")
+      : '<tr><td colspan="7"><div class="empty small">近 30 天暂无结算日明细</div></td></tr>';
+    var today = new Date().toISOString().slice(0, 10);
+    formEl.innerHTML = "<h3>对具体结算日发起争议</h3>" +
+      '<form id="statement-dispute-form" class="form-grid">' +
+      '<label>结算日（UTC）<input id="dispute-date" name="statement_date" type="date" value="' + esc(today) + '" required></label>' +
+      '<label class="full">争议说明<textarea id="dispute-detail" name="detail" rows="3" maxlength="2000" placeholder="请说明对应连接或流水情况，不要填写密码或令牌"></textarea></label>' +
+      '<div class="form-actions full"><button type="submit" class="btn primary"' + (state.termsBlocked ? " disabled" : "") + '>提交结算争议</button></div></form>' +
+      '<div id="dispute-error" class="form-error"></div>';
+  }
+
+  function renderPairInvite() {
+    var el = $("pair-invite");
+    if (!el) return;
+    var limits = state.inviteLimits;
+    if (!limits) {
+      el.innerHTML = '<div class="empty small">当前后端未提供自助邀请额度</div>';
+      return;
+    }
+    el.innerHTML = "<div class=\"card-head\"><h3>邀请好友贡献闲置算力</h3>" +
+      (limits.eligible ? badge("ok", "可生成") : badge("neutral", "暂不可用")) + "</div>" +
+      "<p class=\"hint\">老用户可限额生成一次性入网邀请码（每日 " + esc(limits.daily_limit) +
+      " 个、累计 " + esc(limits.total_limit) + " 个）；邀请不产生积分返利，也不设多级分销。</p>" +
+      kv("今日已用", '<span class="mono">' + esc(limits.used_today) + " / " + esc(limits.daily_limit) + "</span>") +
+      kv("累计已用", '<span class="mono">' + esc(limits.used_total) + " / " + esc(limits.total_limit) + "</span>") +
+      '<div class="form-actions" style="margin-top:12px">' +
+      '<button type="button" class="btn" data-action="self-invite"' +
+      (!limits.eligible || state.termsBlocked ? " disabled" : "") + '>生成邀请码</button></div>';
+  }
+
   // ── actions ───────────────────────────────────────────────────
   function switchTab(tab) {
     var known = TABS;
@@ -2688,7 +3046,8 @@ th.right {
   }
 
   function acceptTerms() {
-    var version = (state.terms && state.terms.terms_version) || "";
+    var version = (state.announcements && state.announcements.terms_version) ||
+      (state.terms && state.terms.terms_version) || "";
     if (!version) {
       toast("条款版本未加载，请稍后重试", "error");
       return Promise.resolve();
@@ -2725,7 +3084,95 @@ th.right {
     if (action === "delete-contact") { return deleteContact(btn.dataset.id || ""); }
     if (action === "revoke-credential") { return revokeCredential(btn.dataset.id || ""); }
     if (action === "revoke-session") { return revokeSession(btn.dataset.id || ""); }
+    if (action === "rotate-credential") { return rotateCredential(btn.dataset.id || ""); }
+    if (action === "revoke-consumer") { return revokeConsumer(btn.dataset.id || ""); }
+    if (action === "copy-template") {
+      var tpl = $("clash-template");
+      return copyText(tpl ? tpl.textContent : "", "已复制配置模板");
+    }
+    if (action === "copy-secret") { return copyText(btn.dataset.copy || "", "已复制配置片段"); }
+    if (action === "read-notification") { return markNotificationRead(btn.dataset.id || ""); }
+    if (action === "read-all-notifications") { return markAllNotificationsRead(); }
+    if (action === "toggle-notification-master") { return toggleNotificationMaster(); }
+    if (action === "self-invite") { return issueSelfInvite(); }
     return Promise.resolve();
+  }
+
+  function rotateCredential(hash) {
+    return accountApi(accountPath("credentials/" + encodeURIComponent(hash) + "/rotate"), { method: "POST" })
+      .then(function (payload) {
+        toast("代理密码已轮换，旧密码立即失效", "success");
+        showSecretModal(payload, "新代理密码（仅显示一次）");
+      }).catch(function (err) {
+        if (err instanceof AuthError) { onUnauthorized(); return; }
+        toast(err.message || "轮换失败", "error");
+      });
+  }
+
+  function revokeConsumer(hash) {
+    return formDialog({
+      title: "吊销消费凭证",
+      body: "吊销后该凭证立即无法拨号，历史账本与余额保留。确认继续？",
+      okLabel: "确认吊销",
+      danger: true
+    }).then(function (confirmed) {
+      if (!confirmed) return;
+      return accountApi(accountPath("credentials/" + encodeURIComponent(hash)), { method: "DELETE" })
+        .then(function () { toast("消费凭证已吊销", "success"); return refreshAll(); })
+        .catch(function (err) {
+          if (err instanceof AuthError) { onUnauthorized(); return; }
+          toast(err.message || "吊销失败", "error");
+        });
+    });
+  }
+
+  function markNotificationRead(id) {
+    return accountApi(accountPath("notifications/" + encodeURIComponent(id) + "/read"), { method: "POST" })
+      .then(function () { return refreshAll(); });
+  }
+
+  function markAllNotificationsRead() {
+    return accountApi(accountPath("notifications/read-all"), { method: "POST" })
+      .then(function () { toast("已全部标为已读", "success"); return refreshAll(); });
+  }
+
+  function saveNotificationPrefs(enabled, muted) {
+    return accountApi(accountPath("notifications/preferences"), {
+      method: "PUT",
+      body: { enabled: enabled, muted_kinds: muted }
+    }).then(function () { return refreshAll(); });
+  }
+
+  function toggleNotificationMaster() {
+    var prefs = state.notificationPrefs || {};
+    var enabled = !prefs.enabled;
+    var muted = safeArray(prefs.muted_kinds);
+    return saveNotificationPrefs(enabled, muted).then(function () {
+      toast(enabled ? "站内通知已开启" : "站内通知已关闭", "success");
+    });
+  }
+
+  function issueSelfInvite() {
+    return accountApi(accountPath("invites"), { method: "POST", body: {} })
+      .then(function (payload) {
+        var modal = openModal(
+          '<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true" aria-label="自助邀请码">' +
+          "<h3>邀请码已生成</h3>" +
+          "<p>此邀请码 24 小时内有效、仅限 1 台设备入网，请发给对方在客户端或入网引导中使用。</p>" +
+          '<div class="secret-box"><code>' + esc(payload.invite_code) + "</code></div>" +
+          '<div class="modal-actions">' +
+          '<button type="button" class="btn" data-action="copy-secret" data-copy="' + esc(payload.invite_code) + '">复制邀请码</button>' +
+          '<button type="button" class="btn primary" data-dialog="done">我已保存</button>' +
+          "</div></div></div>"
+        );
+        attachModalKeys(modal, closeModal);
+        modal.parentNode.addEventListener("click", function (e) {
+          if (e.target === e.currentTarget) closeModal();
+        });
+        var done = modal.querySelector('[data-dialog="done"]');
+        if (done) done.onclick = closeModal;
+        return refreshAll();
+      });
   }
 
   // ── theme ─────────────────────────────────────────────────────
@@ -2811,6 +3258,16 @@ th.right {
         state.limit = next;
         refreshAll();
       }
+      if (e.target.dataset && e.target.dataset.action === "toggle-notification-kind") {
+        var muted = [];
+        var boxes = document.querySelectorAll('[data-action="toggle-notification-kind"]');
+        for (var k = 0; k < boxes.length; k += 1) {
+          if (!boxes[k].checked) muted.push(boxes[k].dataset.kind);
+        }
+        saveNotificationPrefs(true, muted).catch(function (err) {
+          toast(err.message || "保存通知偏好失败", "error");
+        });
+      }
     });
 
     document.addEventListener("submit", function (e) {
@@ -2835,14 +3292,37 @@ th.right {
         accountApi(accountPath("credentials"), {
           method: "POST",
           body: { label: label, credential_hash: hash || undefined }
-        }).then(function () {
+        }).then(function (payload) {
           errorEl.textContent = "";
           if ($("credential-hash")) $("credential-hash").value = "";
+          if ($("credential-label")) $("credential-label").value = "";
           toast(hash ? "消费凭证已绑定" : "消费凭证已自助签发", "success");
-          return refreshAll();
+          return refreshAll().then(function () {
+            if (payload && payload.proxy_pass) showSecretModal(payload, "代理密码（仅显示一次）");
+          });
         }).catch(function (err) {
           if (err instanceof AuthError) { onUnauthorized(); return; }
           errorEl.textContent = err.message || "操作失败";
+        });
+        return;
+      }
+      if (form.id === "statement-dispute-form") {
+        e.preventDefault();
+        var date = ($("dispute-date") || {}).value.trim();
+        var detail = ($("dispute-detail") || {}).value.trim();
+        var errorEl = $("dispute-error");
+        if (!date || !detail) { errorEl.textContent = "请填写结算日与争议说明"; return; }
+        accountApi(accountPath("statements/dispute"), {
+          method: "POST",
+          body: { statement_date: date, detail: detail }
+        }).then(function () {
+          errorEl.textContent = "";
+          if ($("dispute-detail")) $("dispute-detail").value = "";
+          toast("结算争议已提交，结案后将通过站内通知送达", "success");
+          return refreshAll();
+        }).catch(function (err) {
+          if (err instanceof AuthError) { onUnauthorized(); return; }
+          errorEl.textContent = err.message || "提交争议失败";
         });
         return;
       }

@@ -12,7 +12,7 @@ test('inline script parses', () => {
 });
 
 test('shell ships every operator tab and an empty token input', () => {
-  for (const tab of ['overview', 'invites', 'accounts', 'user-accounts', 'appeals', 'edges', 'risk', 'compliance', 'rates', 'reports']) {
+  for (const tab of ['overview', 'invites', 'accounts', 'user-accounts', 'appeals', 'edges', 'risk', 'compliance', 'rates', 'reports', 'announcements']) {
     assert.match(html, new RegExp(`data-tab="${tab}"`), `missing tab ${tab}`);
     assert.match(html, new RegExp(`id="panel-${tab}"`), `missing panel ${tab}`);
   }
@@ -51,6 +51,8 @@ test('write actions call the existing billing endpoints with encoded path segmen
   assert.match(script, /billingPath\("appeals\?limit=200"\)/);
   assert.match(script, /billingPath\("appeals\/" \+ encodeURIComponent\(ticketId\) \+ "\/resolve"\)/);
   assert.match(script, /billingPath\("user-accounts\/" \+ encodeURIComponent\(accountId\) \+ "\/devices\/"/);
+  assert.match(script, /billingPath\("announcements"\)/);
+  assert.match(script, /billingPath\("announcements\/" \+ encodeURIComponent\(version\) \+ "\/activate"\)/);
 });
 
 test('natural-person views show masked contacts only and invite form supports direct account attribution', () => {

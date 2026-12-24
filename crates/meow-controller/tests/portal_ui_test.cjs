@@ -95,7 +95,29 @@ test('login session list and single-session revocation are wired', () => {
   assert.match(script, /function revokeSession\(sessionId\)/);
   assert.match(script, /if \(action === "revoke-session"\)/);
   assert.match(script, /s\.current \? badge\("info", "当前会话"\)/);
-  assert.match(script, /key === "sessions"\) && err\.status === 404/);
+  assert.match(script, /key === "sessions" \|\|[\s\S]*?err\.status === 404/);
+});
+
+test('P0-3 connection/usage and P1 notifications/statements/invites are wired', () => {
+  for (const tab of ['connect', 'notifications', 'statements']) {
+    assert.match(html, new RegExp(`data-tab="${tab}"`), `missing tab ${tab}`);
+    assert.match(html, new RegExp(`id="panel-${tab}"`), `missing panel ${tab}`);
+  }
+  assert.match(html, /id="tb-notifications"/);
+  assert.match(html, /id="pair-invite"/);
+  assert.match(script, /connection: accountPath\("connection"\)/);
+  assert.match(script, /usage: accountPath\("usage"\) \+ "\?days=7"/);
+  assert.match(script, /notifications: accountPath\("notifications"\) \+ "\?limit=50"/);
+  assert.match(script, /notificationPrefs: accountPath\("notifications\/preferences"\)/);
+  assert.match(script, /announcements: accountPath\("announcements"\)/);
+  assert.match(script, /statements: accountPath\("statements"\) \+ "\?days=30"/);
+  assert.match(script, /inviteLimits: accountPath\("invites"\)/);
+  assert.match(script, /function showSecretModal\(/);
+  assert.match(script, /data-action="rotate-credential"/);
+  assert.match(script, /data-action="revoke-consumer"/);
+  assert.match(html, /id="statement-dispute-card"/);
+  assert.match(script, /form\.id === "statement-dispute-form"/);
+  assert.match(script, /data-action="self-invite"/);
 });
 
 test('tabs support keyboard navigation and dialogs trap focus', () => {

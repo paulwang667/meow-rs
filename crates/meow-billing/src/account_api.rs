@@ -24,14 +24,21 @@ use crate::account::{
     generate_pairing_code, generate_proxy_pass, generate_refresh_token, hash_contact, mask_contact,
     validate_consumer_credential_hash, validate_contact, AccountScope, AppealTicket,
     ConsumerCredential, Contact, PairingCode, RefreshSession, ACCESS_TOKEN_PREFIX,
-    ACCESS_TOKEN_TTL_MS, CURRENT_PLATFORM_TERMS_VERSION, CURRENT_PRIVACY_VERSION,
-    DEVICE_TOKEN_PREFIX, MAX_ACTIVE_PAIRING_CODES, PAIRING_CODE_PREFIX, PAIRING_CODE_TTL_MS,
-    REFRESH_TOKEN_PREFIX, REFRESH_TOKEN_TTL_MS,
+    ACCESS_TOKEN_TTL_MS, CURRENT_PRIVACY_VERSION, DEVICE_TOKEN_PREFIX, MAX_ACTIVE_PAIRING_CODES,
+    PAIRING_CODE_PREFIX, PAIRING_CODE_TTL_MS, REFRESH_TOKEN_PREFIX, REFRESH_TOKEN_TTL_MS,
+};
+use crate::account_experience::{
+    account_accepts_effective_terms, effective_terms_version, push_notification, NotificationPrefs,
+    SelfInviteIssuance, NOTIFICATION_CREDENTIAL_REVOKED, NOTIFICATION_CREDENTIAL_ROTATED,
+    NOTIFICATION_KINDS,
 };
 use crate::api::{now_ms, ApiError, BillingApiState, BillingAuditRecord};
 use crate::ledger::{consumer_account, provider_account};
 use crate::model::{BillingError, EntryKind, EntryState, LedgerEntry};
-use crate::onboarding::{hash_invite_code, WALLET_TOKEN_PREFIX};
+use crate::onboarding::{
+    hash_invite_code, issue_invite, InviteBootstrap, NewInvite, WALLET_TOKEN_PREFIX,
+};
+use crate::report::parse_utc_date;
 use crate::risk::utc_day;
 
 const REFRESH_COOKIE: &str = "meow_rfr";
@@ -43,6 +50,31 @@ const MAX_APPEAL_DETAIL: usize = 2000;
 pub fn account_router(state: BillingApiState) -> Router {
     Router::new()
         .route("/api/v1/account/terms", get(get_terms))
+        .route("/api/v1/account/announcements", get(get_announcements))
+        .route("/api/v1/account/connection", get(get_connection))
+        .route("/api/v1/account/usage", get(get_usage))
+        .route("/api/v1/account/statements", get(get_statements))
+        .route(
+            "/api/v1/account/statements/dispute",
+            post(post_statement_dispute),
+        )
+        .route("/api/v1/account/notifications", get(get_notifications))
+        .route(
+            "/api/v1/account/notifications/read-all",
+            post(post_read_all_notifications),
+        )
+        .route(
+            "/api/v1/account/notifications/preferences",
+            get(get_notification_preferences).put(put_notification_preferences),
+        )
+        .route(
+            "/api/v1/account/notifications/{notification_id}/read",
+            post(post_read_notification),
+        )
+        .route(
+            "/api/v1/account/invites",
+            get(get_self_invite_limits).post(post_self_invite),
+        )
         .route("/api/v1/account/pair", post(post_pair))
         .route("/api/v1/account/pairing-codes", post(post_pairing_code))
         .route("/api/v1/account/refresh", post(post_refresh))
@@ -190,10 +222,7 @@ fn require_account(
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
     if require_terms {
         let snap = state.accounts.snapshot();
-        if snap
-            .find_account(&scope.account_id)
-            .is_none_or(|acc| !acc.accepts_current_terms())
-        {
+        if !account_accepts_effective_terms(&snap, &scope.account_id, now_ms()) {
             return Err(ApiError(StatusCode::FORBIDDEN, "terms_required"));
         }
     }
@@ -258,15 +287,15 @@ fn pairing_issuer(headers: &HeaderMap, state: &BillingApiState) -> Option<Pairin
 
 #[derive(Serialize)]
 struct TermsView {
-    terms_version: &'static str,
+    terms_version: String,
     privacy_version: &'static str,
     terms_url: &'static str,
     privacy_url: &'static str,
 }
 
-async fn get_terms() -> Json<TermsView> {
+async fn get_terms(State(state): State<BillingApiState>) -> Json<TermsView> {
     Json(TermsView {
-        terms_version: CURRENT_PLATFORM_TERMS_VERSION,
+        terms_version: effective_terms_version(&state.accounts.snapshot(), now_ms()),
         privacy_version: CURRENT_PRIVACY_VERSION,
         terms_url: "/terms.html",
         privacy_url: "/terms.html#privacy",
@@ -368,7 +397,7 @@ struct PairResponse {
     owner_id: String,
     subject_id: String,
     must_accept_terms: bool,
-    terms_version: &'static str,
+    terms_version: String,
 }
 
 /// `POST /api/v1/account/pair` — exchange a single-use `pair-` code for an
@@ -403,7 +432,7 @@ async fn post_pair(
                 account.account_id.clone(),
                 account.owner_id.clone(),
                 account.subject_id.clone(),
-                !account.accepts_current_terms(),
+                !account_accepts_effective_terms(snapshot, &account.account_id, ts),
             );
             snapshot.pairing_codes[idx].used_ts_ms = Some(ts);
             snapshot.sessions.push(RefreshSession {
@@ -424,7 +453,7 @@ async fn post_pair(
                 owner_id,
                 subject_id,
                 must_accept_terms,
-                terms_version: CURRENT_PLATFORM_TERMS_VERSION,
+                terms_version: effective_terms_version(snapshot, ts),
             });
             Ok(())
         })
@@ -464,11 +493,9 @@ async fn post_refresh(
     let refresh_token = generate_refresh_token();
     let access_hash = hash_invite_code(&access_token);
     let refresh_hash = hash_invite_code(&refresh_token);
-    let must_accept_terms = state
-        .accounts
-        .snapshot()
-        .find_account(&session.account_id)
-        .is_none_or(|acc| !acc.accepts_current_terms());
+    let snapshot = state.accounts.snapshot();
+    let must_accept_terms = !account_accepts_effective_terms(&snapshot, &session.account_id, ts);
+    let terms_version = effective_terms_version(&snapshot, ts);
     state
         .accounts
         .update(&mut |snapshot| {
@@ -497,7 +524,7 @@ async fn post_refresh(
             "token_type": "Bearer",
             "expires_in_ms": ACCESS_TOKEN_TTL_MS,
             "must_accept_terms": must_accept_terms,
-            "terms_version": CURRENT_PLATFORM_TERMS_VERSION,
+            "terms_version": terms_version,
         })),
         &refresh_token,
         REFRESH_TOKEN_TTL_MS / 1000,
@@ -1152,6 +1179,7 @@ async fn post_rotate_credential(
     validate_consumer_credential_hash(credential_hash.trim())
         .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid_credential_hash"))?;
     let pass = generate_proxy_pass();
+    let ts = now_ms();
     state
         .accounts
         .update(&mut |snapshot| {
@@ -1165,6 +1193,15 @@ async fn post_rotate_credential(
                 })
                 .ok_or("credential_not_found")?;
             cred.set_proxy_pass(&state.account_secret, &pass);
+            push_notification(
+                snapshot,
+                &scope.account_id,
+                NOTIFICATION_CREDENTIAL_ROTATED,
+                "消费凭证密码已轮换",
+                "旧代理密码已失效，请使用新密码更新客户端配置。",
+                Some("/portal"),
+                ts,
+            );
             Ok(())
         })
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "credential_not_found"))?;
@@ -1206,6 +1243,15 @@ async fn delete_credential(
                 })
                 .ok_or("credential_not_found")?;
             cred.revoke(ts);
+            push_notification(
+                snapshot,
+                &scope.account_id,
+                NOTIFICATION_CREDENTIAL_REVOKED,
+                "消费凭证已吊销",
+                "该凭证已无法拨号，历史账本与余额保留。",
+                Some("/portal"),
+                ts,
+            );
             Ok(())
         })
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "credential_not_found"))?;
@@ -1292,13 +1338,14 @@ async fn post_accept_terms(
     Json(body): Json<AcceptTermsRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let scope = require_account(&headers, &state, false)?;
-    if body.terms_version != CURRENT_PLATFORM_TERMS_VERSION {
+    let ts = now_ms();
+    let effective = effective_terms_version(&state.accounts.snapshot(), ts);
+    if body.terms_version != effective {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "unsupported_terms_version",
         ));
     }
-    let ts = now_ms();
     state
         .accounts
         .update(&mut |snapshot| {
@@ -1610,6 +1657,7 @@ async fn post_appeal(
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_appeal"));
     }
     let ts = now_ms();
+    let ticket_id = format!("apl_{}", generate_account_id().trim_start_matches("acct_"));
     state
         .accounts
         .update(&mut |snapshot| {
@@ -1622,7 +1670,7 @@ async fn post_appeal(
                 return Err("appeal limit reached".into());
             }
             snapshot.appeals.push(AppealTicket {
-                ticket_id: generate_account_id(),
+                ticket_id: ticket_id.clone(),
                 account_id: scope.account_id.clone(),
                 kind: body.kind.clone(),
                 detail: body.detail.trim().to_owned(),
@@ -1639,11 +1687,11 @@ async fn post_appeal(
         &state,
         &account_actor(&scope),
         "billing.account.appeal.create",
-        &scope.account_id,
+        &ticket_id,
         "ok",
         Some(json!({ "kind": body.kind })),
     );
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "ticket_id": ticket_id })))
 }
 
 /// Close the account: revoke all sessions, devices and pairing codes and erase
@@ -1694,6 +1742,720 @@ async fn post_close(
         None,
     );
     Ok(with_refresh_cookie(Json(json!({ "ok": true })), "", 0))
+}
+
+// ---------------------------------------------------------------------------
+// P0-3 connection configuration & usage
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialQuery {
+    credential_hash: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsageQuery {
+    days: Option<u64>,
+    credential_hash: Option<String>,
+}
+
+fn clash_snippet(endpoint: &str, port: u16, proxy_user: &str) -> String {
+    format!(
+        "# 将 <proxy_pass> 替换为签发/轮换时一次性显示的代理密码\n\
+         proxies:\n  - name: 喵节点\n    type: socks5\n    server: {endpoint}\n    port: {port}\n    username: {proxy_user}\n    password: <proxy_pass>\n    udp: true\n"
+    )
+}
+
+/// `GET /api/v1/account/connection` — client-facing connection parameters.
+/// Plaintext passwords are never returned here; they appear only once on
+/// credential issue / rotate and can be substituted into the Clash snippet.
+async fn get_connection(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+    Query(query): Query<CredentialQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, false)?;
+    let snap = state.accounts.snapshot();
+    let endpoint = state.experience.portal_endpoint.clone();
+    let configured = endpoint.is_some();
+    let server = endpoint.as_deref().unwrap_or("<YOUR_ENDPOINT>");
+    let mut creds: Vec<Value> = snap
+        .consumer_credentials
+        .iter()
+        .filter(|cred| {
+            cred.account_id == scope.account_id
+                && cred.source == "self_issued"
+                && query
+                    .credential_hash
+                    .as_deref()
+                    .is_none_or(|hash| hash == cred.credential_hash)
+        })
+        .map(|cred| {
+            let available = state
+                .ledger
+                .account(&consumer_account(&cred.credential_hash))
+                .map_or(0, |(_, s)| s.available);
+            json!({
+                "credential_hash": cred.credential_hash,
+                "proxy_user": cred.credential_hash,
+                "label": cred.label,
+                "can_dial": cred.is_active(),
+                "available_points": available,
+            })
+        })
+        .collect();
+    creds.sort_by(|a, b| {
+        a["credential_hash"]
+            .as_str()
+            .cmp(&b["credential_hash"].as_str())
+    });
+    let first_user = creds
+        .first()
+        .and_then(|c| c["proxy_user"].as_str())
+        .unwrap_or("<proxy_user>");
+    Ok(Json(json!({
+        "endpoint": endpoint,
+        "port": state.experience.portal_port,
+        "configured": configured,
+        "consumption_enabled": state.consumption_enabled,
+        "credentials": creds,
+        "clash_template": clash_snippet(server, state.experience.portal_port, first_user),
+        "notice": "明文代理密码仅在签发或轮换时显示一次；如需新密码请轮换凭证。",
+    })))
+}
+
+/// `GET /api/v1/account/usage?days=7` — settled daily consumption by UTC day.
+async fn get_usage(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+    Query(query): Query<UsageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, false)?;
+    let days = query.days.unwrap_or(7).clamp(1, 90);
+    let now = now_ms();
+    let from = now.saturating_sub(days.saturating_mul(86_400_000));
+    let snap = state.accounts.snapshot();
+    let mut by_day: BTreeMap<u64, (i64, u64, BTreeSet<String>)> = BTreeMap::new();
+    let mut by_credential: BTreeMap<String, i64> = BTreeMap::new();
+    let mut total_points: i64 = 0;
+    let mut total_bytes: u64 = 0;
+    for cred in snap.consumer_credentials.iter().filter(|c| {
+        c.account_id == scope.account_id
+            && query
+                .credential_hash
+                .as_deref()
+                .is_none_or(|hash| hash == c.credential_hash)
+    }) {
+        let entries =
+            state
+                .ledger
+                .entries(&consumer_account(&cred.credential_hash), Some(from), None);
+        for entry in entries {
+            if entry.kind != EntryKind::Capture || entry.amount >= 0 {
+                continue;
+            }
+            let points = entry.amount.unsigned_abs() as i64;
+            let day = utc_day(entry.ts_ms);
+            let slot = by_day.entry(day).or_insert((0, 0, BTreeSet::new()));
+            slot.0 = slot.0.saturating_add(points);
+            slot.1 = slot.1.saturating_add(entry.billable_bytes);
+            slot.2.insert(entry.trace_id.clone());
+            *by_credential
+                .entry(cred.credential_hash.clone())
+                .or_default() += points;
+            total_points = total_points.saturating_add(points);
+            total_bytes = total_bytes.saturating_add(entry.billable_bytes);
+        }
+    }
+    let daily: Vec<Value> = by_day
+        .into_iter()
+        .map(|(day, (points, bytes, traces))| {
+            json!({
+                "date": crate::report::utc_date(day),
+                "points": points,
+                "billable_bytes": bytes,
+                "sessions": traces.len(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "days": days,
+        "from_date": crate::report::utc_date(utc_day(from)),
+        "to_date": crate::report::utc_date(utc_day(now)),
+        "total_points": total_points,
+        "total_billable_bytes": total_bytes,
+        "daily": daily,
+        "by_credential": by_credential,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// P1-1 in-app notifications & preferences
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListLimitQuery {
+    limit: Option<usize>,
+}
+
+async fn get_notifications(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+    Query(query): Query<ListLimitQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, false)?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let mut items: Vec<Value> = state
+        .accounts
+        .snapshot()
+        .notifications
+        .into_iter()
+        .filter(|n| n.account_id == scope.account_id)
+        .map(|n| {
+            json!({
+                "id": n.id,
+                "kind": n.kind,
+                "title": n.title,
+                "body": n.body,
+                "created_ts_ms": n.created_ts_ms,
+                "read_ts_ms": n.read_ts_ms,
+                "seq": n.seq,
+                "action_hint": n.action_hint,
+            })
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        b["created_ts_ms"]
+            .as_u64()
+            .cmp(&a["created_ts_ms"].as_u64())
+            .then_with(|| b["seq"].as_u64().cmp(&a["seq"].as_u64()))
+            .then_with(|| b["id"].as_str().cmp(&a["id"].as_str()))
+    });
+    let unread = items.iter().filter(|n| n["read_ts_ms"].is_null()).count();
+    let total = items.len();
+    items.truncate(limit);
+    Ok(Json(json!({
+        "total": total,
+        "unread": unread,
+        "limit": limit,
+        "notifications": items,
+    })))
+}
+
+async fn post_read_notification(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+    Path(notification_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, false)?;
+    let ts = now_ms();
+    let mut found = false;
+    state
+        .accounts
+        .update(&mut |snap| {
+            let item = snap
+                .notifications
+                .iter_mut()
+                .find(|n| n.id == notification_id && n.account_id == scope.account_id)
+                .ok_or("notification not found")?;
+            if item.read_ts_ms.is_none() {
+                item.read_ts_ms = Some(ts);
+            }
+            found = true;
+            Ok(())
+        })
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "notification_not_found"))?;
+    if !found {
+        return Err(ApiError(StatusCode::NOT_FOUND, "notification_not_found"));
+    }
+    Ok(Json(json!({ "ok": true, "read_ts_ms": ts })))
+}
+
+async fn post_read_all_notifications(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, false)?;
+    let ts = now_ms();
+    let mut updated = 0usize;
+    state
+        .accounts
+        .update(&mut |snap| {
+            for item in &mut snap.notifications {
+                if item.account_id == scope.account_id && item.read_ts_ms.is_none() {
+                    item.read_ts_ms = Some(ts);
+                    updated += 1;
+                }
+            }
+            Ok(())
+        })
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "account_update_failed"))?;
+    Ok(Json(json!({ "ok": true, "updated": updated })))
+}
+
+async fn get_notification_preferences(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, false)?;
+    let prefs = state
+        .accounts
+        .snapshot()
+        .notification_prefs
+        .into_iter()
+        .find(|p| p.account_id == scope.account_id);
+    Ok(Json(json!({
+        "enabled": prefs.as_ref().is_none_or(|p| p.enabled),
+        "muted_kinds": prefs.map_or_else(Vec::new, |p| p.muted_kinds),
+        "available_kinds": NOTIFICATION_KINDS,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotificationPreferencesRequest {
+    enabled: bool,
+    #[serde(default)]
+    muted_kinds: Vec<String>,
+}
+
+async fn put_notification_preferences(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+    Json(body): Json<NotificationPreferencesRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, false)?;
+    if body.muted_kinds.len() > NOTIFICATION_KINDS.len()
+        || body
+            .muted_kinds
+            .iter()
+            .any(|k| !NOTIFICATION_KINDS.contains(&k.as_str()))
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid_notification_kind",
+        ));
+    }
+    let mut muted: Vec<String> = body.muted_kinds;
+    muted.sort();
+    muted.dedup();
+    state
+        .accounts
+        .update(&mut |snap| {
+            if let Some(prefs) = snap
+                .notification_prefs
+                .iter_mut()
+                .find(|p| p.account_id == scope.account_id)
+            {
+                prefs.enabled = body.enabled;
+                prefs.muted_kinds = muted.clone();
+            } else {
+                snap.notification_prefs.push(NotificationPrefs {
+                    account_id: scope.account_id.clone(),
+                    enabled: body.enabled,
+                    muted_kinds: muted.clone(),
+                });
+            }
+            Ok(())
+        })
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "account_update_failed"))?;
+    audit(
+        &state,
+        &account_actor(&scope),
+        "billing.account.notification.preferences",
+        &scope.account_id,
+        "ok",
+        Some(json!({ "enabled": body.enabled, "muted_kinds": muted })),
+    );
+    Ok(Json(json!({
+        "enabled": body.enabled,
+        "muted_kinds": muted,
+        "available_kinds": NOTIFICATION_KINDS,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// P1-2 user statements & dispute window
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatementQuery {
+    days: Option<u64>,
+}
+
+async fn get_statements(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+    Query(query): Query<StatementQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, false)?;
+    let days = query.days.unwrap_or(30).clamp(1, 90);
+    let now = now_ms();
+    let today = utc_day(now);
+    let from = now.saturating_sub(days.saturating_mul(86_400_000));
+    let snap = state.accounts.snapshot();
+    let window = state.experience.dispute_window_days;
+    let provider = provider_account(&scope.owner_id);
+    let mut consumer_ids: Vec<String> = snap
+        .consumer_credentials
+        .iter()
+        .filter(|c| c.account_id == scope.account_id)
+        .map(|c| consumer_account(&c.credential_hash))
+        .collect();
+    consumer_ids.sort();
+    consumer_ids.dedup();
+
+    #[derive(Default)]
+    struct DayAgg {
+        contributed: i64,
+        consumed: i64,
+        transferred_in: i64,
+        transferred_out: i64,
+        fees: i64,
+    }
+    let mut agg: BTreeMap<u64, DayAgg> = BTreeMap::new();
+    let mut adjustments: Vec<Value> = Vec::new();
+    let mut all_entries = state.ledger.entries(&provider, Some(from), None);
+    for cid in &consumer_ids {
+        all_entries.extend(state.ledger.entries(cid, Some(from), None));
+    }
+    for entry in all_entries {
+        let a = agg.entry(utc_day(entry.ts_ms)).or_default();
+        let is_provider = entry.account_id == provider;
+        match entry.kind {
+            EntryKind::Capture if !is_provider && entry.amount < 0 => {
+                a.consumed = a
+                    .consumed
+                    .saturating_add(entry.amount.unsigned_abs() as i64);
+            }
+            EntryKind::Credit if is_provider && entry.amount > 0 => {
+                a.contributed = a.contributed.saturating_add(entry.amount);
+            }
+            EntryKind::Transfer if is_provider && entry.amount < 0 => {
+                a.transferred_out = a
+                    .transferred_out
+                    .saturating_add(entry.amount.unsigned_abs() as i64);
+            }
+            EntryKind::Transfer if !is_provider && entry.amount > 0 => {
+                a.transferred_in = a.transferred_in.saturating_add(entry.amount);
+            }
+            EntryKind::TransferFee if is_provider && entry.amount > 0 => {
+                a.fees = a.fees.saturating_add(entry.amount);
+            }
+            EntryKind::Reversal => {
+                adjustments.push(json!({
+                    "date": crate::report::utc_date(utc_day(entry.ts_ms)),
+                    "ts_ms": entry.ts_ms,
+                    "amount": entry.amount,
+                    "reason": entry.reason,
+                }));
+            }
+            _ => {}
+        }
+    }
+    let periods: Vec<Value> = agg
+        .into_iter()
+        .map(|(day, a)| {
+            let net = a.contributed - a.consumed - a.transferred_out - a.fees + a.transferred_in;
+            let dispute_deadline_day = day.saturating_add(window);
+            json!({
+                "date": crate::report::utc_date(day),
+                "contributed": a.contributed,
+                "consumed": a.consumed,
+                "transferred_in": a.transferred_in,
+                "transferred_out": a.transferred_out,
+                "fees": a.fees,
+                "net": net,
+                "dispute_open": today <= dispute_deadline_day,
+                "dispute_deadline_date": crate::report::utc_date(dispute_deadline_day),
+            })
+        })
+        .collect();
+    let open_appeals = snap
+        .appeals
+        .iter()
+        .filter(|a| a.account_id == scope.account_id && a.status == "open")
+        .count();
+    Ok(Json(json!({
+        "currency": "points",
+        "settlement_period": "utc_day",
+        "dispute_window_days": window,
+        "generated_ts_ms": now,
+        "days": days,
+        "periods": periods,
+        "adjustments": adjustments,
+        "open_appeals": open_appeals,
+        "appeal_endpoint": "/api/v1/account/appeals",
+        "dispute_endpoint": "/api/v1/account/statements/dispute",
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatementDisputeRequest {
+    statement_date: String,
+    detail: String,
+}
+
+async fn post_statement_dispute(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+    Json(body): Json<StatementDisputeRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, true)?;
+    let day = parse_utc_date(&body.statement_date)
+        .ok_or(ApiError(StatusCode::BAD_REQUEST, "invalid_statement_date"))?;
+    let now = now_ms();
+    let today = utc_day(now);
+    let window = state.experience.dispute_window_days;
+    if day > today || day.saturating_add(window) < today {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "statement_dispute_window_closed",
+        ));
+    }
+    let detail = body.detail.trim();
+    if detail.is_empty() || detail.len() > 2000 || detail.chars().any(char::is_control) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_dispute_detail"));
+    }
+    let ticket_id = format!(
+        "apl_{}",
+        crate::account::generate_account_id().trim_start_matches("acct_")
+    );
+    let full_detail = format!("[statement {}] {}", body.statement_date, detail);
+    state
+        .accounts
+        .update(&mut |snap| {
+            if snap.appeals.len() >= MAX_APPEALS {
+                return Err("appeal_limit_reached".into());
+            }
+            snap.appeals.push(AppealTicket {
+                ticket_id: ticket_id.clone(),
+                account_id: scope.account_id.clone(),
+                kind: "statement_dispute".into(),
+                detail: full_detail.clone(),
+                status: "open".into(),
+                created_ts_ms: now,
+                resolution: None,
+                resolved_by: None,
+                resolved_ts_ms: None,
+            });
+            Ok(())
+        })
+        .map_err(|_| ApiError(StatusCode::CONFLICT, "appeal_limit_reached"))?;
+    audit(
+        &state,
+        &account_actor(&scope),
+        "billing.account.statement.dispute",
+        &ticket_id,
+        "ok",
+        Some(json!({ "statement_date": body.statement_date })),
+    );
+    Ok(Json(json!({
+        "ticket_id": ticket_id,
+        "statement_date": body.statement_date,
+        "status": "open",
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// P1-3 versioned terms / points rules / announcements
+// ---------------------------------------------------------------------------
+
+async fn get_announcements(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, false)?;
+    let snap = state.accounts.snapshot();
+    let now = now_ms();
+    let terms_version = effective_terms_version(&snap, now);
+    let visible: Vec<Value> = snap
+        .announcements
+        .iter()
+        .filter(|a| a.is_visible(now))
+        .map(|a| {
+            json!({
+                "version": a.version,
+                "kind": a.kind,
+                "title": a.title,
+                "summary": a.summary,
+                "notice_ts_ms": a.notice_ts_ms,
+                "effective_ts_ms": a.effective_ts_ms,
+                "requires_reaccept": a.requires_reaccept,
+                "pending": now < a.effective_ts_ms,
+            })
+        })
+        .collect();
+    let history: Vec<Value> = snap
+        .announcements
+        .iter()
+        .filter(|a| a.active && a.effective_ts_ms <= now)
+        .map(|a| {
+            json!({
+                "version": a.version,
+                "kind": a.kind,
+                "title": a.title,
+                "effective_ts_ms": a.effective_ts_ms,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "terms_version": terms_version,
+        "privacy_version": CURRENT_PRIVACY_VERSION,
+        "must_accept_terms": !account_accepts_effective_terms(&snap, &scope.account_id, now),
+        "announcements": visible,
+        "history": history,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// P1-4 self-service invites (quota capped, no rewards or multi-level)
+// ---------------------------------------------------------------------------
+
+fn self_invite_usage(
+    snap: &crate::account::AccountState,
+    account_id: &str,
+    now: u64,
+) -> (usize, usize) {
+    let today = utc_day(now);
+    let mut used_today = 0;
+    let mut used_total = 0;
+    for item in &snap.self_invite_issuances {
+        if item.account_id == account_id {
+            used_total += 1;
+            if utc_day(item.ts_ms) == today {
+                used_today += 1;
+            }
+        }
+    }
+    (used_today, used_total)
+}
+
+async fn get_self_invite_limits(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, false)?;
+    let snap = state.accounts.snapshot();
+    let now = now_ms();
+    let (used_today, used_total) = self_invite_usage(&snap, &scope.account_id, now);
+    let age_ok = snap.find_account(&scope.account_id).is_some_and(|acc| {
+        now.saturating_sub(acc.created_ts_ms) >= state.experience.self_invite_min_account_age_ms
+    });
+    Ok(Json(json!({
+        "daily_limit": state.experience.self_invite_daily_limit,
+        "total_limit": state.experience.self_invite_total_limit,
+        "used_today": used_today,
+        "used_total": used_total,
+        "min_account_age_ms": state.experience.self_invite_min_account_age_ms,
+        "gateway_configured": state.experience.self_invite_gateway_id.is_some(),
+        "eligible": age_ok
+            && state.experience.self_invite_gateway_id.is_some()
+            && used_today < state.experience.self_invite_daily_limit
+            && used_total < state.experience.self_invite_total_limit,
+        "no_points_reward": true,
+        "multi_level_distribution": false,
+    })))
+}
+
+async fn post_self_invite(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, true)?;
+    let gateway_id = state
+        .experience
+        .self_invite_gateway_id
+        .as_deref()
+        .ok_or(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "invite_bootstrap_unavailable",
+        ))?;
+    let now = now_ms();
+    let snap = state.accounts.snapshot();
+    let account = snap
+        .find_account(&scope.account_id)
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    if now.saturating_sub(account.created_ts_ms) < state.experience.self_invite_min_account_age_ms {
+        return Err(ApiError(StatusCode::FORBIDDEN, "invite_account_too_new"));
+    }
+    let (used_today, used_total) = self_invite_usage(&snap, &scope.account_id, now);
+    if used_today >= state.experience.self_invite_daily_limit
+        || used_total >= state.experience.self_invite_total_limit
+    {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "invite_limit_exceeded",
+        ));
+    }
+    let (code, invite) = issue_invite(
+        state.invites.as_ref(),
+        NewInvite {
+            owner_id: scope.owner_id.clone(),
+            subject_id: scope.subject_id.clone(),
+            credential_hash: None,
+            account_id: Some(scope.account_id.clone()),
+            edge_id: None,
+            bootstrap: InviteBootstrap {
+                gateway_id: gateway_id.to_owned(),
+                relay_urls: vec![],
+                tos_url: None,
+                consent_text: None,
+            },
+            ttl_secs: Some(86_400),
+            max_uses: Some(1),
+            agreement_version: None,
+        },
+        &account_actor(&scope),
+        now,
+    )
+    .map_err(|_| ApiError(StatusCode::CONFLICT, "invite_issue_failed"))?;
+    if let Err(err) = state.accounts.update(&mut |s| {
+        if s.self_invite_issuances.len() >= crate::account_experience::MAX_SELF_INVITE_ISSUANCES {
+            s.self_invite_issuances.remove(0);
+        }
+        s.self_invite_issuances.push(SelfInviteIssuance {
+            id: crate::account_experience::generate_issuance_id(),
+            account_id: scope.account_id.clone(),
+            code_hash: invite.code_hash.clone(),
+            ts_ms: now,
+        });
+        Ok(())
+    }) {
+        let _ = crate::onboarding::revoke_invite(
+            state.invites.as_ref(),
+            &invite.code_hash,
+            "self_invite_account_persist_failed",
+            &account_actor(&scope),
+            now,
+        );
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            match err.as_str() {
+                "account closed" => "account_closed",
+                _ => "invite_issue_failed",
+            },
+        ));
+    }
+    audit(
+        &state,
+        &account_actor(&scope),
+        "billing.account.invite.self_issue",
+        &invite.code_hash,
+        "ok",
+        Some(json!({ "expires_ts_ms": invite.expires_ts_ms })),
+    );
+    Ok(Json(json!({
+        "invite_code": code,
+        "code_hash": invite.code_hash,
+        "expires_ts_ms": invite.expires_ts_ms,
+        "max_uses": invite.max_uses,
+    })))
 }
 
 #[cfg(test)]

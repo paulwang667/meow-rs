@@ -318,6 +318,9 @@ pub struct BillingRuntimeConfig {
     /// P0 consumption loop policy (`docs/specs/consumption-loop-design.md` §11).
     #[serde(default)]
     pub consumption: ConsumptionConfig,
+    /// P0-3 / P1 user experience policy (dispute window, self-invite quota).
+    #[serde(default)]
+    pub experience: ExperienceConfig,
     /// Legacy static bootstrap owners. Seeded into the registry only when an
     /// edge has no persisted ownership record; runtime bind/revoke wins.
     #[serde(default)]
@@ -407,6 +410,80 @@ fn default_max_per_day() -> i64 {
 
 fn default_portal_port() -> u16 {
     443
+}
+
+/// P0-3 / P1 user experience policy. All fields are optional with safe
+/// defaults so existing controller JSON configs load unchanged.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExperienceConfig {
+    /// Days after a daily statement closes during which a dispute is accepted.
+    #[serde(default = "default_dispute_window_days")]
+    pub dispute_window_days: u64,
+    /// Self-service invite cap per account per UTC day (default 3).
+    #[serde(default = "default_self_invite_daily_limit")]
+    pub self_invite_daily_limit: usize,
+    /// Self-service invite cap per account over its lifetime (default 20).
+    #[serde(default = "default_self_invite_total_limit")]
+    pub self_invite_total_limit: usize,
+    /// Minimum account age before self-service invites (default 24h ms).
+    #[serde(default = "default_self_invite_min_account_age_ms")]
+    pub self_invite_min_account_age_ms: u64,
+    /// 64-hex gateway endpoint ID embedded in self-service invite bootstrap.
+    #[serde(default)]
+    pub self_invite_gateway_id: Option<String>,
+}
+
+impl Default for ExperienceConfig {
+    fn default() -> Self {
+        Self {
+            dispute_window_days: default_dispute_window_days(),
+            self_invite_daily_limit: default_self_invite_daily_limit(),
+            self_invite_total_limit: default_self_invite_total_limit(),
+            self_invite_min_account_age_ms: default_self_invite_min_account_age_ms(),
+            self_invite_gateway_id: None,
+        }
+    }
+}
+
+fn default_dispute_window_days() -> u64 {
+    7
+}
+
+fn default_self_invite_daily_limit() -> usize {
+    3
+}
+
+fn default_self_invite_total_limit() -> usize {
+    20
+}
+
+fn default_self_invite_min_account_age_ms() -> u64 {
+    86_400_000
+}
+
+impl ExperienceConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.dispute_window_days == 0 || self.dispute_window_days > 90 {
+            return Err("billing.experience.dispute_window_days must be 1..=90".into());
+        }
+        if self.self_invite_daily_limit == 0 || self.self_invite_daily_limit > 100 {
+            return Err("billing.experience.self_invite_daily_limit must be 1..=100".into());
+        }
+        if self.self_invite_total_limit < self.self_invite_daily_limit
+            || self.self_invite_total_limit > 1000
+        {
+            return Err(
+                "billing.experience.self_invite_total_limit must be >= daily_limit and <= 1000"
+                    .into(),
+            );
+        }
+        if let Some(id) = &self.self_invite_gateway_id {
+            meow_control_plane::ownership::validate_edge_id(id)
+                .map_err(|e| format!("billing.experience.self_invite_gateway_id: {e}"))?;
+        }
+        Ok(())
+    }
 }
 
 impl ConsumptionConfig {
@@ -513,6 +590,7 @@ impl BillingRuntimeConfig {
         self.risk.validate()?;
         self.authenticity.validate()?;
         self.consumption.validate()?;
+        self.experience.validate()?;
         if self.account.max_consumer_credentials == 0 {
             return Err("billing.account.max_consumer_credentials must be positive".into());
         }

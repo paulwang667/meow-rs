@@ -130,6 +130,7 @@ fn config(dir: &Path, kernel: SocketAddr) -> ControllerConfig {
             accounts_file: None,
             account: Default::default(),
             consumption: Default::default(),
+            experience: Default::default(),
             authenticity: meow_controller::config::AuthenticityConfig {
                 require_verification: false,
                 ..Default::default()

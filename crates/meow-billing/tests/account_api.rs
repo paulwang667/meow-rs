@@ -19,7 +19,7 @@ use meow_billing::api::{
     PricingControlError, RiskControlError, StaticAuditSource, DEFAULT_TRANSFER_POLICY,
 };
 use meow_billing::{
-    default_reserve_points, hash_contact, hash_invite_code, AccountState, AccountStore,
+    default_reserve_points, hash_contact, hash_invite_code, utc_date, AccountState, AccountStore,
     AuthenticityError, AuthenticityPolicy, BillingEvent, DeviceCredential, EdgeAuthenticityStore,
     EdgeEligibilityView, EligibilityEvent, EligibilityStatus, EntryKind, IdentityGraph,
     IdentityLink, Invite, InviteBootstrap, InviteStore, Ledger, MemoryAccountStore,
@@ -374,6 +374,12 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with_experience(|_| {})
+}
+
+fn fixture_with_experience(
+    patch: impl FnOnce(&mut meow_billing::api::AccountExperienceConfig),
+) -> Fixture {
     let accounts = Arc::new(MemoryAccountStore::new());
     let invites = Arc::new(MemoryInviteStore::new());
     let ownership = Arc::new(TestOwnership::default());
@@ -394,6 +400,8 @@ fn fixture() -> Fixture {
         )
         .unwrap(),
     );
+    let mut experience = meow_billing::api::AccountExperienceConfig::default();
+    patch(&mut experience);
     let state = BillingApiState {
         ledger: Arc::clone(&ledger),
         auth: Arc::new(TestAuth),
@@ -409,6 +417,7 @@ fn fixture() -> Fixture {
         transfer_policy: DEFAULT_TRANSFER_POLICY,
         max_consumer_credentials: MAX_CONSUMER_CREDENTIALS,
         consumption_enabled: true,
+        experience,
     };
     let ingest_state = BillingIngestState {
         ledger: Arc::clone(&ledger),
@@ -2307,5 +2316,532 @@ async fn consumer_credential_auth_sync_and_revocation() {
     assert!(dumped.contains("billing.account.credential.rotate"));
     assert!(dumped.contains("billing.account.credential.revoke"));
     assert!(!dumped.contains(&pass) && !dumped.contains(&pass2));
+    consumer_auth::set_consumer_auth(None);
+}
+
+// ---------------------------------------------------------------------------
+// P0-3 + P1 acceptance: connection/usage, notifications, statements/disputes,
+// versioned announcements and self-service invite quotas.
+// ---------------------------------------------------------------------------
+
+fn test_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+#[tokio::test]
+async fn connection_usage_statements_and_dispute_window() {
+    let f = fixture_with_experience(|e| {
+        e.portal_endpoint = Some("proxy.meow.example".into());
+        e.portal_port = 443;
+        e.dispute_window_days = 7;
+    });
+    let joined = join_fresh(&f, EDGE1, "owner-exp-1").await;
+    let dev = joined["device_token"].as_str().unwrap().to_owned();
+    let code = mint_pair_code(&f, &dev).await;
+    let (acc, _) = pair(&f, &code).await;
+
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&acc),
+        None,
+        Some(json!({ "label": "daily" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "issue failed: {body}");
+    let cred = body["credential_hash"].as_str().unwrap().to_owned();
+    let pass = body["proxy_pass"].as_str().unwrap().to_owned();
+
+    let (status, conn, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/connection",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "connection failed: {conn}");
+    assert_eq!(conn["endpoint"], "proxy.meow.example");
+    assert_eq!(conn["port"], 443);
+    assert_eq!(conn["configured"], true);
+    assert_eq!(conn["credentials"][0]["credential_hash"], cred);
+    assert_eq!(conn["credentials"][0]["proxy_user"], cred);
+    assert_eq!(conn["credentials"][0]["can_dial"], true);
+    assert!(conn["clash_template"].as_str().unwrap().contains(&cred));
+    assert!(conn["clash_template"]
+        .as_str()
+        .unwrap()
+        .contains("<proxy_pass>"));
+    assert!(!format!("{conn}").contains(&pass));
+
+    f.ledger.link_edge(EDGE1, "owner-exp-1");
+    f.ledger.link_edge(EDGE2, "owner-exp-2");
+    f.ledger
+        .adjust("provider:owner-exp-1", 20_000, "test grant", 1)
+        .unwrap();
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/transfers",
+        Some(&acc),
+        None,
+        Some(json!({
+            "credential_hash": cred,
+            "amount": 8000,
+            "idempotency_key": "exp-xfer-1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "transfer failed: {body}");
+
+    let ts = test_now_ms();
+    settle_ingest(&f, "trace-exp-1", &cred, EDGE2, ts, 4 * 1024 * 1024).await;
+
+    let (status, usage, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/usage?days=7",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "usage failed: {usage}");
+    assert!(usage["total_points"].as_i64().unwrap() > 0);
+    assert_eq!(
+        usage["total_billable_bytes"].as_u64().unwrap(),
+        4 * 1024 * 1024
+    );
+    assert_eq!(usage["daily"].as_array().unwrap().len(), 1);
+    assert_eq!(usage["by_credential"][&cred], usage["total_points"]);
+
+    let (status, statements, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/statements?days=30",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "statements failed: {statements}");
+    assert_eq!(statements["dispute_window_days"], 7);
+    assert_eq!(statements["periods"].as_array().unwrap().len(), 1);
+    let period = &statements["periods"][0];
+    assert_eq!(period["transferred_in"], 8000);
+    assert!(period["consumed"].as_i64().unwrap() > 0);
+    assert_eq!(period["dispute_open"], true);
+
+    let today = utc_date(test_now_ms() / 86_400_000);
+    let (status, dispute, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/statements/dispute",
+        Some(&acc),
+        None,
+        Some(json!({ "statement_date": today, "detail": "结算明细与预期不符" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "dispute failed: {dispute}");
+    assert_eq!(dispute["status"], "open");
+    assert!(f
+        .accounts
+        .snapshot()
+        .appeals
+        .iter()
+        .any(|a| a.ticket_id == dispute["ticket_id"] && a.kind == "statement_dispute"));
+
+    let expired = utc_date(test_now_ms() / 86_400_000 - 30);
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/statements/dispute",
+        Some(&acc),
+        None,
+        Some(json!({ "statement_date": expired, "detail": "过期争议" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "statement_dispute_window_closed");
+    consumer_auth::set_consumer_auth(None);
+}
+
+#[tokio::test]
+async fn notifications_preferences_and_appeal_resolution_delivery() {
+    let f = fixture();
+    let joined = join_fresh(&f, EDGE1, "owner-ntf-1").await;
+    let dev = joined["device_token"].as_str().unwrap().to_owned();
+    let code = mint_pair_code(&f, &dev).await;
+    let (acc, _) = pair(&f, &code).await;
+
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&acc),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "issue failed: {body}");
+    let cred = body["credential_hash"].as_str().unwrap().to_owned();
+
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        &format!("/api/v1/account/credentials/{cred}/rotate"),
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
+        &f.router,
+        "DELETE",
+        &format!("/api/v1/account/credentials/{cred}"),
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, list, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/notifications",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "notifications failed: {list}");
+    assert_eq!(list["unread"], 2);
+    let kinds: Vec<&str> = list["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"credential_rotated"));
+    assert!(kinds.contains(&"credential_revoked"));
+
+    let (status, prefs, _) = call(
+        &f.router,
+        "PUT",
+        "/api/v1/account/notifications/preferences",
+        Some(&acc),
+        None,
+        Some(json!({ "enabled": true, "muted_kinds": ["credential_rotated"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "prefs failed: {prefs}");
+    assert_eq!(prefs["muted_kinds"][0], "credential_rotated");
+
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&acc),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reissue failed: {body}");
+    let cred2 = body["credential_hash"].as_str().unwrap().to_owned();
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        &format!("/api/v1/account/credentials/{cred2}/rotate"),
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, list, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/notifications",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Rotated notification was muted; only the revoke + new rotated still muted.
+    assert_eq!(list["total"], 2);
+
+    let (status, appeal, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/appeals",
+        Some(&acc),
+        None,
+        Some(json!({ "kind": "ledger", "detail": "请核对冻结积分" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "appeal failed: {appeal}");
+    let ticket_id = appeal["ticket_id"].as_str().unwrap();
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        &format!("/api/v1/billing/appeals/{ticket_id}/resolve"),
+        Some("admin-token"),
+        None,
+        Some(json!({ "status": "resolved", "resolution": "已核实并冲正" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "appeal resolve failed: {body}");
+
+    let (status, list, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/notifications",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["total"], 3);
+    assert_eq!(list["notifications"][0]["kind"], "appeal_resolved");
+    assert_eq!(list["notifications"][0]["body"], "已核实并冲正");
+    let ntf_id = list["notifications"][0]["id"].as_str().unwrap().to_owned();
+
+    // Cross-account notification access is isolated.
+    let joined2 = join_fresh(&f, EDGE2, "owner-ntf-2").await;
+    let dev2 = joined2["device_token"].as_str().unwrap().to_owned();
+    let code2 = mint_pair_code(&f, &dev2).await;
+    let (acc2, _) = pair(&f, &code2).await;
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        &format!("/api/v1/account/notifications/{ntf_id}/read"),
+        Some(&acc2),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/notifications/read-all",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["updated"], 3);
+    consumer_auth::set_consumer_auth(None);
+}
+
+#[tokio::test]
+async fn announcement_transition_terms_reaccept_and_notifications() {
+    let f = fixture();
+    let joined = join_fresh(&f, EDGE1, "owner-ann-1").await;
+    let dev = joined["device_token"].as_str().unwrap().to_owned();
+    let code = mint_pair_code(&f, &dev).await;
+    let (acc, _) = pair(&f, &code).await;
+
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/announcements",
+        Some("admin-token"),
+        None,
+        Some(json!({
+            "version": "platform-v2",
+            "kind": "terms",
+            "title": "平台条款更新",
+            "summary": "补充划转不可撤回与积分仅限平台内使用",
+            "notice_period_ms": 60_000,
+            "requires_reaccept": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "publish failed: {body}");
+    assert_eq!(body["notified"], 1);
+
+    let (status, view, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/announcements",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "announcements failed: {view}");
+    assert_eq!(view["terms_version"], CURRENT_PLATFORM_TERMS_VERSION);
+    assert_eq!(view["must_accept_terms"], false);
+    assert_eq!(view["announcements"][0]["pending"], true);
+    assert_eq!(view["history"].as_array().unwrap().len(), 0);
+
+    // During the notice period the old terms remain effective.
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&acc),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "pre-effective write failed: {body}");
+
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/announcements/platform-v2/activate",
+        Some("admin-token"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "activate failed: {body}");
+
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&acc),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "terms_required");
+
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/terms/accept",
+        Some(&acc),
+        None,
+        Some(json!({ "terms_version": "platform-v2" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reaccept failed: {body}");
+
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&acc),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "post-reaccept write failed: {body}");
+
+    let (status, view, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/announcements",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["terms_version"], "platform-v2");
+    assert_eq!(view["must_accept_terms"], false);
+    assert_eq!(view["history"].as_array().unwrap().len(), 1);
+
+    let (status, ntf, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/notifications",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let kinds: Vec<&str> = ntf["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"announcement"));
+    assert!(kinds.contains(&"terms_updated"));
+    consumer_auth::set_consumer_auth(None);
+}
+
+#[tokio::test]
+async fn self_service_invite_quota_and_anti_abuse() {
+    let f = fixture_with_experience(|e| {
+        e.self_invite_gateway_id = Some(GATEWAY.into());
+        e.self_invite_min_account_age_ms = 0;
+        e.self_invite_daily_limit = 2;
+        e.self_invite_total_limit = 3;
+    });
+    let joined = join_fresh(&f, EDGE1, "owner-inv-1").await;
+    let dev = joined["device_token"].as_str().unwrap().to_owned();
+    let code = mint_pair_code(&f, &dev).await;
+    let (acc, _) = pair(&f, &code).await;
+
+    let (status, limits, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/invites",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "invite limits failed: {limits}");
+    assert_eq!(limits["eligible"], true);
+    assert_eq!(limits["no_points_reward"], true);
+    assert_eq!(limits["multi_level_distribution"], false);
+
+    for i in 1..=2 {
+        let (status, body, _) = call(
+            &f.router,
+            "POST",
+            "/api/v1/account/invites",
+            Some(&acc),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "self invite {i} failed: {body}");
+        assert!(body["invite_code"].as_str().unwrap().starts_with("inv-"));
+    }
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/invites",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"], "invite_limit_exceeded");
+
+    let snap = f.invites.list();
+    // 1 onboarding invite from join_fresh + 2 self-service invites.
+    assert_eq!(snap.len(), 3);
+    let self_invites: Vec<_> = snap
+        .iter()
+        .filter(|i| i.account_id.as_deref().is_some())
+        .collect();
+    assert_eq!(self_invites.len(), 2);
+    assert!(self_invites
+        .iter()
+        .all(|i| i.bootstrap.gateway_id == GATEWAY));
+    assert_eq!(f.accounts.snapshot().self_invite_issuances.len(), 2);
     consumer_auth::set_consumer_auth(None);
 }

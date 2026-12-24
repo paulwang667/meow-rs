@@ -132,8 +132,8 @@ spool 文件为追加日志（JSONL，目录 0700、文件 0600）：每条 fina
 
 `meow-controller` 随二进制内置单文件静态页面（`crates/meow-controller/static/console.html`，`src/console.rs` 以 `include_str!` 打包并在 `/console`、`/console/` 提供，无构建链、无外部资源），是网关控制台 `/gateway` 的运营侧对应物。页面外壳本身不携带数据、不鉴权；操作人输入控制器 RBAC Bearer token，仅存于 `sessionStorage`，每次请求经 `Authorization: Bearer` 调用 `/api/v1/billing/*` 管理接口（含阶段 C 新增的自然人账号与申诉审校接口）：
 
-- **只读分区**：概览、邀请码列表、账户余额/流水查询、自然人账号（掩码联系方式、设备凭证与会话/申诉计数）、申诉处理、边缘归属、风控策略与身份关联、合规策略与边缘资格、费率卡与系数、每日结算报表（UTC 结算日可选）。
-- **写操作**（均写入控制面审计）：签发/撤销邀请码（admin，签发支持可选 `account_id` 直接归属）、账户人工调整（admin）、吊销自然人设备凭证（admin，`billing.account.device.revoke`）、申诉结案（operator，`billing.account.appeal.resolve`）、边缘归属绑定/变更（operator）与撤销（admin）、身份关联新增（operator）与解绑（admin）、合规人工审核（admin）、条款接受（operator）与撤销（admin）、执行对账（operator，GET 但写审计日志）。
+- **只读分区**：概览、邀请码列表、账户余额/流水查询、自然人账号（掩码联系方式、设备凭证与会话/申诉计数）、申诉处理、边缘归属、风控策略与身份关联、合规策略与边缘资格、费率卡与系数、每日结算报表（UTC 结算日可选）、条款与公告（版本、过渡期/生效状态与发布人）。
+- **写操作**（均写入控制面审计）：签发/撤销邀请码（admin，签发支持可选 `account_id` 直接归属）、账户人工调整（admin）、吊销自然人设备凭证（admin，`billing.account.device.revoke`）、申诉结案（operator，`billing.account.appeal.resolve`）、边缘归属绑定/变更（operator）与撤销（admin）、身份关联新增（operator）与解绑（admin）、合规人工审核（admin）、条款接受（operator）与撤销（admin）、执行对账（operator，GET 但写审计日志）、发布版本化条款/积分规则/公告与提前激活（admin，`billing.announcement.publish` / `billing.announcement.activate`）。
 - **只读边界**：费率卡新建/修改、档位/区域/质量系数绑定、合规策略与禁用域名修改仍走 API；风控策略由配置决定，无在线修改接口。页面不缓存业务数据，刷新即重新拉取；开启自动刷新时每 10 秒拉取一次。
 - **角色**：沿用控制面 RBAC（viewer 只读 / operator 以上可执行写操作 / admin 可执行管理类写操作），前端按 403 给出中文提示，具体授权仍由服务端判定。
 - **测试**：`crates/meow-controller/tests/console_ui_test.cjs`（`node --test`）校验脚本语法、分区齐全、token 只走 Bearer + `sessionStorage`、无外链/内联事件及写接口路径编码；`console::tests::console_shell_is_served_unauthenticated` 校验 `/console` 与 `/console/` 无鉴权返回 HTML。
@@ -148,10 +148,10 @@ spool 文件为追加日志（JSONL，目录 0700、文件 0600）：每条 fina
   - 既有 `GET /api/v1/billing/wallet/summary`、`POST /api/v1/billing/wallet/revoke`（门户不再调用 `revoke`，撤销授权留在桌面 GUI）；
   - 只读 `GET /api/v1/billing/wallet/edges`：只列令牌 owner 名下的边缘（`active`、协议版本、接入/撤销时间）与脱敏后的合规资格（状态、原因、网络类型、ASN、`/24` 或 `/64` 网段）；不返回 `accepted_by`、`revoked_by`、`revoke_reason`、人工覆盖等运营字段；
   - 只读 `GET /api/v1/billing/wallet/entries?limit=`（默认 50、上限 200）：按时间倒序返回 `provider:<owner>` 账户的流水视图（`seq/ts_ms/kind/amount/state/edge_id/billable_bytes/reason/mature_ts_ms`），不含 `trace_id`、`credential_hash`、`rate_id`。
-- **账号作用域接口**（`/api/v1/account/*`，见阶段 A 小节）：门户使用 `pair`、`pairing-codes`、`refresh`、`logout`、`terms`、`terms/accept`、`me`、`contacts`、`devices`、`appeals`、`claim`、`close`；`refresh` 与 `logout` 校验 `Origin` 同源，条款升级时 `me.must_accept_terms` 触发全页重确认横幅，写操作被 403 `terms_required` 拦截。
-- **页面分区（6 个，无概览指标卡）**：跨机配对（签发一次性配对码 / 粘贴配对码切换账号）、积分流水（条数切换 50/100/200，类型与状态中文标签）、合规资格（合格/不合格原因、脱敏出口网段、网络类型）、我的设备（同 owner 多设备列表与脱敏状态，仅「复制 ID」）、账号与安全（账号标识、条款版本、可选联系方式线索、设备凭证解绑、认领存量 owner、退出配对、注销账号）、申诉与帮助（提交/查看工单）。
-- **交互**：不出现验证码/密码输入框；401 清空会话回配对页；无会话时用公开 `GET /api/v1/account/terms` 探测，404 表示计费与账号模块未启用并在登录页提示；访问令牌临近过期前主动刷新，自动刷新每 15 秒一次；tab 支持方向键导航，弹窗具焦点陷阱。
-- **测试**：`crates/meow-controller/tests/portal_ui_test.cjs`（脚本语法、六分区、无密码/OTP 输入、令牌只走 Bearer + `sessionStorage`、配对/刷新/条款流程、无外链/内联事件、只出现用户作用域接口与键盘无障碍）；`portal::tests::portal_shell_is_served_unauthenticated`；`meow-billing` 的 `wallet_edges_and_entries_are_owner_scoped_and_redacted`、`account_api.rs` 的 `refresh_rejects_cross_origin_cookie_requests` 与 `same_origin_accepts_same_host_and_rejects_cross_origin`。
+- **账号作用域接口**（`/api/v1/account/*`，见阶段 A 小节）：门户使用 `pair`、`pairing-codes`、`refresh`、`logout`、`terms`、`announcements`、`connection`、`usage`、`statements`、`statements/dispute`、`notifications`、`notifications/read-all`、`notifications/preferences`、`notifications/{id}/read`、`invites`、`me`、`contacts`、`devices`、`sessions`、`appeals`、`wallet`、`transfers`、`credentials`、`claim`、`close`；`refresh` 与 `logout` 校验 `Origin` 同源，条款升级时 `me.must_accept_terms` 触发全页重确认横幅，写操作被 403 `terms_required` 拦截。
+- **页面分区（9 个，无概览指标卡）**：跨机配对（含自助邀请额度与一次性 `inv-` 邀请码）、积分流水、合规资格、我的设备、账号与安全（含统一钱包、消费凭证签发/轮换/吊销、登录会话列表与单点吊销）、连接配置（入口/端口、Clash 模板、一次性代理密码弹窗与按日用量）、站内通知（收件箱、订阅偏好、版本化公告）、结算对账（UTC 日贡献/消费/划转/手续费/调整与争议窗口申诉）、申诉与帮助。
+- **交互**：不出现验证码/密码输入框；401 清空会话回配对页；无会话时用公开 `GET /api/v1/account/terms` 探测，404 表示计费与账号模块未启用并在登录页提示；访问令牌临近过期前主动刷新，自动刷新每 15 秒一次；tab 支持方向键导航，弹窗具焦点陷阱；签发/轮换代理密码仅在一次性弹窗展示，关闭即销毁明文。
+- **测试**：`crates/meow-controller/tests/portal_ui_test.cjs`（17 项：脚本语法、九分区、无密码/OTP 输入、令牌只走 Bearer + `sessionStorage`、配对/刷新/条款流程、P0-3/P1 新分区与接口、无外链/内联事件、键盘无障碍）；`portal::tests::portal_shell_is_served_unauthenticated`；`meow-billing` 的 `wallet_edges_and_entries_are_owner_scoped_and_redacted`、`account_api.rs` 的 `refresh_rejects_cross_origin_cookie_requests` 与 `same_origin_accepts_same_host_and_rejects_cross_origin`。
 
 ### 统一账号体系后端（阶段 A–D 已实施，含登录会话列表与单点吊销）
 
@@ -164,15 +164,20 @@ spool 文件为追加日志（JSONL，目录 0700、文件 0600）：每条 fina
 - 运营审校接口（阶段 C，`billing_router` RBAC 下）：`GET /api/v1/billing/user-accounts?limit=` 与 `GET /api/v1/billing/appeals?status=`（viewer）、`DELETE /api/v1/billing/user-accounts/{account_id}/devices/{device_id}?reason=`（admin）、`POST /api/v1/billing/appeals/{ticket_id}/resolve`（operator）。只返回联系方式掩码与设备元数据，不返回 `contact_hash` 或任何令牌摘要；`POST /api/v1/billing/invites` 支持可选 `account_id` 直接归属已存在账号。
 - 运维注意：生产部署应配置 `billing.account.hmac_secret`，更换该密钥会使既有联系方式与代理密码摘要失效；无需配置 SMTP/短信或 OTP webhook。审计动作 `billing.account.pairing_code.issue`、`billing.account.pair`、`billing.account.claim`、`billing.account.device.revoke`、`billing.account.credential.issue`、`billing.account.credential.rotate`、`billing.account.credential.revoke`、`billing.account.transfer`、`billing.account.appeal.create`、`billing.account.appeal.resolve`、`billing.account.close` 均不含明文凭证或联系方式。
 
-### P0-1 + P0-2 消费闭环后端（合并任务，已实施）
+### P0-1 + P0-2 + P0-3 与 P1 消费闭环后端（已实施）
 
-设计见 `docs/specs/consumption-loop-design.md`，开发同步说明见 `docs/specs/consumption-config-change-note.md`。P0-3（连接配置/用量接口与 `/portal` 界面）待实施。
+设计见 `docs/specs/consumption-loop-design.md`，开发同步说明见 `docs/specs/consumption-config-change-note.md`。P0-3 与 P1 已落地并在 `/portal`、`/console` 接入。
 
 - **P0-2 账本划转**：`Ledger::transfer` 在单个 WAL 帧写 `provider:<owner> -amount`、`consumer:<cred> +(amount - fee)`（有手续费时另写 `platform +fee`），满足 `sum(amount) == 0` 与 `debit = credit + fee`；按 `xfer:<idempotency_key>` 幂等，WAL 回放重建回执索引；仅动用 `available = balance - hold - pending`，不计入 `total_earned` / `today_contributed`。
 - `POST /api/v1/account/transfers`（持 `acc-` 且已同意当前条款）：仅允许划转到本 `account_id` 且已 `risk.link` 到同一 `subject_id` 的未禁用消费凭证；不可撤回，误操作走申诉 + admin `Ledger::adjust` 冲正。错误码：`invalid_credential_hash` / `invalid_idempotency_key`（400）、`terms_required`（403）、`credential_not_found`（404）、`insufficient_points` / `credential_subject_conflict`（409）、`transfer_limit_exceeded`（429）、`consumption_disabled`（503）。成功写 `billing.account.transfer` 审计；`GET /api/v1/account/wallet` 合并流水包含划转双向分录与 `counterparty`。
 - **P0-1 凭证与网关鉴权**：`POST /api/v1/account/credentials` 对 `self_issued` 一次性返回 `proxy_user = cred_<36hex>` 与 `proxy_pass = ps_<32hex>`；账号库存带 `hmac_secret` 的 `proxy_pass_digest` 与域分离 `inbound_digest`，审计与日志不含明文。`POST .../rotate` 立即作废旧密码并返回新密码一次；`DELETE /api/v1/account/credentials/{credential_hash}` 与账号注销立即吊销全部凭证。
 - 授权同步：`GET /api/v1/billing/ingest/consumer-credentials`（ingest token）下发文号与入站摘要，不下发明文或 HMAC 密钥。控制器 `ControllerAccountStore` 持久化成功后推送进程内快照；远端网关按 `MEOW_BILLING_AUTH_REFRESH_INTERVAL_MS`（默认 5000，下限 1000）轮询，`MEOW_BILLING_AUTH_FAIL_CLOSED`（未设置则继承 `MEOW_BILLING_FAIL_CLOSED`）控制同步失败降级。`POST /api/v1/billing/ingest/reserve` 对 `self_issued` 凭证始终做活跃凭证二次校验（409 `credential_revoked`，`bound` 与静态用户保持兼容）；入站鉴权复用 `AuthHardening` 的来源白名单与失败限流，网关使用权威 `credential_hash` 而非对用户名本地二次哈希。
-- 控制器配置：`billing.account.max_consumer_credentials`（默认 10）、`billing.consumption.{enabled,max_per_tx,max_per_day,fee_bps,portal_endpoint,portal_port}`；启动校验 `max_per_tx > 0`、`max_per_day >= max_per_tx`、`0 <= fee_bps < 10000`、`max_consumer_credentials > 0`。`consumption.enabled: false` 停止新划转、清空并停止推送消费授权快照，不影响贡献侧、账号查询与凭证吊销。
+- **P0-3 连接配置与用量**：`GET /api/v1/account/connection` 返回部署注入的 `endpoint`/`port`、`configured`、`consumption_enabled`、`clash_template`（`<proxy_pass>` 占位符）、`credentials` 列表与 `notice`，绝不明文返回密码；`GET /api/v1/account/usage?days=`（默认 7、上限 90）按 UTC 日聚合 `Capture` 消费积分、`billable_bytes` 与 `sessions`。
+- **P1 站内通知与运营触达**：`accounts.json` 新增 `notifications`、`notification_prefs`、`announcements`、`self_invite_issuances`（全部 `#[serde(default)]`）。申诉结案、凭证轮换/吊销、条款升级、资格变化、积分解冻与公告发布向活跃账号投递站内通知；用户可整体关闭或按类别静音，但关闭不影响 `403 terms_required` 与申诉处理，不发短信/邮件/OTP。
+- **P1 用户侧对账与争议窗口**：`GET /api/v1/account/statements?days=` 按 UTC 日汇总贡献、消费、划转、手续费、人工调整与争议窗口状态；`POST /api/v1/account/statements/dispute` 在 `billing.experience.dispute_window_days`（默认 7 天，1..=90）内创建 `statement_dispute` 工单，超窗 409 `statement_dispute_window_closed`。
+- **P1 条款/积分规则发布流程**：`GET/POST /api/v1/billing/announcements`（viewer 读 / admin 发布）支持 `terms`、`points_rules`、`announcement` 三类版本与 `notice_period_ms` 过渡期（上限 30 天），仅 `terms` 可设 `requires_reaccept`；`POST /api/v1/billing/announcements/{version}/activate` 供 admin 提前激活。生效判定为 `effective_ts_ms <= now`，过渡期内旧条款仍有效，提前激活与生效均推送站内通知。
+- **P1 自助邀请**：`GET/POST /api/v1/account/invites` 按 `billing.experience.{self_invite_daily_limit=3,self_invite_total_limit=20,self_invite_min_account_age_ms=86400000,self_invite_gateway_id}` 限额签发一次性 `inv-` 邀请码；不返积分、不设多级分销，未配置 `self_invite_gateway_id` 时返回 `invite_bootstrap_unavailable`。
+- 控制器配置：`billing.account.max_consumer_credentials`（默认 10）、`billing.consumption.{enabled,max_per_tx,max_per_day,fee_bps,portal_endpoint,portal_port}`、`billing.experience.*`；启动校验 `max_per_tx > 0`、`max_per_day >= max_per_tx`、`0 <= fee_bps < 10000`、`max_consumer_credentials > 0`、争议窗口 `1..=90`、自助邀请每日 `1..=100` 且累计 `>=` 每日、`<= 1000`。`consumption.enabled: false` 停止新划转、清空并停止推送消费授权快照，不影响贡献侧、账号查询与凭证吊销。
 
 ### 阶段 2 GUI 与本地控制（fenestra）
 
