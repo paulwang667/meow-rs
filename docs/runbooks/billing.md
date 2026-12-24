@@ -98,7 +98,8 @@
 |---|---|---|
 | `billing_reconcile_drift` 告警 | `GET /api/v1/billing/reconcile`、审计 `billing.reconcile`、网关 `/api/iroh/audit` 与 spool 指标 | 确认差异明细；spool 积压等待重放；确认多记/漏记后 admin `adjust` 冲正，不改自动对账为自动补账 |
 | ingest 401 增长 | controller `billing.ingest_token` 与网关 `MEOW_BILLING_TOKEN(_FILE)` 是否同步轮换 | 更新 token 文件（0600）并重启相应进程；旧 token 立即失效 |
-| `meow_billing_ingest_pending` 持续高 | controller 进程/HTTPS 端口、CA 证书、`meow_billing_ingest_failures`、网关日志 | 恢复 controller 可达性；sink 会按 `MEOW_BILLING_RETRY_INTERVAL_SECS` 重放，`trace_id` 保证幂等；spool 满会拒绝并告警 |
+| `meow_billing_ingest_pending` 持续高 | controller 进程/HTTPS 端口、CA 证书、`meow_billing_ingest_failures`、网关日志 | 恢复 controller 可达性；sink 会按 `MEOW_BILLING_RETRY_INTERVAL_SECS` 重放，`trace_id` 保证幂等；spool 满或写盘失败会丢弃该笔并计数告警（`meow_billing_ingest_errors_total`） |
+| `BillingBackpressure` 告警 / `meow_billing_ingest_errors_total` 增长 | delivery 队列（8192）或 `ChannelBillingSink` 队列是否满、controller 延迟 | 排查 controller/网络延迟；可按 `MEOW_BILLING_WORKERS`（默认 4）提高交付并发并重启网关；背压丢单为“宁漏记不阻塞转发”的设计取舍 |
 | 报表总量为 0 | `day` 时区是否为 UTC；事件 `end_ts_ms` 是否落在该日；`settled_events` | 用 UTC 日期重查；确认事件已完成结算而非仅预扣 |
 | pending 未解冻 | `sweep_interval_secs`、`trust_freeze_ms`、账本写日志 | 检查 controller 日志 `billing sweep/maturity failed`；WAL 可写后重启进程会重放 pending lot 并继续周期解冻 |
 | 风控/合规拒绝升高 | `meow_billing_risk_rejections`、`meow_billing_compliance_rejections`、合规历史与审计 `billing.compliance.*` | 按 P2 plan §7/§9 核查限额、身份图谱、edge 资格；误判由 admin `review` 恢复并留脱敏审计 |

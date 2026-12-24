@@ -319,16 +319,18 @@ starting `meow` (with the `iroh` feature):
 | `MEOW_BILLING_SPOOL` | durable spool file, default `billing-spool.json` |
 | `MEOW_BILLING_TIMEOUT_MS` | per-request HTTP timeout, default `2000` |
 | `MEOW_BILLING_RETRY_INTERVAL_SECS` | spool replay interval, default `5` |
+| `MEOW_BILLING_WORKERS` | parallel settlement delivery workers, default `4` |
 | `MEOW_BILLING_MAX_SPOOL` | maximum spooled operations, default `20000` |
 | `MEOW_BILLING_FAIL_CLOSED` | `1`/`true` refuses dials when authorization is unavailable |
 
-`finalize`/`release` spool on transient failures and replay at-least-once
-(`trace_id` keeps settlement idempotent); `reserve` stays synchronous and
-defaults to the P1 fail-open degradation unless `MEOW_BILLING_FAIL_CLOSED`
-is set. Covered by `tests/remote_billing.rs`.
+`finalize`/`release` enqueue and return immediately; a fixed worker pool
+delivers them in parallel, spools transient failures and replays at-least-once
+(`trace_id` keeps settlement idempotent), while `reserve` stays synchronous on
+its own priority worker and defaults to the P1 fail-open degradation unless
+`MEOW_BILLING_FAIL_CLOSED` is set. Covered by `tests/remote_billing.rs`.
 
 **Edge authorization (P2-2).** At startup and every
-`MEOW_BILLING_RETRY_INTERVAL_SECS` tick the same worker polls
+`MEOW_BILLING_RETRY_INTERVAL_SECS` tick the maintenance worker polls
 `GET /api/v1/billing/ingest/edges/authorized` and installs the active
 owner-agreement edge set process-wide. `ResidentialPoolGroup` (and sticky
 bindings) only select edges in that set; a revocation is visible on the next

@@ -123,10 +123,10 @@ P2 要解决的是「把单机可信账本升级为可多实例运营的站内�
 
 ### 4.2 gateway 侧远程 sink（`crates/meow-iroh/src/remote_billing.rs`）
 
-- `RemoteBillingConfig { endpoint, token, ca_cert_pem, timeout, spool_path, retry_interval, max_spool, fail_closed }`，`Debug` 脱敏 token；`from_env()` 读取：
-  - `MEOW_BILLING_ENDPOINT`（设置即启用）、`MEOW_BILLING_TOKEN` 或 `MEOW_BILLING_TOKEN_FILE`、`MEOW_BILLING_CA_CERT`、`MEOW_BILLING_SPOOL`（默认 `billing-spool.json`）、`MEOW_BILLING_TIMEOUT_MS`（默认 2000）、`MEOW_BILLING_RETRY_INTERVAL_SECS`（默认 5）、`MEOW_BILLING_MAX_SPOOL`（默认 20000）、`MEOW_BILLING_FAIL_CLOSED`。
-- 独立 OS 线程持有 `reqwest::blocking::Client` 与 spool；trait 方法通过 `std::sync::mpsc` 请求/回执同步返回。
-- `finalize`/`release` 传输失败或 5xx 时写入 spool（原子重写 + fsync，目录 0700、文件 0600）后返回 `Ok`（至少一次）；进入离线时发一次 `BillingUnavailable` 告警；spool 满或写盘失败返回 `Unavailable`。4xx 除 408/429 外视为永久错误，不重放，记日志丢弃。
+- `RemoteBillingConfig { endpoint, token, ca_cert_pem, timeout, spool_path, retry_interval, workers, max_spool, fail_closed }`，`Debug` 脱敏 token；`from_env()` 读取：
+  - `MEOW_BILLING_ENDPOINT`（设置即启用）、`MEOW_BILLING_TOKEN` 或 `MEOW_BILLING_TOKEN_FILE`、`MEOW_BILLING_CA_CERT`、`MEOW_BILLING_SPOOL`（默认 `billing-spool.json`）、`MEOW_BILLING_TIMEOUT_MS`（默认 2000）、`MEOW_BILLING_RETRY_INTERVAL_SECS`（默认 5）、`MEOW_BILLING_WORKERS`（默认 4）、`MEOW_BILLING_MAX_SPOOL`（默认 20000）、`MEOW_BILLING_FAIL_CLOSED`。
+- 每个计费线程自带 `reqwest::blocking::Client` 并在自身 OS 线程构建/析构（规避 tokio 上下文限制）：预留专用线程（`reserve` 通过私有优先通道同步回执，不排在结算或维护任务之后）、固定大小交付 worker 池（默认 4，`finalize`/`release` 入有界队列即返回，HTTP 投递、spool 写入与告警由池并行异步完成）、维护线程（按重试间隔重放 spool 与刷新授权集/黑名单，与在线计费互不阻塞）。
+- `finalize`/`release` 传输失败或 5xx 时由交付 worker 写入 spool（原子重写 + fsync，同一 spool 锁串行；目录 0700、文件 0600）后继续（至少一次，不同 trace 的完成顺序不保证）；首次进入离线时发一次 `BillingUnavailable` 告警；spool 满或写盘失败丢弃该笔、计入 `spool_errors` 并告警；交付队列（8192）满在入队处返回 `Backpressure` 并告警。4xx 除 408/429 外视为永久错误，不重放，记日志丢弃。
 - 周期重放 spool，成功即从文件移除；重复投递依赖账本 `trace_id` 幂等。
 - `meow-app` 在 `iroh` feature 下调用 `meow_iroh::install_remote_billing_from_env()`，用 `ChannelBillingSink` 包裹后再 `set_billing_sink`；未设置 `MEOW_BILLING_ENDPOINT` 时不改变现有行为。
 
