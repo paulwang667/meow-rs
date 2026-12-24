@@ -279,6 +279,41 @@ curl -X DELETE -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh
 
 Builds without the `iroh` feature do not register these routes (404).
 
+#### Gateway operator console (`/gateway`)
+
+Builds with the `iroh` feature also serve a self-contained operator console at
+`http://<controller>/gateway` (no build step, no external assets). It lives
+outside `/ui` so an `external-ui` clash dashboard cannot shadow it. Like `/ui`
+the HTML shell is unauthenticated, but it locks behind the controller API
+secret and sends it as `Authorization: Bearer` on every call; the secret is
+kept in `sessionStorage` for the current tab only (never localStorage, never a
+query parameter). With no controller secret configured it enters directly and
+shows a "无鉴权模式" chip.
+
+Tabs: 概览 (gateway id, admission mode, relay URLs, KPI cards, latest alerts),
+节点 (live edges merged with egress and breaker state; add-admission form,
+Kick, revoke), 会话绑定 (per-pool sticky bindings with TTL countdown and
+invalidate, breaker table), 审计 (client-side filter over the audit ring),
+计量 (per-credential bytes/quota bars + CSV/JSON export), 告警 (decoded alert
+kinds, read-only), 出口 (egress observation, drift and duplicate exits).
+Destructive actions go through a confirm dialog; every write is the same
+runtime-only mutation the REST endpoints expose (not persisted to YAML). The
+full admission allow-list and alert acknowledgement have no API yet, so the
+console does not show them.
+
+REST and console coverage:
+
+```bash
+cargo test -p meow-api --features iroh --lib iroh::tests
+node --test crates/meow-api/tests/gateway_ui_test.cjs
+```
+
+`ui.rs` -> `static/gateway.html` is served unauthenticated at `/gateway` and
+`/gateway/`; `gateway_ui_is_served_unauthenticated_even_with_secret` also
+asserts the diagnostics API stays 401-gated. The node test checks the inline
+script parses, all tabs/panels exist, and the secret only travels via the
+Bearer header from sessionStorage.
+
 ### 5. Self-hosted relay / wss fallback (UP-02/UP-03)
 
 By default gateway and edge use the public n0 relay fleet. To pin both sides

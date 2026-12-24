@@ -707,6 +707,15 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             .route("/ui/{*rest}", get(ui::serve_ui))
     };
 
+    // Gateway operator console (`/gateway`), shipped with the iroh diagnostics.
+    // It lives outside `/ui` so an `external-ui` clash dashboard cannot shadow
+    // it, and is intentionally unauthenticated like `/ui`: the shell locks
+    // behind the controller secret and attaches it as a Bearer header.
+    #[cfg(feature = "iroh")]
+    let router = router
+        .route("/gateway", get(ui::serve_gateway))
+        .route("/gateway/", get(ui::serve_gateway));
+
     let router = router.layer(middleware::map_request(assume_json_body));
     // CORS answers preflights outside Bearer auth on every transport —
     // upstream mounts the middleware on the router itself. Deliberate

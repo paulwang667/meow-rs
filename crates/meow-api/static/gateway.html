@@ -1,0 +1,1509 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>喵节点 · 网关控制台</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b1210'/%3E%3Ccircle cx='22' cy='34' r='6' fill='%232ea56d'/%3E%3Ccircle cx='42' cy='22' r='5' fill='%2386efac'/%3E%3Ccircle cx='44' cy='44' r='5' fill='%2386efac'/%3E%3Cpath d='M27 32l11-8M27 36l12 6' stroke='%232ea56d' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+:root {
+  --bg: #0a110e;
+  --panel: #101a15;
+  --panel-2: #14221b;
+  --line: #21362b;
+  --line-strong: #2d4a3b;
+  --ink: #e9f2ed;
+  --ink-2: #a9bfb4;
+  --muted: #71887c;
+  --accent: #38b57c;
+  --accent-strong: #2ea56d;
+  --accent-soft: rgba(46, 165, 109, 0.16);
+  --danger: #e46a6a;
+  --danger-soft: rgba(228, 106, 106, 0.14);
+  --warn: #e2a94b;
+  --warn-soft: rgba(226, 169, 75, 0.14);
+  --info: #5fa8e0;
+  --info-soft: rgba(95, 168, 224, 0.14);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --radius: 10px;
+}
+[data-theme="light"] {
+  --bg: #f4f7f5;
+  --panel: #ffffff;
+  --panel-2: #eef4f0;
+  --line: #d9e5de;
+  --line-strong: #c2d5ca;
+  --ink: #14231c;
+  --ink-2: #40564b;
+  --muted: #6f857a;
+  --accent: #1f8f5c;
+  --accent-strong: #167a4c;
+  --accent-soft: rgba(31, 143, 92, 0.11);
+  --danger: #c43f3f;
+  --danger-soft: rgba(196, 63, 63, 0.1);
+  --warn: #a97012;
+  --warn-soft: rgba(169, 112, 18, 0.12);
+  --info: #2b75b8;
+  --info-soft: rgba(43, 117, 184, 0.1);
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { min-height: 100%; }
+body {
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.55;
+  background: var(--bg);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+}
+button, input, select { font: inherit; color: inherit; }
+.hidden { display: none !important; }
+.mono { font-family: var(--mono); font-size: 12.5px; }
+.muted { color: var(--muted); }
+.nowrap { white-space: nowrap; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+/* ── login gate ─────────────────────────────────────────────── */
+.gate {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background:
+    radial-gradient(900px 520px at 15% -10%, var(--accent-soft), transparent 60%),
+    var(--bg);
+}
+.gate-card {
+  width: 100%;
+  max-width: 430px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 30px 28px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+}
+.gate-brand { display: flex; align-items: center; gap: 10px; margin-bottom: 22px; }
+.gate-brand svg { width: 34px; height: 34px; }
+.gate-brand span { font-weight: 650; letter-spacing: 0.02em; }
+.gate-card h1 { font-size: 1.35rem; margin-bottom: 8px; }
+.gate-card p { font-size: 13px; margin-bottom: 20px; }
+.gate-card label, .form-card label { display: grid; gap: 6px; font-size: 12.5px; color: var(--ink-2); }
+.gate-card input, .form-card input, .search, .filters input, .filters select {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  color: var(--ink);
+  width: 100%;
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.gate-card input:focus, .form-card input:focus, .search:focus, .filters input:focus, .filters select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.form-error { color: var(--danger); font-size: 12.5px; min-height: 19px; margin: 8px 0 10px; }
+
+/* ── chrome ─────────────────────────────────────────────────── */
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 12px 22px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  position: sticky;
+  top: 0;
+  z-index: 20;
+}
+.brand { display: flex; align-items: center; gap: 10px; margin-right: auto; }
+.brand svg { width: 28px; height: 28px; }
+.brand b { font-size: 15px; letter-spacing: 0.01em; }
+.brand span { color: var(--muted); font-size: 12.5px; }
+.top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.chip.ok { border-color: transparent; background: var(--accent-soft); color: var(--accent); }
+.chip.warn { border-color: transparent; background: var(--warn-soft); color: var(--warn); }
+.chip.danger { border-color: transparent; background: var(--danger-soft); color: var(--danger); }
+.switch { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-2); cursor: pointer; user-select: none; }
+.switch input { accent-color: var(--accent); }
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 13px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--panel-2);
+  color: var(--ink);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+  white-space: nowrap;
+}
+.btn:hover { border-color: var(--accent); color: var(--accent); }
+.btn.primary { background: var(--accent-strong); border-color: var(--accent-strong); color: #06150d; font-weight: 600; }
+.btn.primary:hover { background: var(--accent); border-color: var(--accent); color: #06150d; }
+.btn.danger { background: transparent; border-color: var(--danger); color: var(--danger); }
+.btn.danger:hover { background: var(--danger-soft); }
+.btn.sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
+.btn.block { width: 100%; padding: 10px 14px; font-size: 13.5px; }
+.btn.link { background: none; border: none; padding: 0; color: var(--accent); font-family: var(--mono); font-size: 12px; }
+.btn.link:hover { text-decoration: underline; }
+
+.tabs {
+  display: flex;
+  gap: 2px;
+  padding: 0 18px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 11px 14px;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+  font-size: 13.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tabs button:hover { color: var(--ink); }
+.tabs button.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+.tab-badge {
+  min-width: 18px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.45;
+  text-align: center;
+}
+.tab-badge:empty { display: none; }
+
+main { padding: 20px 22px 34px; max-width: 1360px; margin: 0 auto; }
+.panel { display: grid; gap: 16px; }
+.card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+}
+.card h3 { font-size: 14px; margin-bottom: 12px; }
+.card h4 { font-size: 12.5px; color: var(--ink-2); margin: 16px 0 8px; font-weight: 600; }
+.card-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 4px; }
+.card-head h3 { margin-bottom: 0; margin-right: auto; }
+.note { font-size: 12.5px; color: var(--ink-2); line-height: 1.7; }
+.note b { color: var(--ink); }
+.hint { font-size: 12px; color: var(--muted); margin-top: 8px; line-height: 1.6; }
+
+.banner {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 11px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--warn);
+  background: var(--warn-soft);
+  color: var(--ink);
+  font-size: 13px;
+}
+.banner.danger { border-color: var(--danger); background: var(--danger-soft); }
+
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; }
+.stat {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+}
+.stat .label { color: var(--muted); font-size: 12px; }
+.stat .value { font-size: 26px; font-weight: 650; letter-spacing: -0.01em; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.stat .value.accent { color: var(--accent); }
+.stat .value.warn { color: var(--warn); }
+.stat .value.danger { color: var(--danger); }
+.stat .sub { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+
+.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; align-items: start; }
+.kv { display: grid; grid-template-columns: 118px 1fr; gap: 8px 12px; font-size: 13px; padding: 7px 0; border-bottom: 1px dashed var(--line); }
+.kv:last-child { border-bottom: none; }
+.kv > span { color: var(--muted); }
+.kv > b { font-weight: 500; word-break: break-all; }
+
+.toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.toolbar .search { max-width: 320px; padding: 8px 11px; font-size: 13px; }
+.toolbar .grow { margin-right: auto; }
+.filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.filters input, .filters select { width: auto; min-width: 140px; padding: 7px 10px; font-size: 12.5px; }
+.filters input.grow { flex: 1; min-width: 190px; }
+
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; vertical-align: middle; }
+th { color: var(--muted); font-weight: 600; font-size: 11.5px; white-space: nowrap; background: var(--panel-2); position: sticky; top: 0; }
+tbody tr:last-child td { border-bottom: none; }
+tbody tr:hover { background: var(--accent-soft); }
+td.actions { white-space: nowrap; display: flex; gap: 6px; align-items: center; }
+td.right, th.right { text-align: right; font-variant-numeric: tabular-nums; }
+.empty { padding: 28px 16px; text-align: center; color: var(--muted); font-size: 13px; }
+.empty.small { padding: 14px 12px; text-align: left; }
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+.badge.ok { background: var(--accent-soft); color: var(--accent); }
+.badge.warn { background: var(--warn-soft); color: var(--warn); }
+.badge.danger { background: var(--danger-soft); color: var(--danger); }
+.badge.info { background: var(--info-soft); color: var(--info); }
+.badge.neutral { background: var(--panel-2); color: var(--ink-2); border-color: var(--line); }
+.badge + .badge { margin-left: 4px; }
+
+.bar { width: 120px; height: 6px; border-radius: 999px; background: var(--panel-2); overflow: hidden; border: 1px solid var(--line); display: inline-block; vertical-align: middle; margin-right: 8px; }
+.bar > span { display: block; height: 100%; background: var(--accent); }
+.bar.danger > span { background: var(--danger); }
+.bar.warn > span { background: var(--warn); }
+
+.form-card { border-color: var(--line-strong); }
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+.req { color: var(--danger); }
+.form-actions { display: flex; gap: 8px; margin-top: 14px; }
+
+.group-card + .group-card { margin-top: 4px; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+
+/* ── modal / toast / footer ───────────────────────────────────── */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(3, 8, 6, 0.62);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 60;
+}
+.modal {
+  width: 100%;
+  max-width: 440px;
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  padding: 22px;
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.45);
+}
+.modal h3 { font-size: 15px; margin-bottom: 8px; }
+.modal p { font-size: 13px; color: var(--ink-2); line-height: 1.65; word-break: break-word; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+
+.toast {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  max-width: min(460px, calc(100vw - 40px));
+  padding: 11px 15px;
+  border-radius: 9px;
+  background: var(--panel-2);
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  font-size: 13px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  opacity: 0;
+  transform: translateY(8px);
+  pointer-events: none;
+  transition: opacity 0.2s, transform 0.2s;
+  z-index: 80;
+}
+.toast.show { opacity: 1; transform: translateY(0); }
+.toast.ok { border-color: var(--accent); }
+.toast.error { border-color: var(--danger); color: var(--danger); }
+
+.site-footer { max-width: 1360px; margin: 0 auto; padding: 0 22px 26px; color: var(--muted); font-size: 12px; }
+
+@media (max-width: 680px) {
+  .topbar { padding: 10px 14px; }
+  .tabs { padding: 0 8px; }
+  main { padding: 14px 12px 28px; }
+  .site-footer { padding: 0 12px 20px; }
+  .kpi, .stat .value { font-size: 22px; }
+  .kv { grid-template-columns: 96px 1fr; }
+  .grid-2 { grid-template-columns: 1fr; }
+  .toolbar .search { max-width: none; flex: 1 1 200px; }
+}
+</style>
+</head>
+<body>
+
+<div id="gate" class="gate hidden">
+  <form id="gate-form" class="gate-card">
+    <div class="gate-brand">
+      <svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#0b1210"/><circle cx="22" cy="34" r="6" fill="#2ea56d"/><circle cx="42" cy="22" r="5" fill="#86efac"/><circle cx="44" cy="44" r="5" fill="#86efac"/><path d="M27 32l11-8M27 36l12 6" stroke="#2ea56d" stroke-width="3" stroke-linecap="round"/></svg>
+      <span>喵节点</span>
+    </div>
+    <h1>网关控制台</h1>
+    <p class="muted">输入控制器的 API 密钥以查看节点、会话绑定、审计、计量与告警。密钥只保存在当前标签页会话中，仅通过 Authorization 请求头发送。</p>
+    <label>API 密钥
+      <input id="gate-secret" type="password" autocomplete="current-password" placeholder="controller secret" spellcheck="false">
+    </label>
+    <div id="gate-error" class="form-error"></div>
+    <button type="submit" class="btn primary block">进入控制台</button>
+  </form>
+</div>
+
+<div id="app" class="hidden">
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="var(--panel-2)"/><circle cx="22" cy="34" r="6" fill="var(--accent)"/><circle cx="42" cy="22" r="5" fill="var(--accent)"/><circle cx="44" cy="44" r="5" fill="var(--accent)"/><path d="M27 32l11-8M27 36l12 6" stroke="var(--accent)" stroke-width="3" stroke-linecap="round"/></svg>
+      <b>喵节点 网关控制台</b>
+      <span>住宅节点数据面 · 现场诊断</span>
+    </div>
+    <div class="top-actions">
+      <span id="mode-chip" class="chip"></span>
+      <button class="btn" data-action="refresh" id="btn-refresh">刷新</button>
+      <label class="switch"><input type="checkbox" id="auto-refresh" checked> 自动刷新</label>
+      <button class="btn" id="btn-theme" data-action="theme">浅色</button>
+      <button class="btn" id="btn-key" data-action="change-key">更换密钥</button>
+    </div>
+  </header>
+
+  <nav class="tabs" id="tabs" aria-label="控制台分区">
+    <button data-action="tab" data-tab="overview" class="active">概览</button>
+    <button data-action="tab" data-tab="edges">节点 <span class="tab-badge" id="tb-edges"></span></button>
+    <button data-action="tab" data-tab="sticky">会话绑定 <span class="tab-badge" id="tb-sticky"></span></button>
+    <button data-action="tab" data-tab="audit">审计 <span class="tab-badge" id="tb-audit"></span></button>
+    <button data-action="tab" data-tab="meters">计量 <span class="tab-badge" id="tb-meters"></span></button>
+    <button data-action="tab" data-tab="alerts">告警 <span class="tab-badge" id="tb-alerts"></span></button>
+    <button data-action="tab" data-tab="egress">出口 <span class="tab-badge" id="tb-egress"></span></button>
+  </nav>
+
+  <main>
+    <section class="panel" id="panel-overview">
+      <div id="ov-banner"></div>
+      <div class="stats" id="ov-stats"></div>
+      <div class="grid-2">
+        <div class="card" id="ov-info"></div>
+        <div class="card" id="ov-alerts"></div>
+      </div>
+      <div class="card note">
+        <b>运维提示：</b>本页所有写操作（准入、Kick、撤销、失效绑定）只作用于当前进程内存，<b>不会回写 YAML 配置文件</b>，重启后以配置文件为准。配置重载不会从准入名单中驱逐已被移除的节点，需重启网关。审计与告警为进程内环形缓冲，重启清空；鉴权沿用控制器密钥，无独立 RBAC。
+      </div>
+    </section>
+
+    <section class="panel hidden" id="panel-edges">
+      <div class="toolbar">
+        <input id="edge-search" class="search" placeholder="按 endpoint id 或出口地址筛选" autocomplete="off" spellcheck="false">
+        <span id="edges-summary" class="muted"></span>
+        <span class="grow"></span>
+        <button class="btn primary" data-action="allow-toggle">添加准入</button>
+      </div>
+      <form id="allow-form" class="card form-card hidden">
+        <h3>添加节点准入</h3>
+        <div class="form-grid">
+          <label>Endpoint ID <span class="req">*</span>
+            <input id="allow-endpoint" name="endpoint_id" placeholder="节点 endpoint id" autocomplete="off" spellcheck="false">
+          </label>
+          <label>标签（可选）
+            <input id="allow-label" name="label" placeholder="例如 home-pc-1" autocomplete="off">
+          </label>
+          <label>准入 Token（可选）
+            <input id="allow-token" name="token" type="password" placeholder="留空 = 旧版无 token 准入" autocomplete="new-password">
+          </label>
+        </div>
+        <p class="hint">Token 仅保存 SHA-256 摘要，明文不会留存或回显；准入仅作用于当前进程内存，不写入 YAML，重启后以配置文件为准。</p>
+        <div class="form-actions">
+          <button type="submit" class="btn primary">确认准入</button>
+          <button type="button" class="btn" data-action="allow-cancel">取消</button>
+        </div>
+      </form>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>节点 Endpoint</th><th>出口地址</th><th>连接时长</th><th class="right">活跃流</th><th>熔断</th><th>操作</th>
+          </tr></thead>
+          <tbody id="edges-rows"></tbody>
+        </table>
+      </div>
+      <p class="hint">仅显示当前在线节点；准入名单全量不在现有 API 中暴露。Kick 只断开连接并允许自动重连，撤销准入会同时移除白名单并断开连接。</p>
+    </section>
+
+    <section class="panel hidden" id="panel-sticky">
+      <div id="sticky-body"></div>
+    </section>
+
+    <section class="panel hidden" id="panel-audit">
+      <div class="toolbar filters">
+        <input id="audit-credential" data-audit-filter="credential" placeholder="credential" autocomplete="off" spellcheck="false">
+        <select id="audit-outcome" data-audit-filter="outcome">
+          <option value="">全部结果</option>
+          <option value="established">established</option>
+          <option value="failed">failed</option>
+          <option value="no_candidate">no_candidate</option>
+          <option value="sticky_fail_closed">sticky_fail_closed</option>
+          <option value="quota_exceeded">quota_exceeded</option>
+          <option value="blocked">blocked</option>
+        </select>
+        <input id="audit-edge" data-audit-filter="edge" placeholder="edge id 片段" autocomplete="off" spellcheck="false">
+        <input id="audit-q" class="grow" data-audit-filter="q" placeholder="目标 / trace / 错误关键词" autocomplete="off">
+        <button class="btn" data-action="audit-clear">清空筛选</button>
+      </div>
+      <div class="toolbar"><span id="audit-summary" class="muted"></span></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>时间</th><th>credential</th><th>目标</th><th>节点</th><th>结果</th><th>错误</th><th class="right">出 / 入</th><th>trace</th>
+          </tr></thead>
+          <tbody id="audit-rows"></tbody>
+        </table>
+      </div>
+      <p class="hint">审计是进程内环形缓冲，最多保留 2048 条、重启清空；只记录目标地址与端口、时间、转发量与结果，不保存传输内容。列表显示最新 300 条筛选结果。</p>
+    </section>
+
+    <section class="panel hidden" id="panel-meters">
+      <div class="toolbar">
+        <span id="meters-summary" class="muted"></span>
+        <span class="grow"></span>
+        <button class="btn" data-action="export" data-format="csv">导出 CSV</button>
+        <button class="btn" data-action="export" data-format="json">导出 JSON</button>
+      </div>
+      <div class="table-wrap" id="meters-body"></div>
+      <p class="hint">计数为进程内累计（重启清零）；配额为网关当前生效值，未设置配额显示「不限」。</p>
+    </section>
+
+    <section class="panel hidden" id="panel-alerts">
+      <div class="table-wrap" id="alerts-body"></div>
+      <p class="hint">告警仅保留在进程内存中，重启清空；当前没有确认或静默接口，本页只读展示。</p>
+    </section>
+
+    <section class="panel hidden" id="panel-egress">
+      <div class="table-wrap" id="egress-body"></div>
+      <p class="hint">出口地址由节点自观测上报；变化次数与重复出口用于识别漂移和同一出口多机接入。</p>
+    </section>
+  </main>
+
+  <footer class="site-footer">喵节点网关控制台 · 数据来自 /api/iroh/* 实时快照 · 凭据仅保存在本标签页会话</footer>
+</div>
+
+<div id="modal-root"></div>
+<div id="toast" class="toast"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  var TOKEN_KEY = "meow-gateway-secret";
+  var THEME_KEY = "meow-gateway-theme";
+  var POLL_MS = 5000;
+  var AUDIT_LIMIT = 300;
+
+  var state = {
+    token: "",
+    noAuth: false,
+    tab: "overview",
+    auto: true,
+    loading: false,
+    data: { edges: null, sticky: null, audit: null, export: null, alerts: null, egress: null },
+    fetchedAt: {},
+    edgeFilter: "",
+    auditFilter: { credential: "", outcome: "", edge: "", q: "" },
+    allowOpen: false,
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  function esc(value) {
+    return String(value == null ? "" : value).replace(/[&<>"']/g, function (ch) {
+      return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch];
+    });
+  }
+
+  function storageGet(storage, key) {
+    try { return storage.getItem(key) || ""; } catch (e) { return ""; }
+  }
+  function storageSet(storage, key, value) {
+    try { storage.setItem(key, value); } catch (e) { /* private mode */ }
+  }
+  function storageRemove(storage, key) {
+    try { storage.removeItem(key); } catch (e) { /* private mode */ }
+  }
+
+  function AuthError(message) { this.name = "AuthError"; this.message = message || "unauthorized"; }
+  AuthError.prototype = Object.create(Error.prototype);
+
+  function shortId(id) {
+    var s = String(id || "");
+    return s.length <= 18 ? s : s.slice(0, 10) + "\u2026" + s.slice(-6);
+  }
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + " B";
+    var units = ["KiB", "MiB", "GiB", "TiB"];
+    var i = -1;
+    do { n /= 1024; i += 1; } while (n >= 1024 && i < units.length - 1);
+    return n.toFixed(n >= 100 ? 0 : n >= 10 ? 1 : 2) + " " + units[i];
+  }
+
+  function fmtDuration(sec) {
+    sec = Math.max(0, Math.floor(Number(sec) || 0));
+    var d = Math.floor(sec / 86400);
+    var h = Math.floor((sec % 86400) / 3600);
+    var m = Math.floor((sec % 3600) / 60);
+    var s = sec % 60;
+    if (d > 0) return d + "\u5929 " + h + "\u65f6";
+    if (h > 0) return h + "\u65f6 " + m + "\u5206";
+    if (m > 0) return m + "\u5206 " + s + "\u79d2";
+    return s + "\u79d2";
+  }
+
+  function fmtTime(ms) {
+    if (!ms) return "\u2014";
+    var d = new Date(Number(ms));
+    if (isNaN(d.getTime())) return "\u2014";
+    var p = function (n) { return String(n).padStart(2, "0"); };
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " +
+      p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+
+  function fmtShortTime(ms) {
+    if (!ms) return "\u2014";
+    var d = new Date(Number(ms));
+    if (isNaN(d.getTime())) return "\u2014";
+    var p = function (n) { return String(n).padStart(2, "0"); };
+    return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+
+  function fmtRemaining(ms) {
+    ms = Math.max(0, Number(ms) || 0);
+    var total = Math.ceil(ms / 1000);
+    var m = Math.floor(total / 60);
+    var s = total % 60;
+    return m + ":" + String(s).padStart(2, "0");
+  }
+
+  function dateStamp() {
+    var d = new Date();
+    var p = function (n) { return String(n).padStart(2, "0"); };
+    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + "-" + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+  }
+
+  function safeArray(value) { return Array.isArray(value) ? value : []; }
+
+  // ── toast / confirm ───────────────────────────────────────────
+  var toastTimer = null;
+  function toast(message, kind) {
+    var node = $("toast");
+    if (!node) return;
+    node.textContent = String(message || "");
+    node.className = "toast show " + (kind === "error" ? "error" : kind === "success" ? "ok" : "");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { node.className = "toast"; }, 3400);
+  }
+
+  function confirmDialog(opts) {
+    return new Promise(function (resolve) {
+      var root = $("modal-root");
+      var danger = !!opts.danger;
+      root.innerHTML =
+        '<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true">' +
+        "<h3>" + esc(opts.title) + "</h3><p>" + esc(opts.body) + "</p>" +
+        '<div class="modal-actions">' +
+        '<button type="button" class="btn" data-modal="cancel">\u53d6\u6d88</button>' +
+        '<button type="button" class="btn ' + (danger ? "danger" : "primary") + '" data-modal="ok">' + esc(opts.label || "\u786e\u8ba4") + "</button>" +
+        "</div></div></div>";
+      function close(ok) {
+        root.innerHTML = "";
+        document.removeEventListener("keydown", onKey);
+        resolve(ok);
+      }
+      function onKey(e) { if (e.key === "Escape") close(false); }
+      document.addEventListener("keydown", onKey);
+      root.querySelector('[data-modal="cancel"]').onclick = function () { close(false); };
+      root.querySelector('[data-modal="ok"]').onclick = function () { close(true); };
+      root.querySelector(".modal-backdrop").addEventListener("click", function (e) {
+        if (e.target === e.currentTarget) close(false);
+      });
+    });
+  }
+
+  function copyText(text, okMessage) {
+    var value = String(text || "");
+    if (!value) return Promise.resolve(false);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(value).then(function () {
+        toast(okMessage || "\u5df2\u590d\u5236", "success");
+        return true;
+      }).catch(function () { return fallbackCopy(value, okMessage); });
+    }
+    return Promise.resolve(fallbackCopy(value, okMessage));
+  }
+
+  function fallbackCopy(value, okMessage) {
+    try {
+      var area = document.createElement("textarea");
+      area.value = value;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      var ok = document.execCommand("copy");
+      area.remove();
+      toast(ok ? (okMessage || "\u5df2\u590d\u5236") : "\u590d\u5236\u5931\u8d25\uff0c\u8bf7\u624b\u52a8\u9009\u62e9", ok ? "success" : "error");
+      return ok;
+    } catch (e) {
+      toast("\u590d\u5236\u5931\u8d25", "error");
+      return false;
+    }
+  }
+
+  // ── api ───────────────────────────────────────────────────────
+  function api(path, opts) {
+    opts = opts || {};
+    var headers = { "Accept": "application/json" };
+    if (state.token) headers["Authorization"] = "Bearer " + state.token;
+    if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+    var init = {
+      method: opts.method || "GET",
+      headers: headers,
+      cache: "no-store",
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    };
+    return fetch(path, init).then(function (res) {
+      if (res.status === 401) throw new AuthError("unauthorized");
+      var type = (res.headers && res.headers.get && res.headers.get("content-type")) || "";
+      var parse = type.indexOf("json") >= 0
+        ? res.json().catch(function () { return null; })
+        : res.text().catch(function () { return ""; });
+      return parse.then(function (payload) {
+        if (!res.ok) {
+          var msg = payload && typeof payload === "object" && payload.message
+            ? payload.message
+            : (typeof payload === "string" && payload ? payload : "HTTP " + res.status);
+          var err = new Error(msg);
+          err.status = res.status;
+          err.payload = payload;
+          throw err;
+        }
+        if (payload && typeof payload === "object" && payload.ok === false && payload.message) {
+          throw new Error(payload.message);
+        }
+        return payload;
+      });
+    });
+  }
+
+  var FETCH_PATHS = {
+    edges: "/api/iroh/edges",
+    sticky: "/api/iroh/sticky",
+    audit: "/api/iroh/audit",
+    export: "/api/iroh/meters/export?format=json",
+    alerts: "/api/iroh/alerts",
+    egress: "/api/iroh/egress",
+  };
+
+  function refreshAll() {
+    if (state.loading) return Promise.resolve();
+    state.loading = true;
+    var jobs = Object.keys(FETCH_PATHS).map(function (key) {
+      return api(FETCH_PATHS[key]).then(function (payload) {
+        state.data[key] = payload;
+        state.fetchedAt[key] = Date.now();
+      }).then(function () { return null; }, function (err) { return err; });
+    });
+    return Promise.all(jobs).then(function (errors) {
+      state.loading = false;
+      for (var i = 0; i < errors.length; i += 1) {
+        if (errors[i] instanceof AuthError) { onUnauthorized(); return; }
+      }
+      var first = errors.find(function (e) { return e; });
+      if (first) toast("\u90e8\u5206\u6570\u636e\u5237\u65b0\u5931\u8d25\uff1a" + first.message, "error");
+      state.fetchedAt.all = Date.now();
+      renderAll();
+    });
+  }
+
+  function onUnauthorized() {
+    state.loading = false;
+    state.token = "";
+    storageRemove(sessionStorage, TOKEN_KEY);
+    showGate("\u5bc6\u94a5\u65e0\u6548\u6216\u5df2\u66f4\u6539\uff0c\u8bf7\u91cd\u65b0\u8f93\u5165\u3002");
+  }
+
+  // ── render: overview ──────────────────────────────────────────
+  function renderOverview() {
+    var edges = state.data.edges;
+    var sticky = state.data.sticky || {};
+    var alerts = state.data.alerts || {};
+    var egress = state.data.egress || {};
+    var rows = safeArray(state.data.export);
+    var banner = $("ov-banner");
+    var stats = $("ov-stats");
+    var info = $("ov-info");
+    var recent = $("ov-alerts");
+    if (!edges) {
+      banner.innerHTML = "";
+      stats.innerHTML = '<div class="stat"><div class="label">\u52a0\u8f7d\u4e2d\u2026</div></div>';
+      info.innerHTML = '<h3>\u7f51\u5173\u4fe1\u606f</h3><div class="muted">\u6b63\u5728\u8bfb\u53d6\u5feb\u7167\u2026</div>';
+      recent.innerHTML = '<h3>\u8fd1\u671f\u544a\u8b66</h3><div class="muted">\u6b63\u5728\u8bfb\u53d6\u5feb\u7167\u2026</div>';
+      return;
+    }
+    var edgeList = safeArray(edges.edges);
+    var groups = safeArray(sticky.groups);
+    var bindingTotal = groups.reduce(function (sum, g) { return sum + safeArray(g.bindings).length; }, 0);
+    var alertList = safeArray(alerts.alerts);
+    var egressList = safeArray(egress.egress);
+    var driftCount = egressList.filter(function (e) { return (Number(e.changes) || 0) > 0; }).length;
+    var dupCount = egressList.filter(function (e) { return safeArray(e.duplicate_of).length > 0; }).length;
+    var activeTotal = edgeList.reduce(function (sum, e) { return sum + (Number(e.active_streams) || 0); }, 0);
+
+    banner.innerHTML = edges.enabled === false
+      ? '<div class="banner danger"><div><b>\u5f53\u524d\u8fdb\u7a0b\u672a\u914d\u7f6e iroh \u7f51\u5173</b>\uff08\u914d\u7f6e\u4e2d\u6ca1\u6709 <span class="mono">type: iroh</span> \u4ee3\u7406\uff09\uff0c\u65e0\u6cd5\u63a5\u53d7\u8282\u70b9\u63a5\u5165\u3002\u4ecd\u53ef\u67e5\u770b\u5ba1\u8ba1\u3001\u8ba1\u91cf\u4e0e\u544a\u8b66\u7684\u8fdb\u7a0b\u5185\u5feb\u7167\u3002</div></div>'
+      : "";
+
+    stats.innerHTML =
+      statCard("\u5728\u7ebf\u8282\u70b9", edgeList.length, "", "\u7f51\u5173\u5b9e\u65f6\u6ce8\u518c\u8868") +
+      statCard("\u6d3b\u8dc3\u6d41", activeTotal, activeTotal > 0 ? "accent" : "", "\u5f53\u524d\u96a7\u9053\u4e2d\u7684\u6d41\u6570") +
+      statCard("\u4f1a\u8bdd\u7ed1\u5b9a", bindingTotal, "", groups.length + " \u4e2a pool \u7ec4") +
+      statCard("\u8fd1\u671f\u544a\u8b66", alertList.length, alertList.length > 0 ? "warn" : "", "\u8fdb\u7a0b\u5185\u73af\u5f62\u7f13\u51b2") +
+      statCard("\u51fa\u53e3\u5f02\u5e38", driftCount + dupCount, (driftCount + dupCount) > 0 ? "warn" : "", "\u6f02\u79fb " + driftCount + " / \u91cd\u590d " + dupCount);
+
+    var relayHtml = safeArray(edges.relay_urls).length
+      ? safeArray(edges.relay_urls).map(function (url) { return '<span class="mono">' + esc(url) + "</span>"; }).join("<br>")
+      : "\u2014\uff08\u4f7f\u7528 n0 \u9ed8\u8ba4\u516c\u5171 relay\uff09";
+    info.innerHTML =
+      "<h3>\u7f51\u5173\u4fe1\u606f</h3>" +
+      kv("\u72b6\u6001", edges.enabled === false ? '<span class="badge danger">\u672a\u542f\u7528</span>' : '<span class="badge ok">\u5df2\u542f\u7528</span>') +
+      kv("Gateway ID", edges.gateway_id
+        ? '<span class="mono">' + esc(edges.gateway_id) + '</span> <button type="button" class="btn sm" data-action="copy" data-copy="' + esc(edges.gateway_id) + '">\u590d\u5236</button>'
+        : "\u2014") +
+      kv("\u51c6\u5165\u6a21\u5f0f", edges.admission_enabled
+        ? '<span class="badge warn">\u51c6\u5165\u540d\u5355\u6a21\u5f0f</span> \u4ec5\u767d\u540d\u5355\u8282\u70b9\u53ef\u63a5\u5165'
+        : '<span class="badge info">\u5f00\u653e\u6a21\u5f0f</span> \u672a\u8bbe\u7f6e\u540d\u5355\uff0c\u63a5\u53d7\u4efb\u610f edge') +
+      kv("Relay \u5730\u5740", relayHtml) +
+      kv("\u8ba1\u91cf\u51ed\u8bc1", rows.length + " \u4e2a") +
+      kv("\u5feb\u7167\u65f6\u95f4", esc(fmtTime(state.fetchedAt.all)) + ' <span class="muted">\u00b7 ' + (state.auto ? "\u81ea\u52a8\u5237\u65b0 5s" : "\u5df2\u6682\u505c\u81ea\u52a8\u5237\u65b0") + "</span>");
+
+    var sortedAlerts = alertList.slice().sort(function (a, b) { return (b.ts_ms || 0) - (a.ts_ms || 0); });
+    var latest = sortedAlerts.slice(0, 5);
+    recent.innerHTML = '<div class="card-head"><h3>\u8fd1\u671f\u544a\u8b66</h3>' +
+      '<button type="button" class="btn sm" data-action="tab" data-tab="alerts">\u67e5\u770b\u5168\u90e8</button></div>' +
+      (latest.length === 0
+        ? '<div class="empty small">\u6682\u65e0\u544a\u8b66</div>'
+        : '<div class="table-wrap"><table><tbody>' + latest.map(function (a) {
+            var d = decodeAlert(a.kind);
+            return "<tr><td>" + badge(d.level, d.title) + "</td><td>" + esc(d.detail) + '</td><td class="muted mono nowrap">' + esc(fmtShortTime(a.ts_ms)) + "</td></tr>";
+          }).join("") + "</tbody></table></div>");
+
+    void egressList;
+  }
+
+  function statCard(label, value, tone, sub) {
+    return '<div class="stat"><div class="label">' + esc(label) + '</div><div class="value ' + (tone || "") + '">' +
+      esc(value) + '</div><div class="sub">' + esc(sub || "") + "</div></div>";
+  }
+
+  function kv(label, html) {
+    return '<div class="kv"><span>' + esc(label) + "</span><b>" + html + "</b></div>";
+  }
+
+  function badge(level, text) {
+    var cls = level === "danger" ? "danger" : level === "warn" ? "warn" : level === "ok" ? "ok" : level === "info" ? "info" : "neutral";
+    return '<span class="badge ' + cls + '">' + esc(text) + "</span>";
+  }
+
+  // ── render: edges ─────────────────────────────────────────────
+  function renderEdges() {
+    var edges = state.data.edges;
+    var summary = $("edges-summary");
+    if (!edges) {
+      summary.textContent = "\u52a0\u8f7d\u4e2d\u2026";
+      $("edges-rows").innerHTML = emptyRow(6, "\u6b63\u5728\u8bfb\u53d6\u5feb\u7167\u2026");
+      return;
+    }
+    renderEdgesRows();
+  }
+
+  function renderEdgesRows() {
+    var edges = state.data.edges || {};
+    var edgeList = safeArray(edges.edges);
+    var sticky = state.data.sticky || {};
+    var egress = state.data.egress || {};
+    var filter = state.edgeFilter.trim().toLowerCase();
+    var breakerMap = {};
+    safeArray(sticky.groups).forEach(function (g) {
+      safeArray(g.breakers).forEach(function (b) {
+        var prev = breakerMap[b.endpoint_id];
+        if (!prev || b.phase === "open" || (b.phase === "half_open" && prev.phase === "closed")) breakerMap[b.endpoint_id] = b;
+      });
+    });
+    var egressMap = {};
+    safeArray(egress.egress).forEach(function (e) { egressMap[e.endpoint_id] = e; });
+
+    var list = edgeList.filter(function (e) {
+      if (!filter) return true;
+      return String(e.endpoint_id || "").toLowerCase().indexOf(filter) >= 0 ||
+        String(e.egress_ip || "").toLowerCase().indexOf(filter) >= 0;
+    });
+    $("edges-summary").textContent = "\u663e\u793a " + list.length + " / \u5171 " + edgeList.length + " \u4e2a\u8282\u70b9";
+
+    if (list.length === 0) {
+      $("edges-rows").innerHTML = emptyRow(6, edgeList.length === 0 ? "\u5f53\u524d\u6ca1\u6709\u5df2\u8fde\u63a5\u7684\u8282\u70b9" : "\u6ca1\u6709\u5339\u914d\u7684\u8282\u70b9");
+      return;
+    }
+    $("edges-rows").innerHTML = list.map(function (e) {
+      var id = String(e.endpoint_id || "");
+      var eg = egressMap[id] || {};
+      var badges = [];
+      if ((Number(eg.changes) || 0) > 0) badges.push(badge("warn", "\u6f02\u79fb " + eg.changes + " \u6b21"));
+      if (safeArray(eg.duplicate_of).length > 0) badges.push(badge("danger", "\u91cd\u590d\u51fa\u53e3"));
+      var breaker = breakerMap[id];
+      var breakerHtml = "\u2014";
+      if (breaker) {
+        var phase = breaker.phase === "open" ? "\u6253\u5f00" : breaker.phase === "half_open" ? "\u534a\u5f00" : "\u6b63\u5e38";
+        var level = breaker.phase === "open" ? "danger" : breaker.phase === "half_open" ? "warn" : "ok";
+        var extra = breaker.phase === "open" && breaker.retry_in_ms
+          ? ' <span class="muted">\u51b7\u5374 ' + esc(fmtRemaining(breaker.retry_in_ms)) + "</span>"
+          : (breaker.failures ? ' <span class="muted">\u5931\u8d25 ' + esc(breaker.failures) + "</span>" : "");
+        breakerHtml = badge(level, phase + " " + (breaker.phase || "")) + extra;
+      }
+      return "<tr>" +
+        '<td><span class="mono" title="' + esc(id) + '">' + esc(shortId(id)) + "</span> " +
+          '<button type="button" class="btn link" data-action="copy" data-copy="' + esc(id) + '">\u590d\u5236</button></td>' +
+        "<td>" + (e.egress_ip ? '<span class="mono">' + esc(e.egress_ip) + "</span>" : '<span class="muted">\u2014</span>') +
+          (badges.length ? " " + badges.join(" ") : "") + "</td>" +
+        "<td>" + esc(fmtDuration(e.connected_secs)) + "</td>" +
+        '<td class="right">' + esc(e.active_streams == null ? 0 : e.active_streams) + "</td>" +
+        "<td>" + breakerHtml + "</td>" +
+        '<td class="actions">' +
+          '<button type="button" class="btn sm" data-action="kick" data-id="' + esc(id) + '">Kick</button>' +
+          '<button type="button" class="btn sm danger" data-action="revoke" data-id="' + esc(id) + '">\u64a4\u9500\u51c6\u5165</button>' +
+        "</td></tr>";
+    }).join("");
+  }
+
+  function emptyRow(cols, message) {
+    return '<tr><td colspan="' + cols + '" class="empty">' + esc(message) + "</td></tr>";
+  }
+
+  // ── render: sticky ────────────────────────────────────────────
+  function renderSticky() {
+    var sticky = state.data.sticky;
+    var box = $("sticky-body");
+    if (!sticky) {
+      box.innerHTML = '<div class="card"><div class="muted">\u52a0\u8f7d\u4e2d\u2026</div></div>';
+      return;
+    }
+    var groups = safeArray(sticky.groups);
+    if (!sticky.enabled || groups.length === 0) {
+      box.innerHTML = '<div class="card"><div class="empty">\u5f53\u524d\u8def\u7531\u4e2d\u6ca1\u6709 residential-pool \u5206\u7ec4</div></div>';
+      return;
+    }
+    var fetchedAt = state.fetchedAt.sticky || Date.now();
+    box.innerHTML = groups.map(function (g) {
+      var bindings = safeArray(g.bindings);
+      var breakers = safeArray(g.breakers);
+      var bindingsHtml = bindings.length === 0
+        ? '<div class="empty small">\u6682\u65e0\u4f1a\u8bdd\u7ed1\u5b9a</div>'
+        : '<div class="table-wrap"><table><thead><tr><th>credential</th><th>session</th><th>\u8282\u70b9</th><th>\u5269\u4f59 TTL</th><th>\u64cd\u4f5c</th></tr></thead><tbody>' +
+          bindings.map(function (b) {
+            var remaining = Math.max(0, (Number(b.expires_in_ms) || 0) - (Date.now() - fetchedAt));
+            var deadline = Date.now() + remaining;
+            return "<tr>" +
+              '<td class="mono">' + esc(b.credential) + "</td>" +
+              '<td class="mono">' + esc(b.session) + "</td>" +
+              '<td><span class="mono" title="' + esc(b.edge) + '">' + esc(shortId(b.edge)) + "</span></td>" +
+              '<td><span class="mono" data-deadline="' + deadline + '">' + esc(fmtRemaining(remaining)) + "</span></td>" +
+              '<td><button type="button" class="btn sm danger" data-action="invalidate" data-group="' + esc(g.name) +
+                '" data-credential="' + esc(b.credential) + '" data-session="' + esc(b.session) + '">\u5931\u6548</button></td>' +
+              "</tr>";
+          }).join("") + "</tbody></table></div>";
+
+      var breakersHtml = breakers.length === 0
+        ? '<div class="empty small">\u6682\u65e0\u7194\u65ad\u5668\u72b6\u6001</div>'
+        : '<div class="table-wrap"><table><thead><tr><th>\u8282\u70b9</th><th>\u72b6\u6001</th><th class="right">\u8fde\u7eed\u5931\u8d25</th><th>\u5269\u4f59\u51b7\u5374</th></tr></thead><tbody>' +
+          breakers.map(function (b) {
+            var phaseText = b.phase === "open" ? "\u6253\u5f00" : b.phase === "half_open" ? "\u534a\u5f00" : "\u6b63\u5e38";
+            var level = b.phase === "open" ? "danger" : b.phase === "half_open" ? "warn" : "ok";
+            return "<tr>" +
+              '<td><span class="mono" title="' + esc(b.endpoint_id) + '">' + esc(shortId(b.endpoint_id)) + "</span></td>" +
+              "<td>" + badge(level, phaseText + " (" + (b.phase || "") + ")") + "</td>" +
+              '<td class="right">' + esc(b.failures == null ? 0 : b.failures) + "</td>" +
+              "<td>" + (b.retry_in_ms ? esc(fmtRemaining(b.retry_in_ms)) : "\u2014") + "</td></tr>";
+          }).join("") + "</tbody></table></div>";
+
+      return '<div class="card group-card">' +
+        '<div class="card-head"><h3>' + esc(g.name) + "</h3>" +
+        '<div class="chips">' +
+          '<span class="chip">targeting ' + (g.targeting ? "\u5f00" : "\u5173") + "</span>" +
+          '<span class="chip">sticky TTL ' + esc(g.ttl_secs) + "s</span>" +
+          '<span class="chip">retry_max ' + esc(g.retry_max) + "</span>" +
+          '<span class="chip">strict ' + (g.sticky_strict ? "\u5f00" : "\u5173") + "</span>" +
+        "</div></div>" +
+        "<h4>\u4f1a\u8bdd\u7ed1\u5b9a\uff08" + bindings.length + "\uff09</h4>" + bindingsHtml +
+        "<h4>\u7194\u65ad\u5668</h4>" + breakersHtml +
+        "</div>";
+    }).join("");
+  }
+
+  // ── render: audit ─────────────────────────────────────────────
+  function renderAudit() {
+    var audit = state.data.audit;
+    if (!audit) {
+      $("audit-summary").textContent = "\u52a0\u8f7d\u4e2d\u2026";
+      $("audit-rows").innerHTML = emptyRow(8, "\u6b63\u5728\u8bfb\u53d6\u5feb\u7167\u2026");
+      return;
+    }
+    renderAuditRows();
+  }
+
+  function renderAuditRows() {
+    var audit = state.data.audit || {};
+    var events = safeArray(audit.events);
+    var f = state.auditFilter;
+    var cred = f.credential.trim().toLowerCase();
+    var edge = f.edge.trim().toLowerCase();
+    var q = f.q.trim().toLowerCase();
+    var filtered = events.filter(function (e) {
+      if (cred && String(e.credential || "").toLowerCase().indexOf(cred) < 0) return false;
+      if (f.outcome && e.outcome !== f.outcome) return false;
+      if (edge && String(e.edge || "").toLowerCase().indexOf(edge) < 0) return false;
+      if (q) {
+        var hay = [e.target, e.trace_id, e.session, e.error, e.credential].join(" ").toLowerCase();
+        if (hay.indexOf(q) < 0) return false;
+      }
+      return true;
+    }).sort(function (a, b) { return (b.ts_ms || 0) - (a.ts_ms || 0); });
+    var shown = filtered.slice(0, AUDIT_LIMIT);
+    $("audit-summary").textContent = "\u5171 " + events.length + " \u6761\uff0c\u7b5b\u9009\u540e " + filtered.length + " \u6761\uff0c\u663e\u793a\u6700\u65b0 " + shown.length + " \u6761";
+
+    if (shown.length === 0) {
+      $("audit-rows").innerHTML = emptyRow(8, events.length === 0 ? "\u6682\u65e0\u5ba1\u8ba1\u8bb0\u5f55" : "\u6ca1\u6709\u5339\u914d\u7684\u8bb0\u5f55");
+      return;
+    }
+    var outcomeTitles = {
+      established: "\u5df2\u5efa\u7acb",
+      failed: "\u5931\u8d25",
+      no_candidate: "\u65e0\u53ef\u7528\u8282\u70b9",
+      sticky_fail_closed: "sticky \u4e25\u683c\u5931\u8d25\u5173\u95ed",
+      quota_exceeded: "\u914d\u989d\u8d85\u9650",
+      blocked: "\u76ee\u6807\u88ab\u62e6\u622a",
+    };
+    $("audit-rows").innerHTML = shown.map(function (e) {
+      var level = e.outcome === "established" ? "ok" : e.outcome === "failed" || e.outcome === "blocked" ? "danger" : "warn";
+      var title = outcomeTitles[e.outcome] ? ' title="' + esc(outcomeTitles[e.outcome]) + '"' : "";
+      return "<tr>" +
+        "<td>" + esc(fmtTime(e.ts_ms)) + "</td>" +
+        '<td class="mono">' + esc(e.credential || "\u2014") + "</td>" +
+        '<td class="mono">' + esc(e.target || "\u2014") + "</td>" +
+        "<td>" + (e.edge ? '<span class="mono" title="' + esc(e.edge) + '">' + esc(shortId(e.edge)) + "</span>" : '<span class="muted">\u2014</span>') + "</td>" +
+        '<td><span class="badge ' + level + '"' + title + ">" + esc(e.outcome || "?") + "</span></td>" +
+        '<td class="muted">' + esc(e.error || "\u2014") + "</td>" +
+        '<td class="right mono">' + esc(fmtBytes(e.bytes_out)) + " / " + esc(fmtBytes(e.bytes_in)) + "</td>" +
+        '<td><button type="button" class="btn link" data-action="copy" data-copy="' + esc(e.trace_id || "") + '" title="\u590d\u5236 trace_id">' + esc(shortId(e.trace_id || "\u2014")) + "</button></td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  // ── render: meters ────────────────────────────────────────────
+  function renderMeters() {
+    var rows = state.data.export;
+    var box = $("meters-body");
+    if (!rows) {
+      $("meters-summary").textContent = "\u52a0\u8f7d\u4e2d\u2026";
+      box.innerHTML = '<div class="empty">\u6b63\u5728\u8bfb\u53d6\u5feb\u7167\u2026</div>';
+      return;
+    }
+    rows = safeArray(rows).slice().sort(function (a, b) {
+      return ((Number(b.used) || 0) - (Number(a.used) || 0));
+    });
+    $("meters-summary").textContent = "\u5171 " + rows.length + " \u4e2a\u51ed\u8bc1";
+    if (rows.length === 0) {
+      box.innerHTML = '<div class="empty">\u6682\u65e0\u8ba1\u91cf\u8bb0\u5f55</div>';
+      return;
+    }
+    box.innerHTML = "<table><thead><tr>" +
+      "<th>credential</th><th class=\"right\">\u4e0a\u884c (out)</th><th class=\"right\">\u4e0b\u884c (in)</th><th class=\"right\">\u8bf7\u6c42\u6570</th><th>\u5df2\u7528 / \u914d\u989d</th><th>\u5360\u6bd4</th>" +
+      "</tr></thead><tbody>" + rows.map(function (m) {
+        var used = Number(m.used) || ((Number(m.bytes_out) || 0) + (Number(m.bytes_in) || 0));
+        var limit = m.limit == null ? null : Number(m.limit);
+        var pct = limit && limit > 0 ? Math.min(100, (used / limit) * 100) : null;
+        var barCls = pct == null ? "" : pct >= 100 ? " danger" : pct >= 80 ? " warn" : "";
+        var quotaHtml = esc(fmtBytes(used)) + ' / <span class="muted">' + (limit == null ? "\u4e0d\u9650" : esc(fmtBytes(limit))) + "</span>";
+        var pctHtml = pct == null
+          ? '<span class="muted">\u2014</span>'
+          : '<span class="bar' + barCls + '"><span style="width:' + pct.toFixed(1) + '%"></span></span><span class="mono">' + pct.toFixed(1) + "%</span>";
+        return "<tr>" +
+          '<td class="mono">' + esc(m.credential) + "</td>" +
+          '<td class="right mono">' + esc(fmtBytes(m.bytes_out)) + "</td>" +
+          '<td class="right mono">' + esc(fmtBytes(m.bytes_in)) + "</td>" +
+          '<td class="right">' + esc(m.requests == null ? 0 : m.requests) + "</td>" +
+          "<td>" + quotaHtml + "</td>" +
+          "<td>" + pctHtml + "</td>" +
+          "</tr>";
+      }).join("") + "</tbody></table>";
+  }
+
+  // ── render: alerts ────────────────────────────────────────────
+  function decodeAlert(kind) {
+    if (!kind || typeof kind !== "object") return { level: "info", title: "\u672a\u77e5\u544a\u8b66", detail: String(kind == null ? "" : kind) };
+    switch (kind.kind) {
+      case "edge_offline":
+        return { level: "danger", title: "\u8282\u70b9\u79bb\u7ebf", detail: "\u8282\u70b9 " + shortId(kind.edge) + " \u5df2\u79bb\u7ebf" };
+      case "exit_drift":
+        return { level: "warn", title: "\u51fa\u53e3\u5730\u5740\u6f02\u79fb", detail: "\u8282\u70b9 " + shortId(kind.edge) + " \u51fa\u53e3\u4ece " + (kind.from || "?") + " \u53d8\u4e3a " + (kind.to || "?") };
+      case "duplicate_exit":
+        return { level: "warn", title: "\u91cd\u590d\u51fa\u53e3", detail: "\u8282\u70b9 " + safeArray(kind.edges).map(shortId).join(", ") + " \u5171\u4eab\u51fa\u53e3 " + (kind.ip || "?") };
+      case "breaker_open":
+        return { level: "danger", title: "\u7194\u65ad\u5668\u6253\u5f00", detail: "\u8282\u70b9 " + shortId(kind.edge) + " \u8fdb\u5165\u7194\u65ad\u51b7\u5374" };
+      case "high_relay_ratio":
+        return {
+          level: "warn",
+          title: "relay \u6bd4\u4f8b\u8fc7\u9ad8",
+          detail: "\u8282\u70b9 " + shortId(kind.edge) + " relay \u6bd4\u4f8b " + (Number(kind.ratio) <= 1 ? (Number(kind.ratio) * 100).toFixed(1) + "%" : String(kind.ratio)),
+        };
+      case "sticky_fail_closed":
+        return { level: "warn", title: "sticky \u5931\u8d25\u5173\u95ed", detail: "\u51ed\u8bc1 " + (kind.credential || "?") + " \u7ed1\u5b9a\u8282\u70b9 " + shortId(kind.edge) + " \u5931\u8d25\u4e14\u4e0d\u5207\u6362" };
+      case "quota_exceeded":
+        return { level: "warn", title: "\u914d\u989d\u8d85\u9650", detail: "\u51ed\u8bc1 " + (kind.credential || "?") + " \u5df2\u7528 " + fmtBytes(kind.used) + " / " + (kind.limit == null ? "\u4e0d\u9650" : fmtBytes(kind.limit)) };
+      case "auth_banned":
+        return { level: "warn", title: "\u8ba4\u8bc1\u5931\u8d25\u5c01\u7981", detail: "\u6765\u6e90 " + (kind.source || "?") + " \u5c01\u7981 " + esc(kind.ban_secs == null ? "?" : kind.ban_secs) + "s" };
+      case "billing_backpressure":
+        return { level: "danger", title: "\u8ba1\u8d39\u80cc\u538b\u4e22\u4e8b\u4ef6", detail: "trace " + shortId(kind.trace_id) + " \u672a\u80fd\u5165\u961f" };
+      case "billing_unavailable":
+        return { level: "danger", title: "\u8ba1\u8d39\u4e0d\u53ef\u7528", detail: "trace " + shortId(kind.trace_id) + " \u4e0a\u62a5\u5931\u8d25" };
+      default:
+        return { level: "info", title: String(kind.kind || "\u672a\u77e5"), detail: JSON.stringify(kind) };
+    }
+  }
+
+  function renderAlerts() {
+    var alerts = state.data.alerts;
+    var box = $("alerts-body");
+    if (!alerts) {
+      box.innerHTML = '<div class="empty">\u6b63\u5728\u8bfb\u53d6\u5feb\u7167\u2026</div>';
+      return;
+    }
+    var list = safeArray(alerts.alerts).slice().sort(function (a, b) { return (b.ts_ms || 0) - (a.ts_ms || 0); });
+    if (list.length === 0) {
+      box.innerHTML = '<div class="empty">\u6682\u65e0\u544a\u8b66</div>';
+      return;
+    }
+    box.innerHTML = '<table><thead><tr><th>\u65f6\u95f4</th><th>\u7ea7\u522b</th><th>\u4e8b\u4ef6</th><th>\u8be6\u60c5</th><th>trace</th></tr></thead><tbody>' +
+      list.map(function (a) {
+        var d = decodeAlert(a.kind);
+        return "<tr>" +
+          "<td>" + esc(fmtTime(a.ts_ms)) + "</td>" +
+          "<td>" + badge(d.level, d.level === "danger" ? "\u9519\u8bef" : d.level === "warn" ? "\u8b66\u544a" : "\u4fe1\u606f") + "</td>" +
+          "<td>" + esc(d.title) + "</td>" +
+          "<td>" + esc(d.detail) + "</td>" +
+          '<td>' + (a.trace_id
+            ? '<button type="button" class="btn link" data-action="copy" data-copy="' + esc(a.trace_id) + '">' + esc(shortId(a.trace_id)) + "</button>"
+            : '<span class="muted">\u2014</span>') + "</td>" +
+          "</tr>";
+      }).join("") + "</tbody></table>";
+  }
+
+  // ── render: egress ────────────────────────────────────────────
+  function renderEgress() {
+    var egress = state.data.egress;
+    var box = $("egress-body");
+    if (!egress) {
+      box.innerHTML = '<div class="empty">\u6b63\u5728\u8bfb\u53d6\u5feb\u7167\u2026</div>';
+      return;
+    }
+    var list = safeArray(egress.egress).slice().sort(function (a, b) {
+      return String(a.endpoint_id || "").localeCompare(String(b.endpoint_id || ""));
+    });
+    if (list.length === 0) {
+      box.innerHTML = '<div class="empty">\u6682\u65e0\u51fa\u53e3\u89c2\u6d4b\u8bb0\u5f55</div>';
+      return;
+    }
+    box.innerHTML = '<table><thead><tr>' +
+      "<th>\u8282\u70b9</th><th>\u51fa\u53e3\u5730\u5740</th><th class=\"right\">\u53d8\u5316\u6b21\u6570</th><th>\u603b\u89c2\u6d4b\u65f6\u95f4</th><th>\u6700\u8fd1\u53d8\u5316</th><th>\u91cd\u590d\u51fa\u53e3</th>" +
+      "</tr></thead><tbody>" + list.map(function (e) {
+        var dup = safeArray(e.duplicate_of);
+        var changes = Number(e.changes) || 0;
+        return "<tr>" +
+          '<td><span class="mono" title="' + esc(e.endpoint_id) + '">' + esc(shortId(e.endpoint_id)) + "</span></td>" +
+          '<td class="mono">' + esc(e.ip || "\u2014") + "</td>" +
+          '<td class="right">' + (changes > 0 ? badge("warn", String(changes)) : '<span class="muted">0</span>') + "</td>" +
+          "<td>" + esc(fmtTime(e.observed_at_ms)) + "</td>" +
+          "<td>" + esc(fmtTime(e.changed_at_ms)) + "</td>" +
+          "<td>" + (dup.length > 0 ? badge("danger", dup.map(shortId).join(", ")) : '<span class="muted">\u2014</span>') + "</td>" +
+          "</tr>";
+      }).join("") + "</tbody></table>";
+  }
+
+  // ── shared chrome ─────────────────────────────────────────────
+  function renderAll() {
+    renderOverview();
+    renderEdges();
+    renderSticky();
+    renderAudit();
+    renderMeters();
+    renderAlerts();
+    renderEgress();
+    updateTabBadges();
+  }
+
+  function updateTabBadges() {
+    var edges = state.data.edges || {};
+    var sticky = state.data.sticky || {};
+    var alerts = state.data.alerts || {};
+    var audit = state.data.audit || {};
+    var egress = state.data.egress || {};
+    var bindings = safeArray(sticky.groups).reduce(function (sum, g) { return sum + safeArray(g.bindings).length; }, 0);
+    setBadge("tb-edges", safeArray(edges.edges).length);
+    setBadge("tb-sticky", bindings);
+    setBadge("tb-audit", safeArray(audit.events).length);
+    setBadge("tb-meters", safeArray(state.data.export).length);
+    setBadge("tb-alerts", safeArray(alerts.alerts).length);
+    setBadge("tb-egress", safeArray(egress.egress).length);
+  }
+
+  function setBadge(id, n) {
+    var node = $(id);
+    if (node) node.textContent = n > 0 ? String(n) : "";
+  }
+
+  function updateModeChip() {
+    var chip = $("mode-chip");
+    if (!chip) return;
+    if (state.noAuth) {
+      chip.className = "chip warn";
+      chip.textContent = "\u65e0\u9274\u6743\u6a21\u5f0f";
+    } else {
+      chip.className = "chip ok";
+      chip.textContent = "\u5df2\u9274\u6743";
+    }
+  }
+
+  function switchTab(tab) {
+    state.tab = tab;
+    var buttons = document.querySelectorAll("#tabs [data-tab]");
+    for (var i = 0; i < buttons.length; i += 1) {
+      buttons[i].classList.toggle("active", buttons[i].dataset.tab === tab);
+    }
+    var panels = document.querySelectorAll("main .panel");
+    for (var j = 0; j < panels.length; j += 1) {
+      panels[j].classList.toggle("hidden", panels[j].id !== "panel-" + tab);
+    }
+  }
+
+  function applyTheme(theme) {
+    var value = theme === "light" ? "light" : "dark";
+    document.documentElement.dataset.theme = value;
+    var btn = $("btn-theme");
+    if (btn) btn.textContent = value === "light" ? "\u6df1\u8272" : "\u6d45\u8272";
+    storageSet(localStorage, THEME_KEY, value);
+  }
+
+  // ── gate ──────────────────────────────────────────────────────
+  function showGate(message) {
+    $("app").classList.add("hidden");
+    $("gate").classList.remove("hidden");
+    $("gate-error").textContent = message || "";
+    $("gate-secret").value = "";
+    try { $("gate-secret").focus(); } catch (e) { /* ignore */ }
+  }
+
+  function hideGate() {
+    $("gate").classList.add("hidden");
+    $("app").classList.remove("hidden");
+    $("gate-error").textContent = "";
+  }
+
+  function submitGate() {
+    var value = $("gate-secret").value.trim();
+    if (!value) {
+      $("gate-error").textContent = "\u8bf7\u8f93\u5165 API \u5bc6\u94a5";
+      return;
+    }
+    $("gate-error").textContent = "";
+    state.token = value;
+    api("/api/iroh/edges").then(function () {
+      state.noAuth = false;
+      storageSet(sessionStorage, TOKEN_KEY, value);
+      hideGate();
+      updateModeChip();
+      switchTab(state.tab);
+      return refreshAll();
+    }).catch(function (err) {
+      state.token = "";
+      storageRemove(sessionStorage, TOKEN_KEY);
+      $("gate-error").textContent = err instanceof AuthError
+        ? "\u5bc6\u94a5\u4e0d\u6b63\u786e\uff0c\u8bf7\u91cd\u8bd5"
+        : "\u8fde\u63a5\u5931\u8d25\uff1a" + err.message;
+    });
+  }
+
+  // ── actions ───────────────────────────────────────────────────
+  function toggleAllowForm(force) {
+    var form = $("allow-form");
+    state.allowOpen = typeof force === "boolean" ? force : !state.allowOpen;
+    form.classList.toggle("hidden", !state.allowOpen);
+    if (state.allowOpen) {
+      try { $("allow-endpoint").focus(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function submitAllow() {
+    var endpoint = $("allow-endpoint").value.trim();
+    if (!endpoint) {
+      toast("\u8bf7\u586b\u5199 Endpoint ID", "error");
+      try { $("allow-endpoint").focus(); } catch (e) { /* ignore */ }
+      return;
+    }
+    var body = { endpoint_id: endpoint };
+    var label = $("allow-label").value.trim();
+    var token = $("allow-token").value;
+    if (label) body.label = label;
+    if (token) body.token = token;
+    runMutation(function () {
+      return api("/api/iroh/edges/allow", { method: "POST", body: body });
+    }).then(function (ok) {
+      if (!ok) return;
+      $("allow-form").reset();
+      toggleAllowForm(false);
+    });
+  }
+
+  function runMutation(fn) {
+    return fn().then(function (res) {
+      toast(res && res.message ? res.message : "\u64cd\u4f5c\u6210\u529f", "success");
+      return refreshAll().then(function () { return true; });
+    }).catch(function (err) {
+      if (err instanceof AuthError) { onUnauthorized(); return false; }
+      toast(err.message || "\u64cd\u4f5c\u5931\u8d25", "error");
+      return false;
+    });
+  }
+
+  function handleAction(btn) {
+    var action = btn.dataset.action;
+    if (action === "tab") { switchTab(btn.dataset.tab); return Promise.resolve(); }
+    if (action === "copy") { return copyText(btn.dataset.copy || ""); }
+    if (action === "theme") {
+      applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
+      return Promise.resolve();
+    }
+    if (action === "refresh") { return refreshAll(); }
+    if (action === "change-key") {
+      state.token = "";
+      storageRemove(sessionStorage, TOKEN_KEY);
+      showGate(state.noAuth ? "\u5f53\u524d\u670d\u52a1\u7aef\u672a\u8bbe\u7f6e\u5bc6\u94a5\uff08\u65e0\u9274\u6743\u6a21\u5f0f\uff09\uff1b\u4e5f\u53ef\u8f93\u5165\u5bc6\u94a5\u4ee5\u5207\u6362\u3002" : "");
+      return Promise.resolve();
+    }
+    if (action === "allow-toggle") { toggleAllowForm(); return Promise.resolve(); }
+    if (action === "allow-cancel") { toggleAllowForm(false); return Promise.resolve(); }
+    if (action === "audit-clear") {
+      state.auditFilter = { credential: "", outcome: "", edge: "", q: "" };
+      $("audit-credential").value = "";
+      $("audit-outcome").value = "";
+      $("audit-edge").value = "";
+      $("audit-q").value = "";
+      renderAuditRows();
+      return Promise.resolve();
+    }
+    if (action === "export") { return exportMeters(btn.dataset.format || "csv"); }
+
+    if (action === "kick") {
+      var kid = btn.dataset.id || "";
+      return confirmDialog({
+        title: "\u65ad\u5f00\u8282\u70b9\u8fde\u63a5\uff1f",
+        body: "\u5c06\u65ad\u5f00 " + shortId(kid) + " \u7684\u5f53\u524d\u8fde\u63a5\uff0c\u4fdd\u7559\u51c6\u5165\uff1b\u8282\u70b9\u53ef\u81ea\u52a8\u91cd\u8fde\u3002",
+        label: "Kick \u8282\u70b9",
+        danger: true,
+      }).then(function (ok) {
+        if (!ok) return false;
+        return runMutation(function () {
+          return api("/api/iroh/edges/" + encodeURIComponent(kid) + "/kick", { method: "POST" });
+        });
+      });
+    }
+    if (action === "revoke") {
+      var rid = btn.dataset.id || "";
+      return confirmDialog({
+        title: "\u64a4\u9500\u8282\u70b9\u51c6\u5165\uff1f",
+        body: "\u5c06\u79fb\u9664 " + shortId(rid) + " \u7684\u51c6\u5165\u540d\u5355\u5e76\u65ad\u5f00\u5f53\u524d\u8fde\u63a5\uff0c\u8282\u70b9\u5c06\u65e0\u6cd5\u518d\u63a5\u5165\uff0c\u76f4\u5230\u91cd\u65b0\u6dfb\u52a0\u6216\u91cd\u542f\u7f51\u5173\uff08\u8fd0\u884c\u65f6\u6539\u52a8\u4e0d\u5199\u5165 YAML\uff09\u3002",
+        label: "\u64a4\u9500\u51c6\u5165",
+        danger: true,
+      }).then(function (ok) {
+        if (!ok) return false;
+        return runMutation(function () {
+          return api("/api/iroh/edges/" + encodeURIComponent(rid), { method: "DELETE" });
+        });
+      });
+    }
+    if (action === "invalidate") {
+      var group = btn.dataset.group || "";
+      var credential = btn.dataset.credential || "";
+      var session = btn.dataset.session || "";
+      return confirmDialog({
+        title: "\u5931\u6548\u4f1a\u8bdd\u7ed1\u5b9a\uff1f",
+        body: "\u5c06\u79fb\u9664 " + group + " \u7ec4\u4e2d credential=" + credential + " / session=" + session + " \u7684 sticky \u7ed1\u5b9a\uff0c\u4e0b\u4e00\u6b21\u62e8\u53f7\u5c06\u91cd\u65b0\u9009\u8282\u70b9\u3002",
+        label: "\u5931\u6548\u7ed1\u5b9a",
+        danger: true,
+      }).then(function (ok) {
+        if (!ok) return false;
+        return runMutation(function () {
+          return api("/api/iroh/sticky/" + encodeURIComponent(group) + "/" + encodeURIComponent(credential) + "/" + encodeURIComponent(session), { method: "DELETE" });
+        });
+      });
+    }
+    return Promise.resolve();
+  }
+
+  function exportMeters(format) {
+    var headers = {};
+    if (state.token) headers["Authorization"] = "Bearer " + state.token;
+    return fetch("/api/iroh/meters/export?format=" + encodeURIComponent(format), { headers: headers, cache: "no-store" })
+      .then(function (res) {
+        if (res.status === 401) { onUnauthorized(); return null; }
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return res.blob();
+      })
+      .then(function (blob) {
+        if (!blob) return;
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement("a");
+        a.href = url;
+        a.download = "meow-meters-" + dateStamp() + "." + format;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        toast("\u5df2\u5bfc\u51fa " + (format === "csv" ? "CSV" : "JSON"), "success");
+      })
+      .catch(function (err) { toast("\u5bfc\u51fa\u5931\u8d25\uff1a" + err.message, "error"); });
+  }
+
+  function tickCountdowns() {
+    var nodes = document.querySelectorAll("[data-deadline]");
+    for (var i = 0; i < nodes.length; i += 1) {
+      var node = nodes[i];
+      var left = Number(node.dataset.deadline) - Date.now();
+      node.textContent = left > 0 ? fmtRemaining(left) : "\u5df2\u8fc7\u671f";
+    }
+  }
+
+  // ── bootstrap ─────────────────────────────────────────────────
+  function bootstrap() {
+    var savedTheme = storageGet(localStorage, THEME_KEY);
+    if (!savedTheme && window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+      savedTheme = "light";
+    }
+    applyTheme(savedTheme || "dark");
+
+    document.addEventListener("click", function (e) {
+      var target = e.target;
+      var btn = target && target.closest ? target.closest("[data-action]") : null;
+      if (!btn) return;
+      Promise.resolve(handleAction(btn)).catch(function (err) {
+        if (err instanceof AuthError) onUnauthorized();
+        else toast(err.message || "\u64cd\u4f5c\u5931\u8d25", "error");
+      });
+    });
+
+    document.addEventListener("input", function (e) {
+      var t = e.target;
+      if (!t) return;
+      if (t.id === "edge-search") {
+        state.edgeFilter = t.value;
+        renderEdgesRows();
+        return;
+      }
+      if (t.dataset && t.dataset.auditFilter) {
+        state.auditFilter[t.dataset.auditFilter] = t.value;
+        renderAuditRows();
+      }
+    });
+
+    document.addEventListener("change", function (e) {
+      if (e.target && e.target.id === "auto-refresh") {
+        state.auto = !!e.target.checked;
+        if (state.auto) refreshAll();
+        else renderOverview();
+      }
+    });
+
+    document.addEventListener("submit", function (e) {
+      if (e.target && e.target.id === "allow-form") {
+        e.preventDefault();
+        submitAllow();
+      } else if (e.target && e.target.id === "gate-form") {
+        e.preventDefault();
+        submitGate();
+      }
+    });
+
+    setInterval(function () {
+      if (state.auto && !document.hidden) refreshAll();
+    }, POLL_MS);
+    setInterval(tickCountdowns, 1000);
+
+    state.token = storageGet(sessionStorage, TOKEN_KEY);
+    if (state.token) {
+      hideGate();
+      updateModeChip();
+      refreshAll();
+      return;
+    }
+    // Probe without credentials: a 401 means the controller requires a secret;
+    // a 200 means it runs in no-secret mode and the console can go straight in.
+    api("/api/iroh/edges").then(function (payload) {
+      state.noAuth = true;
+      state.data.edges = payload;
+      state.fetchedAt.edges = Date.now();
+      hideGate();
+      updateModeChip();
+      return refreshAll();
+    }).catch(function (err) {
+      if (err instanceof AuthError) {
+        showGate("");
+      } else {
+        hideGate();
+        updateModeChip();
+        refreshAll();
+      }
+    });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bootstrap);
+  } else {
+    bootstrap();
+  }
+})();
+</script>
+</body>
+</html>

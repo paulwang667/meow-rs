@@ -885,4 +885,40 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["ok"], false);
     }
+
+    #[tokio::test]
+    async fn gateway_ui_is_served_unauthenticated_even_with_secret() {
+        let mut state = state_with_pool();
+        Arc::get_mut(&mut state).unwrap().secret = Some("hunter2".into());
+        for uri in ["/gateway", "/gateway/"] {
+            let response = create_router(Arc::clone(&state))
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "GET {uri}");
+            assert_eq!(
+                response.headers()["content-type"],
+                "text/html; charset=utf-8"
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let html = String::from_utf8(body.to_vec()).unwrap();
+            assert!(html.contains("<!DOCTYPE html>"));
+            assert!(html.contains("data-tab=\"edges\""));
+            assert!(html.contains("data-tab=\"audit\""));
+            assert!(html.contains("Authorization"));
+            assert!(html.contains("/api/iroh/edges"));
+        }
+
+        // The shell is public, but the diagnostics API it calls stays gated.
+        let api = create_router(Arc::clone(&state))
+            .oneshot(
+                Request::builder()
+                    .uri("/api/iroh/edges")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(api.status(), StatusCode::UNAUTHORIZED);
+    }
 }
