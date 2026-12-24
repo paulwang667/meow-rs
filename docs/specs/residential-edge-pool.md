@@ -138,7 +138,9 @@ Two kinds of streams on the edge↔gateway connection:
      layer, so an overflow stream opens, gets `REPLY_BUSY` immediately without
      parsing the OPEN, and releases its credit. OPEN read (5s), DNS resolve (5s,
      async with resolved-IP ACL recheck) and TCP connect (10s) are bounded;
-     timeouts refuse the stream and release its admission permit.
+     timeouts refuse the stream and release its admission permit. The gateway
+     maps `REPLY_BUSY` to `MeowError::EdgeBusy` and counts the refusal per edge;
+     it never treats a busy edge as a dial failure (P1-2).
 
 Admission: gateway checks the edge's EndpointId against a registry and a token
 (sha256 stored, constant-time compare, revocable). Ignore any HELLO from an
@@ -171,7 +173,16 @@ sticky lookup → pick edge → circuit-breaker/rate-limit → OPEN.
 - Candidate filter: region/city/ISP tag match, online, not circuit-broken,
   has capacity (inflight below limit).
 - Strategies: `least_inflight` (preferred — reflects real load), `weighted`,
-  `random`, `fastest` (by recent probe latency).
+  `random`, `fastest` (by recent probe latency). Implemented today: non-sticky
+  picks order candidates by `(soft-busy, active_streams, rotation cursor)`, so
+  the least-loaded edge wins and equal loads keep round-robin alternation.
+  Active streams are counted with an RAII guard on every gateway-opened tunnel.
+- **Busy (`REPLY_BUSY`)**: edge stream admission full is a healthy-but-full
+  signal, not a failure. It records no breaker failure, opens no circuit, sets a
+  short soft cooldown (`1s`) so the edge sorts last, and a non-sticky dial moves
+  to the next candidate without consuming `retry_max` (even `retry_max: 1`
+  fails over; each candidate is tried at most once). Sticky sessions stay
+  pinned to their bound exit for the request.
 - **Sticky sessions**: `session=<id>` in username maps `(credential, session)` →
   edge EndpointId with a sliding TTL; sticky wins over least-inflight. Needed
   for login / cart / multi-step flows. On bound-edge loss: fail with 502 rather
@@ -259,11 +270,13 @@ SSRF boundary — a residential node must never be used to reach its own LAN.
   retries, sticky hits/misses, circuit opens, auth bans.
 - Per-edge: inflight, bytes, probe latency, direct/relay ratio, exit IP changes.
 - REST snapshots: `/api/iroh/edges` exposes the live edge registry (gateway
-  id, admission mode, egress IP, connection age); `/api/iroh/sticky` exposes
-  each live pool's sticky bindings and remaining TTL. Both are read-only and
-  inherit the controller's Bearer policy. The edge's local `edge-status.json`
-  also reports `active_streams`, `max_streams` and `busy_rejects` for GUI and
-  troubleshooting views.
+  id, admission mode, egress IP, connection age, live `active_streams`);
+  `/api/iroh/sticky` exposes each live pool's sticky bindings and remaining TTL.
+  Both are read-only and inherit the controller's Bearer policy. Prometheus
+  (`/api/iroh/metrics/prometheus`) additionally exports
+  `meow_edge_active_streams{edge=…}` and `meow_edge_busy_replies_total{edge=…}`.
+  The edge's local `edge-status.json` also reports `active_streams`,
+  `max_streams` and `busy_rejects` for GUI and troubleshooting views.
 - Alerts: edge offline, exit IP changed (residential IPs can rotate), duplicate
   exit spike, relay-fallback ratio high, sticky-binding failures.
 - Metering by credential (bytes in/out) — the basis for quotas/billing if needed.

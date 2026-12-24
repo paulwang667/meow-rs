@@ -53,7 +53,11 @@ IP.
   Reaping is lazy on lookup; `start_reaper()` can be attached in async startup.
 - `pool` — `ResidentialPoolGroup` (`type: residential-pool`): the one new
   routing layer — auth → targeting → sticky → pick → dial. Holds typed
-  `Arc<IrohAdapter>` members so it can read geo tags and live online state.
+  `Arc<IrohAdapter>` members so it can read geo tags, live online state and
+  active-stream load. Non-sticky picks prefer the candidate with the fewest
+  live streams (ties rotate by cursor); a `REPLY_BUSY` refusal only sets a
+  short soft busy cooldown and moves on to the next candidate without
+  counting as a breaker failure or consuming `retry_max`.
 
 ## Build
 
@@ -244,9 +248,9 @@ curl -H "Authorization: Bearer $SECRET" http://127.0.0.1:9090/api/iroh/alerts
 
 - `GET /api/iroh/edges` — gateway EndpointId, admission mode, configured
   `relay_urls` (empty = n0 default), connected edge count, and each edge's
-  `endpoint_id`, self-observed `egress_ip`, and `connected_secs`. `enabled:
-  false` means no gateway is configured in this process (no `type: iroh` proxy
-  was parsed).
+  `endpoint_id`, self-observed `egress_ip`, `connected_secs` and live
+  `active_streams` (P1-2). `enabled: false` means no gateway is configured in
+  this process (no `type: iroh` proxy was parsed).
 - `GET /api/iroh/sticky` — every live `residential-pool`'s `targeting`, TTL,
   `retry_max`, `sticky_strict`, `(credential, session) → edge` bindings with
   `expires_in_ms`, and per-edge breaker state. Built from the tunnel's current
@@ -345,6 +349,35 @@ and immediately refused with `REPLY_BUSY`.
   `max_streams` and `busy_rejects`; older status files missing these fields
   deserialize with zero defaults. Covered by `tests/e2e_admission.rs` (130
   concurrent streams, BUSY refusal and recovery, OPEN timeout permit release).
+
+### Load-aware selection and busy failover (P1-2)
+
+`REPLY_BUSY` is a healthy-but-full signal, not a failure:
+
+- **Distinct error**: the gateway maps `WireError::Refused { code: REPLY_BUSY }`
+  to `MeowError::EdgeBusy`, so callers can tell saturation apart from dial or
+  ACL failures (`MeowError::is_edge_busy()`).
+- **Active-stream accounting**: every successful `IrohGateway::dial` attaches
+  an `ActiveStreamGuard` to the returned `IrohStreamConn`. Its `Drop` decrements
+  the per-edge counter on normal close, reset, copy error or cancellation, so
+  `IrohAdapter::active_streams()` returns to zero when tunnels end.
+- **Load-aware picks**: non-sticky selection orders candidates by
+  `(soft-busy, active_streams, rotation cursor)`. The least-loaded edge wins;
+  equal loads keep the previous round-robin alternation. Sticky bindings still
+  win over load.
+- **BUSY handling**: a `REPLY_BUSY` never trips the per-edge circuit breaker
+  and records no failure; it sets a short soft cooldown (`1s`) so the edge is
+  deprioritized in favor of idle candidates, and clears any half-open probe
+  slot (the edge answered, so it is reachable). A non-sticky dial moves to the
+  next candidate without consuming the `retry_max` budget — even
+  `retry_max: 1` fails over past a full edge (each candidate is tried at most
+  once). Sticky dials keep the session's exit pinned for the request.
+- **Diagnostics**: `GET /api/iroh/edges` includes `active_streams` per edge;
+  `GET /api/iroh/metrics/prometheus` exposes `meow_edge_active_streams{edge=…}`
+  and `meow_edge_busy_replies_total{edge=…}` (edge ids shortened as elsewhere).
+  Covered by `tests/e2e_pool_busy.rs` (BUSY failover at `retry_max: 1` without
+  opening the breaker, active counters returning to zero) plus breaker/pool
+  unit tests.
 
 ## Remote billing (P2-1)
 
@@ -472,6 +505,9 @@ cargo test -p meow-iroh
 - `tests/e2e_admission.rs` — P1: 130 concurrent streams ride one edge
   connection, overflow returns `REPLY_BUSY` and recovers after a stream closes,
   and an OPEN read timeout releases the admission permit.
+- `tests/e2e_pool_busy.rs` — P1-2: a full edge's `REPLY_BUSY` fails over to a
+  healthy candidate even at `retry_max: 1`, does not open the breaker, is
+  counted in metrics, and active-stream counters return to zero on drop.
 - `tests/e2e_observability.rs` — OBS-01/02: a real pool dial writes an audit
   event and increments the per-credential byte/request meters.
 - `tests/e2e_realnode_readiness.rs` — UP-01/04: offline models of the real-node
