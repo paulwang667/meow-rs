@@ -1,12 +1,33 @@
 # 喵节点消费闭环（P0）口径访谈提纲
 
-Status: 访谈用 — 对应 `docs/specs/consumption-loop-design.md` §11
+Status: 已按默认口径 + 可配置定稿（2026-12-24），转留档；对应 `docs/specs/consumption-loop-design.md` §11
 Date: 2026-12-24
 建议参与：产品负责人、法务、运维/部署、网关研发、计费账本研发
 建议时长：45–60 分钟
-会议产出：4 项 P0 拍板决议 + 3 项补充口径 + 每项责任人与落地时间；决议回写规格 §11 后即可开工
+原定会议产出：4 项 P0 拍板决议 + 3 项补充口径 + 每项责任人与落地时间（已于 2026-12-24 按默认口径 + 可配置方案确认，见上表）
 
-## 会议范围
+## 确认结论（2026-12-24，不再阻塞实施）
+
+全部采用规格默认值，可调项收敛为 `billing.consumption.*` 与 `billing.account.max_consumer_credentials` 配置，部署时按需覆盖；C1–C8 安全不变量不可配置关闭。
+
+| 编号 | 结论 | 配置键 / 落地方式 |
+|---|---|---|
+| Q1 | 单次 10,000 / 每日 50,000 分 | `billing.consumption.max_per_tx` / `max_per_day` |
+| Q2 | 0 手续费 | `billing.consumption.fee_bps` |
+| Q3 | 不可撤回，走申诉冲正 | 产品口径固定，不设开关 |
+| Q4 | 远端 ≤5s 收敛 + `reserve` 二次校验兜底 | `billing.consumption.auth_refresh_interval_ms`；二次校验不可关闭 |
+| Q5 | 保留旧快照 + 告警 + `reserve` 兜底 | `billing.consumption.auth_fail_closed`（默认 `false`，可切 `true`） |
+| Q6 | 入口域名/端口由部署注入，不硬编码 | `billing.consumption.portal_endpoint` / `portal_port` + SEC-04 证书 |
+| Q7 | 首期 Mixed/HTTP + TCP + targeting 后缀 | 沿用既有 listeners 与 `targeting` 配置 |
+| Q8 | 每网关实例拉取控制器授权集 | 部署拓扑，无新增协议 |
+| Q9 | 条款补充 5 项表述 | 条款文本与 `CURRENT_PLATFORM_TERMS_VERSION` 升级，法务复核 |
+| Q10 | P0 沿用 admin RBAC 与申诉工单；争议窗口留 P1 | 无新增配置 |
+| Q11 | 每账号 10 条消费凭证 | `billing.account.max_consumer_credentials` |
+| Q12 | 端到端验收 1–8 后灰度放量 | `billing.consumption.enabled` 总开关 |
+
+---
+
+## 会议范围（原访谈内容，留档）
 
 **本次要定**：划转限额与手续费、撤销即时生效 SLA、消费入口与协议、条款与争议处理口径。
 **本次不讨论**：P1 用户通知/对账/条款发布流程、P2 安装包签名与备份恢复演练（另会）。
@@ -124,4 +145,4 @@ Date: 2026-12-24
 | Q11 | 消费凭证上限与标签 | | | |
 | Q12 | 上线门槛与回滚 | | | |
 
-> 会后请将结论回写 `docs/specs/consumption-loop-design.md` §11「开放问题」，并将规格状态由 Draft 改为 Accepted，作为实施输入。
+> 结论已回写 `docs/specs/consumption-loop-design.md` §11「配置化口径」，规格状态已改为 Accepted；本提纲留档，后续如需调整数值直接改配置即可，无需再开会。

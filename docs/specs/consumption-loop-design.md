@@ -1,6 +1,6 @@
 # 喵节点消费闭环设计规格（P0）
 
-Status: Draft — 待产品/法务口径确认后进入实施
+Status: Accepted — 按默认口径定稿，可调项配置化（2026-12-24）
 Date: 2026-12-24
 关联文档：`docs/specs/account-system-design.md`（Accepted，阶段 A–D 已实施）、`docs/specs/meow-billing-p1.md`、`docs/specs/meow-billing-p2-plan.md`、`docs/runbooks/billing.md`
 
@@ -18,6 +18,8 @@ Date: 2026-12-24
 - 不对普通用户引入 OTP、密码注册或邮箱/短信登录；消费凭证密码为系统生成的高熵随机串，用户不自设密码。
 - 不做邀请返积分或多级分销；不做消费端套餐售卖。
 - 不重写账本 WAL、账本账户 ID 或身份图谱不变量。
+
+**口径决策（2026-12-24）**：访谈提纲 `docs/specs/consumption-loop-decision-interview.md` 所列待拍板项不再阻塞实施——全部采用本规格默认值，并把可调整项收敛为 `billing.consumption.*` 与 `billing.account.max_consumer_credentials` 配置（见 §11）；安全不变量 C1–C8 不可通过配置关闭。
 
 ## 2. 现状事实与断点
 
@@ -124,7 +126,7 @@ pub struct ConsumerCredential {
 
 - 只下发密码**摘要**，不下发明文；`version` 为单调递增版本号，供网关判断是否需要重载。
 - 控制器侧扩展 `sync_gateway_authorization(...)`：签名改为接收 `AccountStore` 快照，在进程内调用 `meow_iroh::set_consumer_auth(Some(snapshot))`。所有会改变凭证集合的操作（签发、轮换、吊销、账号注销、运营强制吊销）必须**先持久化 `accounts.json` 成功，再推送授权集**，推送完成才返回 200。
-- 远端网关在 `RemoteBillingSink` 的授权刷新循环中同时拉取该端点（默认 5s，可配置），原子替换内存快照；解析失败保留上一版快照并告警，不清空全部用户。
+- 远端网关在 `RemoteBillingSink` 的授权刷新循环中同时拉取该端点，间隔由 `billing.consumption.auth_refresh_interval_ms` 控制（默认 5000 ms），原子替换内存快照；解析失败时按 `billing.consumption.auth_fail_closed` 降级（默认 `false`：保留上一版快照并告警，不清空全部用户；`true`：拒绝消费拨号）。
 - **二次校验（C6）**：为 `BillingIngestState` 注入消费凭证授权快照（或 `AccountStore`），`POST /api/v1/billing/ingest/reserve` 在写账本前校验 `credential_hash` 是否处于活跃授权集；若不存在或已 `disabled`，直接返回 409 `credential_revoked`。因此远端网关即使缓存尚未收敛，也不会产生未授权的冻结或扣费。
 
 ### 5.4 网关入站鉴权与计费口径
@@ -159,7 +161,7 @@ pub fn transfer(
 
 ### 6.2 校验顺序（fail-closed）
 
-1. `amount > 0`、`fee >= 0`、`amount > fee`，单次不超过 `transfer.max_per_tx`（默认 10,000 分）、当日累计不超过 `transfer.max_per_day`（默认 50,000 分）；`fee_bps` 默认 0（平台内消费不收手续费）。
+1. `amount > 0`、`fee >= 0`、`amount > fee`，单次不超过 `billing.consumption.max_per_tx`（默认 10,000 分）、当日累计不超过 `billing.consumption.max_per_day`（默认 50,000 分）；手续费按 `billing.consumption.fee_bps` 计算（默认 0，平台内消费不收手续费）。
 2. `from_provider` 必须等于请求账号的 `provider:<owner_id>`，`to_consumer` 的 `credential_hash` 必须属于该账号 `account_id` 且已 `risk.link` 到同一 `subject_id`、未 `disabled`。
 3. 源账户 `available = balance - hold - pending >= amount`；不足返回 409 `insufficient_points`，**不得动用 `pending` 或 `hold`**。
 4. 两个账户状态均非 `Suspended`，账本未 poisoned。
@@ -262,14 +264,53 @@ proxies:
 - `meow-iroh`: `gateway_uses_authorized_credential_hash_not_local_digest`；
 - `meow-controller`: ingest 授权同步端到端测试；前端静态与无头浏览器实测（签发一次性密码、划转、连接配置、吊销）。
 
-## 11. 实施顺序与开放问题
+## 11. 配置化口径（按默认定稿，可调）
 
-**实施顺序**：P0-2 账本划转（纯 backend，无外部依赖） → P0-1 授权同步 + 入站鉴权（依赖账号库字段 + ingest 端点） → P0-3 配置/用量接口与 `/portal` 界面 → 端到端验收。
+所有新增配置沿用现有 `billing:` 嵌套、`snake_case` 与 `#[serde(deny_unknown_fields)]` 风格；省略时使用下表默认值，不配置即可按规格默认行为上线。
 
-**待产品/法务确认的口径**：
-1. `transfer.max_per_tx` / `transfer.max_per_day` 数值与 `fee_bps` 是否为 0（规格默认 10,000 / 50,000 / 0）。
-2. 远端网关授权同步间隔（默认 5s）与「撤销即时生效」的可接受 SLA；如需严格零延迟，需改为 WebSocket/长轮询推送，成本更高。
-3. 平台入口域名、端口与 TLS 证书（与 `docs/specs/launch-readiness-checklist.md` SEC-04 同批落地）。
-4. 条款中补充「消费额度划转不可撤回、积分仅限平台内使用」的正式表述并经法务复核。
+```yaml
+billing:
+  enabled: true
+  ingest_token: <secret>                 # 既有，ingest 授权同步鉴权
+  account:
+    hmac_secret: <secret>                # 既有，联系方式与代理密码摘要 HMAC 密钥
+    max_consumer_credentials: 10         # 每账号消费凭证上限
+  consumption:
+    enabled: true                        # 消费总开关（灰度/回滚用）
+    max_per_tx: 10000                    # 单次划转上限（分）
+    max_per_day: 50000                   # 每日划转上限（分）
+    fee_bps: 0                           # 划转手续费（基点）
+    auth_refresh_interval_ms: 5000       # 远端网关授权同步间隔
+    auth_fail_closed: false              # 同步失败时的消费拨号降级策略
+    portal_endpoint: null                # 客户端连接入口域名，由部署注入
+    portal_port: 443                     # 客户端连接入口端口
+```
+
+| 配置项 | 默认值 | 对应访谈问题 | 消费方 / 生效方式 |
+|---|---|---|---|
+| `billing.account.max_consumer_credentials` | `10` | Q11 | 控制器 `AccountConfig`；签发/绑定时校验，启动时加载 |
+| `billing.consumption.enabled` | `true` | Q12 | 控制器 + 网关；`false` 时拒绝新划转与消费拨号（`503 consumption_disabled`），贡献侧、账号查询与凭证吊销不受影响 |
+| `billing.consumption.max_per_tx` | `10000` | Q1 | 控制器 → `Ledger::transfer` 策略，启动时加载 |
+| `billing.consumption.max_per_day` | `50000` | Q1 | 同上，按 UTC 日累计 |
+| `billing.consumption.fee_bps` | `0` | Q2 | 同上，`fee = amount * fee_bps / 10000` 向下取整 |
+| `billing.consumption.auth_refresh_interval_ms` | `5000` | Q4 | 网关 `RemoteBillingConfig`；启动加载，下限 1000 ms 防止击穿 ingest |
+| `billing.consumption.auth_fail_closed` | `false` | Q5 | 网关 `RemoteBillingConfig`；`false` 保留上一版快照 + 告警，`true` 同步失败即拒绝消费拨号 |
+| `billing.consumption.portal_endpoint` / `portal_port` | `null` / `443` | Q6 | 控制器注入 `/api/v1/account/connection` 响应，不硬编码客户端配置 |
+
+**启动校验**：`max_per_tx > 0`、`max_per_day >= max_per_tx`、`0 <= fee_bps < 10000`、`auth_refresh_interval_ms >= 1000`。配置变更走现有配置重载或重启流程，不承诺热更新。
+
+**不通过配置开关的口径（安全与产品不变量）**：
+- `reserve` 对活跃凭证授权集的二次校验始终启用（C6），不提供关闭选项；进程内授权推送在吊销/轮换响应返回前完成。
+- 划转不可撤回（Q3）：不设自助撤回窗口；误操作走申诉 + admin `Ledger::adjust` 冲正。
+- 协议与 targeting（Q7）：沿用既有 listeners 与 `targeting` 配置，不新增消费专用开关；首期默认 Mixed/HTTP + TCP + targeting 后缀。
+- 多实例拓扑（Q8）：每个网关实例配置 `endpoint` / `token` 指向控制器并拉取同一授权集，无额外协议。
+- 条款表述（Q9）：通过条款文本与 `CURRENT_PLATFORM_TERMS_VERSION` 版本升级落地，不做运行时豁免开关；升级后 `403 terms_required` 强制重确认。
+- 争议窗口与冲正审批（Q10）：P0 沿用现有 admin RBAC 与申诉工单，完整争议窗口留 P1。
+
+## 12. 实施顺序与后续依赖
+
+**实施顺序**：P0-2 账本划转（纯 backend，无外部依赖） → P0-1 授权同步 + 入站鉴权（依赖账号库字段 + ingest 端点） → P0-3 配置/用量接口与 `/portal` 界面 → 端到端验收（§10 场景 1–8）→ 通过 `billing.consumption.enabled` 灰度放量。
+
+**上线前仍为物理待办**：生产 FQDN/TLS 证书（`docs/specs/launch-readiness-checklist.md` SEC-04）、`portal_endpoint` 正式域名与端口、条款补充表述的法务复核；不依赖访谈会议排期。
 
 **与 P1/P2 的衔接**：P0 完成后，P1 的用户通知触达（申诉结案、条款升级、凭证吊销提醒）、用户侧对账与争议窗口、条款发布流程，以及 P2 的安装包签名与备份恢复演练即可在同一条消费链路上展开。
