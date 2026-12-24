@@ -32,6 +32,7 @@ pub mod remote_billing;
 pub mod service;
 pub mod sticky;
 pub mod targeting;
+pub mod transport;
 pub mod wire;
 
 pub use adapter::{
@@ -52,7 +53,10 @@ pub use conn::IrohStreamConn;
 pub use control::{
     default_control_dir, read_status, send_command, ControlCommand, EdgeControl, EdgeStatus,
 };
-pub use edge::{endpoint_id_from_key, EdgeConfig, EdgeConfig as EdgeAgentConfig};
+pub use edge::{
+    endpoint_id_from_key, EdgeConfig, EdgeConfig as EdgeAgentConfig, EdgeTimeouts, StreamAdmission,
+    StreamPermit,
+};
 pub use egress::{
     EgressProbe, EgressReportConfig, EgressReporterGuard, HttpEgressProbe, StaticEgressProbe,
     DEFAULT_EGRESS_URL,
@@ -82,3 +86,8 @@ pub use service::{
 };
 pub use sticky::{StickyBindingInfo, StickyStore};
 pub use targeting::{parse_username, EdgeTags, Targeting};
+pub use transport::{
+    edge_transport_config, max_streams_from_env, parse_max_streams, transport_config,
+    validate_max_streams, DEFAULT_MAX_BIDI_STREAMS, EDGE_MAX_STREAMS_ENV, EDGE_STREAM_HEADROOM,
+    GATEWAY_MAX_STREAMS_ENV,
+};

@@ -102,6 +102,9 @@ fn sample_status() -> meow_iroh::EdgeStatus {
         connected: true,
         egress_ip: Some("203.0.113.7".into()),
         bytes_relayed: 2 * 1024 * 1024,
+        active_streams: 3,
+        max_streams: 256,
+        busy_rejects: 0,
         updated_ts_ms: 1,
     }
 }

@@ -431,10 +431,16 @@ impl IrohGateway {
     async fn bind_once(&self) -> Result<&Bound> {
         self.bound
             .get_or_try_init(|| async {
+                let max_streams = crate::transport::max_streams_from_env(
+                    crate::transport::GATEWAY_MAX_STREAMS_ENV,
+                )
+                .map_err(MeowError::Config)?
+                .unwrap_or(crate::transport::DEFAULT_MAX_BIDI_STREAMS);
                 let sk = SecretKey::from_bytes(&self.secret);
                 let relay = crate::relay::relay_mode(&self.relay_urls)?;
                 let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
                     .secret_key(sk)
+                    .transport_config(crate::transport::transport_config(max_streams))
                     .alpns(vec![wire::ALPN.to_vec()])
                     .relay_mode(relay)
                     .bind()

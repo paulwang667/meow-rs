@@ -12,9 +12,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
+
+use crate::edge::StreamAdmission;
 
 /// Status snapshot filename inside the control directory.
 pub const EDGE_STATUS_FILE: &str = "edge-status.json";
@@ -46,6 +48,15 @@ pub struct EdgeStatus {
     pub connected: bool,
     pub egress_ip: Option<String>,
     pub bytes_relayed: u64,
+    /// Streams currently admitted on the live gateway connection.
+    #[serde(default)]
+    pub active_streams: u64,
+    /// Configured per-edge stream admission cap.
+    #[serde(default)]
+    pub max_streams: u64,
+    /// Streams refused with `REPLY_BUSY` because admission was full.
+    #[serde(default)]
+    pub busy_rejects: u64,
     pub updated_ts_ms: u64,
 }
 
@@ -151,6 +162,7 @@ pub struct EdgeControl {
     bytes_relayed: AtomicU64,
     connected: AtomicBool,
     egress_ip: Mutex<Option<String>>,
+    admission: RwLock<Arc<StreamAdmission>>,
     stop_tx: watch::Sender<bool>,
     stop_rx: watch::Receiver<bool>,
     status_path: PathBuf,
@@ -176,6 +188,9 @@ impl EdgeControl {
             bytes_relayed: AtomicU64::new(0),
             connected: AtomicBool::new(false),
             egress_ip: Mutex::new(None),
+            admission: RwLock::new(Arc::new(StreamAdmission::new(
+                crate::transport::DEFAULT_MAX_BIDI_STREAMS,
+            ))),
             stop_tx,
             stop_rx,
             status_path: dir.join(EDGE_STATUS_FILE),
@@ -214,8 +229,15 @@ impl EdgeControl {
         *self.egress_ip.lock() = ip;
     }
 
+    /// Point status snapshots at the live stream admission controller so the
+    /// GUI and CLI see active streams, the configured cap and busy rejects.
+    pub fn set_admission(&self, admission: Arc<StreamAdmission>) {
+        *self.admission.write() = admission;
+    }
+
     /// Atomically write the 0600 status snapshot.
     pub fn write_status(&self, running: bool) {
+        let admission = Arc::clone(&self.admission.read());
         let payload = EdgeStatus {
             edge_id: self.edge_id.clone(),
             owner_id: self.owner_id.clone(),
@@ -224,6 +246,9 @@ impl EdgeControl {
             connected: self.connected.load(Ordering::Acquire),
             egress_ip: self.egress_ip.lock().clone(),
             bytes_relayed: self.bytes_relayed.load(Ordering::Relaxed),
+            active_streams: admission.active() as u64,
+            max_streams: admission.max() as u64,
+            busy_rejects: admission.busy_rejects(),
             updated_ts_ms: now_ms(),
         };
         if let Ok(body) = serde_json::to_vec_pretty(&payload) {
@@ -313,6 +338,12 @@ mod tests {
         assert_eq!(snap.owner_id, "owner-1");
         assert!(snap.running && !snap.paused && !snap.connected);
         assert_eq!(snap.bytes_relayed, 0);
+        assert_eq!(snap.active_streams, 0);
+        assert_eq!(
+            snap.max_streams,
+            crate::transport::DEFAULT_MAX_BIDI_STREAMS as u64
+        );
+        assert_eq!(snap.busy_rejects, 0);
 
         #[cfg(unix)]
         {
@@ -354,5 +385,26 @@ mod tests {
         drop(EdgeControlGuard::new(state));
         let snap = read_status_from(&d.0.path().join(EDGE_STATUS_FILE)).unwrap();
         assert!(!snap.running && !snap.connected);
+    }
+
+    #[test]
+    fn status_reports_stream_admission_counters() {
+        let d = dir();
+        let state = EdgeControl::new("edge-1", "owner-1", Some(d.0.path().to_path_buf())).unwrap();
+        let admission = Arc::new(StreamAdmission::new(2));
+        state.set_admission(Arc::clone(&admission));
+        let held = admission.try_acquire().unwrap();
+        let _held2 = admission.try_acquire().unwrap();
+        assert!(admission.try_acquire().is_none(), "capacity is two");
+        state.write_status(true);
+        let snap = read_status_from(&state.status_path).unwrap();
+        assert_eq!(snap.active_streams, 2);
+        assert_eq!(snap.max_streams, 2);
+        assert_eq!(snap.busy_rejects, 1);
+        drop(held);
+        state.write_status(true);
+        let snap = read_status_from(&state.status_path).unwrap();
+        assert_eq!(snap.active_streams, 1);
+        assert_eq!(snap.busy_rejects, 1);
     }
 }

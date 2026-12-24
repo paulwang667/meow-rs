@@ -1191,6 +1191,12 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
             edge.token = token
                 .clone()
                 .or_else(|| std::env::var("MEOW_IROH_EDGE_TOKEN").ok());
+            if let Some(max_streams) =
+                meow_iroh::max_streams_from_env(meow_iroh::EDGE_MAX_STREAMS_ENV)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+            {
+                edge.max_streams = max_streams;
+            }
             // OBS-06: the production CLI always enforces the consent/ToS gate.
             edge.owner_consent = owner_consent
                 .clone()
@@ -1310,6 +1316,7 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
                 ca_cert_pem: ca_pem,
                 tos_url: bootstrap["tos_url"].as_str().map(str::to_owned),
                 consent_text: bootstrap["consent_text"].as_str().map(str::to_owned),
+                max_streams: None,
             };
             if file_cfg.gateway_id.is_empty() || file_cfg.report_token.is_empty() {
                 return Err(anyhow::anyhow!("join response missing bootstrap fields"));

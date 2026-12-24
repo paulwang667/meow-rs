@@ -271,6 +271,7 @@ impl Bridge for RealBridge {
             ca_cert_pem: None,
             tos_url: bootstrap["tos_url"].as_str().map(str::to_owned),
             consent_text: bootstrap["consent_text"].as_str().map(str::to_owned),
+            max_streams: None,
         };
         if file_cfg.gateway_id.is_empty() || file_cfg.report_token.is_empty() {
             return Err("入网响应缺少必要字段".into());

@@ -48,6 +48,10 @@ pub struct EdgeConfigFile {
     pub tos_url: Option<String>,
     #[serde(default)]
     pub consent_text: Option<String>,
+    /// Optional per-edge stream admission cap (1..=8192). Omitted keeps the
+    /// default (256), matching the QUIC transport stream limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_streams: Option<usize>,
 }
 
 /// Parse either a full QR URL (`https://cp.example.com/join/inv-...`) or a
@@ -207,6 +211,10 @@ pub fn edge_config_from_file(
         interval: DEFAULT_JOIN_EGRESS_INTERVAL,
         ca_cert_pem: cfg.ca_cert_pem.clone(),
     });
+    if let Some(max_streams) = cfg.max_streams {
+        edge.max_streams = crate::transport::validate_max_streams(max_streams)
+            .map_err(|e| format!("invalid max_streams in edge config: {e}"))?;
+    }
     Ok(edge)
 }
 
@@ -266,6 +274,7 @@ mod tests {
             ca_cert_pem: None,
             tos_url: None,
             consent_text: None,
+            max_streams: None,
         };
         let path = dir.path().join("edge.json");
         save_edge_config_file(&path, &cfg).unwrap();
@@ -282,6 +291,49 @@ mod tests {
         let runtime = edge_config_from_file(&loaded, "self-owned").unwrap();
         assert!(runtime.compliance_required);
         assert!(runtime.egress_report.is_some());
+        assert_eq!(
+            runtime.max_streams,
+            crate::transport::DEFAULT_MAX_BIDI_STREAMS
+        );
+    }
+
+    #[test]
+    fn edge_config_file_applies_and_validates_max_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EdgeConfigFile {
+            version: EDGE_CONFIG_VERSION,
+            gateway_id: "a".repeat(64),
+            key_path: dir.path().join("edge.key"),
+            relay_urls: Vec::new(),
+            controller_url: "https://cp.example.com".into(),
+            edge_id: "b".repeat(64),
+            report_token: "rpt-1234".into(),
+            wallet_token: String::new(),
+            owner_id: "owner-a".into(),
+            subject_id: "subject-a".into(),
+            agreement_version: "residential-edge-v1".into(),
+            terms_version: "residential-use-v1".into(),
+            egress_probe_url: None,
+            ca_cert_pem: None,
+            tos_url: None,
+            consent_text: None,
+            max_streams: Some(48),
+        };
+        let runtime = edge_config_from_file(&cfg, "self-owned").unwrap();
+        assert_eq!(runtime.max_streams, 48);
+
+        // Older edge.json files without the field still load (serde default).
+        let path = dir.path().join("legacy.json");
+        let mut raw = serde_json::to_value(&cfg).unwrap();
+        raw.as_object_mut().unwrap().remove("max_streams");
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let loaded = load_edge_config_file(&path).unwrap();
+        assert_eq!(loaded.max_streams, None);
+
+        cfg.max_streams = Some(0);
+        assert!(edge_config_from_file(&cfg, "self-owned").is_err());
+        cfg.max_streams = Some(crate::transport::MAX_BIDI_STREAMS_LIMIT + 1);
+        assert!(edge_config_from_file(&cfg, "self-owned").is_err());
     }
 
     #[test]

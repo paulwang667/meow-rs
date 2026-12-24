@@ -15,8 +15,10 @@
 //! ```text
 //! code(1) | msg_len(2, BE) | msg(msg_len)
 //! ```
-//! `code` 0 = ok, anything else = refused, and raw payload bytes must not
-//! follow. After an ok reply the stream carries raw TCP bytes both ways.
+//! `code` 0 = ok, 1 = ACL denied, 2 = dial failed, 3 = bad request, 4 = edge
+//! busy (stream admission saturated); anything else = refused, and raw payload
+//! bytes must not follow. After an ok reply the stream carries raw TCP bytes
+//! both ways.
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -31,6 +33,9 @@ pub const REPLY_OK: u8 = 0;
 pub const REPLY_ACL_DENIED: u8 = 1;
 pub const REPLY_DIAL_FAILED: u8 = 2;
 pub const REPLY_BAD_REQUEST: u8 = 3;
+/// Edge stream admission is saturated. The gateway may retry on another edge
+/// instead of treating this as a permanent refusal or a broken edge.
+pub const REPLY_BUSY: u8 = 4;
 
 /// First byte of a control (unidirectional) stream, opened by the edge. Distinct
 /// from every data-stream OPEN frame, whose first byte is `WIRE_VERSION` (1), so

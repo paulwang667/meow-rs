@@ -10,8 +10,9 @@
 //! registers edges by that stable id.
 
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use iroh::{Endpoint, EndpointId, SecretKey};
 use meow_common::{MeowError, Result};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
 
 use crate::acl;
@@ -57,6 +59,9 @@ pub struct EdgeConfig {
     pub compliance_required: bool,
     /// P3 phase 2: optional local status/command IPC for the desktop GUI.
     pub control: Option<Arc<EdgeControl>>,
+    /// Maximum concurrent data streams served on one gateway connection. Also
+    /// drives the edge endpoint's QUIC transport stream limit. Default 256.
+    pub max_streams: usize,
     /// Reconnect backoff bounds.
     pub reconnect_min: Duration,
     pub reconnect_max: Duration,
@@ -76,9 +81,97 @@ impl EdgeConfig {
             accepts_tos: false,
             compliance_required: false,
             control: None,
+            max_streams: crate::transport::DEFAULT_MAX_BIDI_STREAMS,
             reconnect_min: Duration::from_secs(1),
             reconnect_max: Duration::from_secs(30),
         }
+    }
+}
+
+/// Timeouts guarding each data-stream setup step on the edge. A stuck client
+/// or target must not pin a stream permit or a Tokio task indefinitely.
+#[derive(Debug, Clone, Copy)]
+pub struct EdgeTimeouts {
+    /// Maximum wait for the gateway's OPEN frame after a stream is accepted.
+    pub open_read: Duration,
+    /// Maximum wait for DNS resolution of a domain target.
+    pub resolve: Duration,
+    /// Maximum wait for the outbound TCP connect to the target.
+    pub connect: Duration,
+}
+
+impl Default for EdgeTimeouts {
+    fn default() -> Self {
+        Self {
+            open_read: Duration::from_secs(5),
+            resolve: Duration::from_secs(5),
+            connect: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Per-edge stream admission: a semaphore with fixed capacity plus counters
+/// exposed in [`EdgeStatus`]. Permits are RAII handles, so normal completion,
+/// refusal, timeout, cancellation and task failure all release capacity.
+#[derive(Debug)]
+pub struct StreamAdmission {
+    max: usize,
+    permits: Arc<Semaphore>,
+    active: AtomicUsize,
+    busy_rejects: AtomicU64,
+}
+
+impl StreamAdmission {
+    pub fn new(max: usize) -> Self {
+        let max = max.clamp(1, crate::transport::MAX_BIDI_STREAMS_LIMIT);
+        Self {
+            max,
+            permits: Arc::new(Semaphore::new(max)),
+            active: AtomicUsize::new(0),
+            busy_rejects: AtomicU64::new(0),
+        }
+    }
+
+    /// Reserve one stream slot, or record a busy rejection when full.
+    pub fn try_acquire(self: &Arc<Self>) -> Option<StreamPermit> {
+        match Arc::clone(&self.permits).try_acquire_owned() {
+            Ok(permit) => {
+                self.active.fetch_add(1, Ordering::Relaxed);
+                Some(StreamPermit {
+                    _permit: permit,
+                    admission: Arc::clone(self),
+                })
+            }
+            Err(_) => {
+                self.busy_rejects.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    pub fn max(&self) -> usize {
+        self.max
+    }
+
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    pub fn busy_rejects(&self) -> u64 {
+        self.busy_rejects.load(Ordering::Relaxed)
+    }
+}
+
+/// Holds one admitted stream slot for the lifetime of the stream handler.
+#[derive(Debug)]
+pub struct StreamPermit {
+    _permit: OwnedSemaphorePermit,
+    admission: Arc<StreamAdmission>,
+}
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        self.admission.active.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -134,12 +227,15 @@ pub async fn run(config: EdgeConfig) -> Result<()> {
     let secret = load_or_create_secret(&config.key_path)?;
     let sk = SecretKey::from_bytes(&secret);
     let endpoint_id = sk.public();
+    let max_streams =
+        crate::transport::validate_max_streams(config.max_streams).map_err(MeowError::Config)?;
     // UP-02/03: pin to explicitly configured relays when provided; otherwise
     // keep the n0 default preset. `wss://` URLs are accepted as a TLS/WebSocket
     // fallback and canonicalized by iroh for handshake signatures.
     let relay = crate::relay::relay_mode(&config.relay_urls)?;
     let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
         .secret_key(sk)
+        .transport_config(crate::transport::edge_transport_config(max_streams))
         .alpns(vec![wire::ALPN.to_vec()])
         .relay_mode(relay)
         .bind()
@@ -173,6 +269,11 @@ pub async fn run(config: EdgeConfig) -> Result<()> {
         .as_ref()
         .map(|c| spawn_control_loop(Arc::clone(c)));
     let control = config.control.clone();
+    let admission = Arc::new(StreamAdmission::new(max_streams));
+    if let Some(c) = &control {
+        c.set_admission(Arc::clone(&admission));
+    }
+    let timeouts = EdgeTimeouts::default();
 
     let mut backoff = config.reconnect_min;
     loop {
@@ -202,7 +303,14 @@ pub async fn run(config: EdgeConfig) -> Result<()> {
                             }
                             _ => None,
                         };
-                        serve_connection(&conn, Arc::new(StrictAcl), control.clone()).await;
+                        serve_connection(
+                            &conn,
+                            Arc::new(StrictAcl),
+                            control.clone(),
+                            Arc::clone(&admission),
+                            timeouts,
+                        )
+                        .await;
                         if let Some(handle) = reprober {
                             handle.abort();
                         }
@@ -393,8 +501,40 @@ pub async fn connect_and_serve_with_token(
         .await
         .map_err(|e| MeowError::Proxy(format!("iroh edge connect failed: {e}")))?;
     send_hello(&conn, None, Some(token), None).await;
-    serve_connection(&conn, policy, None).await;
+    serve_connection(
+        &conn,
+        policy,
+        None,
+        default_admission(),
+        EdgeTimeouts::default(),
+    )
+    .await;
     Ok(())
+}
+
+/// Test/advanced entry point: connect to the gateway and serve data streams
+/// with explicit admission control and per-phase timeouts. Production [`run`]
+/// uses the same path with the configured stream cap and default timeouts.
+pub async fn connect_and_serve_with_options(
+    endpoint: &Endpoint,
+    gateway_addr: iroh::EndpointAddr,
+    policy: Arc<dyn AclPolicy>,
+    control: Option<Arc<EdgeControl>>,
+    admission: Arc<StreamAdmission>,
+    timeouts: EdgeTimeouts,
+) -> Result<()> {
+    let conn = endpoint
+        .connect(gateway_addr, wire::ALPN)
+        .await
+        .map_err(|e| MeowError::Proxy(format!("iroh edge connect failed: {e}")))?;
+    serve_connection(&conn, policy, control, admission, timeouts).await;
+    Ok(())
+}
+
+fn default_admission() -> Arc<StreamAdmission> {
+    Arc::new(StreamAdmission::new(
+        crate::transport::DEFAULT_MAX_BIDI_STREAMS,
+    ))
 }
 
 async fn serve_once(
@@ -410,7 +550,14 @@ async fn serve_once(
     if let Some(p) = probe {
         send_hello(&conn, Some(p), None, None).await;
     }
-    serve_connection(&conn, policy, None).await;
+    serve_connection(
+        &conn,
+        policy,
+        None,
+        default_admission(),
+        EdgeTimeouts::default(),
+    )
+    .await;
     Ok(())
 }
 
@@ -419,6 +566,8 @@ async fn serve_connection(
     conn: &iroh::endpoint::Connection,
     policy: Arc<dyn AclPolicy>,
     control: Option<Arc<EdgeControl>>,
+    admission: Arc<StreamAdmission>,
+    timeouts: EdgeTimeouts,
 ) {
     loop {
         if control
@@ -436,10 +585,36 @@ async fn serve_connection(
             }
         };
         let conn_id = conn.remote_id();
+        let Some(permit) = admission.try_acquire() else {
+            // Admission is full: refuse immediately without parsing the OPEN.
+            // The task is detached from the permit check and bounded by a write
+            // timeout so a stalled peer cannot leak a task.
+            let mut send = send;
+            let _recv = recv;
+            tokio::spawn(async move {
+                let reply = OpenReply::refused(wire::REPLY_BUSY, "edge stream capacity reached");
+                let replied = tokio::time::timeout(timeouts.open_read, async {
+                    if wire::write_reply(&mut send, &reply).await.is_ok() {
+                        let _ = send.finish();
+                    }
+                })
+                .await;
+                if replied.is_err() {
+                    debug!(
+                        peer = %conn_id.fmt_short(),
+                        "iroh edge busy reply timed out"
+                    );
+                }
+            });
+            continue;
+        };
         let policy = Arc::clone(&policy);
         let control = control.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_stream(send, recv, policy.as_ref(), control.as_deref()).await {
+            let _permit = permit;
+            if let Err(e) =
+                handle_stream(send, recv, policy.as_ref(), control.as_deref(), timeouts).await
+            {
                 debug!(peer = %conn_id.fmt_short(), "iroh edge stream error: {e}");
             }
         });
@@ -452,10 +627,11 @@ async fn handle_stream(
     mut recv: iroh::endpoint::RecvStream,
     policy: &dyn AclPolicy,
     control: Option<&EdgeControl>,
+    timeouts: EdgeTimeouts,
 ) -> Result<()> {
-    let open = match wire::read_open(&mut recv).await {
-        Ok(o) => o,
-        Err(e) => {
+    let open = match tokio::time::timeout(timeouts.open_read, wire::read_open(&mut recv)).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
             // Could not even parse the request; best-effort refuse.
             let _ = wire::write_reply(
                 &mut send,
@@ -464,9 +640,17 @@ async fn handle_stream(
             .await;
             return Err(edge_wire_err(e));
         }
+        Err(_) => {
+            let _ = wire::write_reply(
+                &mut send,
+                &OpenReply::refused(wire::REPLY_BAD_REQUEST, "open request timed out"),
+            )
+            .await;
+            return Err(MeowError::Proxy("iroh edge open request timed out".into()));
+        }
     };
 
-    match handle_open(&open, policy).await {
+    match handle_open(&open, policy, timeouts).await {
         Ok(mut upstream) => {
             wire::write_reply(&mut send, &OpenReply::ok())
                 .await
@@ -490,6 +674,7 @@ async fn handle_stream(
 async fn handle_open(
     open: &OpenRequest,
     policy: &dyn AclPolicy,
+    timeouts: EdgeTimeouts,
 ) -> std::result::Result<TcpStream, OpenReply> {
     // Pre-check on the literal target.
     if !policy.allow_target(&open.target, open.port) {
@@ -499,7 +684,8 @@ async fn handle_open(
         ));
     }
 
-    let addr = resolve_target(&open.target, open.port)
+    let addr = resolve_target(&open.target, open.port, timeouts.resolve)
+        .await
         .map_err(|e| OpenReply::refused(wire::REPLY_DIAL_FAILED, format!("resolve failed: {e}")))?;
 
     // Authoritative check on the exact address we will dial (defeats DNS
@@ -511,24 +697,36 @@ async fn handle_open(
         ));
     }
 
-    TcpStream::connect(addr)
+    let connect = TcpStream::connect(addr);
+    let stream = tokio::time::timeout(timeouts.connect, connect)
         .await
-        .map_err(|e| OpenReply::refused(wire::REPLY_DIAL_FAILED, format!("connect failed: {e}")))
+        .map_err(|_| OpenReply::refused(wire::REPLY_DIAL_FAILED, "connect timed out"))?
+        .map_err(|e| OpenReply::refused(wire::REPLY_DIAL_FAILED, format!("connect failed: {e}")))?;
+    Ok(stream)
 }
 
-fn resolve_target(target: &wire::Target, port: u16) -> io::Result<SocketAddr> {
+async fn resolve_target(
+    target: &wire::Target,
+    port: u16,
+    timeout: Duration,
+) -> io::Result<SocketAddr> {
     match target {
         wire::Target::Ipv4(b) => Ok(SocketAddr::from((*b, port))),
         wire::Target::Ipv6(b) => Ok(SocketAddr::from((*b, port))),
-        wire::Target::Domain(d) => (d.as_str(), port)
-            .to_socket_addrs()?
-            .find(|a| acl::check_ip(a.ip(), port).is_allowed())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "domain resolved only to blocked addresses",
-                )
-            }),
+        wire::Target::Domain(d) => {
+            let lookup = tokio::net::lookup_host((d.as_str(), port));
+            let mut addrs = tokio::time::timeout(timeout, lookup).await.map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "DNS resolution timed out")
+            })??;
+            addrs
+                .find(|a| acl::check_ip(a.ip(), port).is_allowed())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "domain resolved only to blocked addresses",
+                    )
+                })
+        }
     }
 }
 
@@ -541,20 +739,56 @@ async fn copy_bidirectional(
 ) -> Result<()> {
     let (mut up_read, mut up_write) = tokio::io::split(upstream);
 
-    let c2s = tokio::io::copy(client_recv, &mut up_write);
-    let s2c = tokio::io::copy(&mut up_read, client_send);
+    // Each direction propagates its own half-close as soon as it reaches EOF,
+    // independently of the other direction. A fatal copy error cancels the
+    // opposite direction promptly so the handler (and its stream permit) is
+    // released instead of waiting on a hung peer.
+    let c2s = async {
+        let res = tokio::io::copy(client_recv, &mut up_write).await;
+        let _ = up_write.shutdown().await;
+        res
+    };
+    let s2c = async {
+        let res = tokio::io::copy(&mut up_read, client_send).await;
+        let _ = client_send.finish();
+        res
+    };
+    tokio::pin!(c2s);
+    tokio::pin!(s2c);
 
-    let (c2s, s2c) = tokio::join!(c2s, s2c);
-    let c2s = c2s.map_err(|e| MeowError::Proxy(format!("iroh edge c2s copy: {e}")))?;
-    let s2c = s2c.map_err(|e| MeowError::Proxy(format!("iroh edge s2c copy: {e}")))?;
-    if let Some(c) = control {
-        c.add_bytes(c2s.saturating_add(s2c));
+    let mut c2s_out: Option<io::Result<u64>> = None;
+    let mut s2c_out: Option<io::Result<u64>> = None;
+    while c2s_out.is_none() || s2c_out.is_none() {
+        tokio::select! {
+            res = &mut c2s, if c2s_out.is_none() => {
+                let failed = res.is_err();
+                c2s_out = Some(res);
+                if failed {
+                    break;
+                }
+            }
+            res = &mut s2c, if s2c_out.is_none() => {
+                let failed = res.is_err();
+                s2c_out = Some(res);
+                if failed {
+                    break;
+                }
+            }
+        }
     }
-
-    // Propagate the client's FIN to the upstream socket (half-close).
-    let _ = up_write.shutdown().await;
-    // Finish the send stream so the gateway sees EOF.
-    let _ = client_send.finish();
+    let c2s_bytes = match c2s_out {
+        Some(Ok(n)) => n,
+        Some(Err(e)) => return Err(MeowError::Proxy(format!("iroh edge c2s copy: {e}"))),
+        None => 0,
+    };
+    let s2c_bytes = match s2c_out {
+        Some(Ok(n)) => n,
+        Some(Err(e)) => return Err(MeowError::Proxy(format!("iroh edge s2c copy: {e}"))),
+        None => 0,
+    };
+    if let Some(c) = control {
+        c.add_bytes(c2s_bytes.saturating_add(s2c_bytes));
+    }
     Ok(())
 }
 
