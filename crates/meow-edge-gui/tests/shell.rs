@@ -471,7 +471,7 @@ fn join_consent_main_and_opt_out_flow() {
     let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
 
     assert!(h
-        .query(&by::label_contains("把闲置网络变成站内积分"))
+        .query(&by::label_contains("把闲置网络变成有用的连接"))
         .is_some());
     // The empty-field helper explains both accepted forms up front.
     assert!(has(&h, "粘贴完整链接会自动识别平台地址"));
@@ -484,7 +484,7 @@ fn join_consent_main_and_opt_out_flow() {
         .is_some());
     assert!(has(&h, "同意并开启"));
     assert!(h
-        .query(&by::label_contains("自己的节点不产生积分"))
+        .query(&by::label_contains("自己的设备不产生积分"))
         .is_some());
     // The live consent versions are fetched before agreeing.
     h.run_effects();
@@ -537,7 +537,7 @@ fn join_consent_main_and_opt_out_flow() {
     assert!(bridge.revoked.load(Ordering::SeqCst));
     assert!(has(&h, "已退出并撤销授权"));
     assert!(h
-        .query(&by::label_contains("把闲置网络变成站内积分"))
+        .query(&by::label_contains("把闲置网络变成有用的连接"))
         .is_some());
     assert!(live_nodes(&h) > 0);
 }
@@ -631,7 +631,7 @@ fn wallet_cards_prioritise_available_and_explain_the_numbers() {
     assert!(!has(&h, "累计积分"));
     assert!(has(
         &h,
-        "可用 86 分 + 冻结中 40 分 = 账户余额 126 分；累计获得 126 分。"
+        "可用 86 分 + 冻结中 40 分 = 当前积分总额 126 分；累计获得 126 分。"
     ));
     assert!(has(&h, "冻结中的积分约一天后自动转为可用"));
     assert_eq!(h.get_all(&by::label("—")).len(), 0);
@@ -652,7 +652,7 @@ fn empty_and_unreadable_wallet_states_explain_what_is_missing() {
     assert!(has(&h, "今天还没有贡献"));
     assert!(has(&h, "还没有积分入账"));
     assert!(!has(&h, "冻结中的积分约一天后自动转为可用"));
-    assert!(!has(&h, "账户余额 0 分"));
+    assert!(!has(&h, "当前积分总额 0 分"));
 
     // An empty pending bucket drops out of the equation instead of showing
     // "+ 冻结中 0 分", and nothing is said about freezing when none is.
@@ -660,7 +660,10 @@ fn empty_and_unreadable_wallet_states_explain_what_is_missing() {
     partial.wallet.pending = 0;
     partial.wallet.balance = 86;
     let h = Harness::new(partial, theme.clone(), (860, 700));
-    assert!(has(&h, "可用 86 分 = 账户余额 86 分；累计获得 126 分。"));
+    assert!(has(
+        &h,
+        "可用 86 分 = 当前积分总额 86 分；累计获得 126 分。"
+    ));
     assert!(!has(&h, "+ 冻结中 0 分"));
     assert!(!has(&h, "冻结中的积分约一天后自动转为可用"));
 
@@ -1161,7 +1164,7 @@ fn layout_is_centred_pinned_to_bottom_and_equal_width() {
         footer.width()
     );
     assert!((footer.y1 - 700.0).abs() < 0.6, "footer y1={}", footer.y1);
-    let privacy = h.get(&by::label_contains("不访问你的局域网")).rect;
+    let privacy = h.get(&by::label_contains("不扫描局域网")).rect;
     assert!(privacy.y0 > 620.0, "privacy y0={}", privacy.y0);
 
     // The three stat cards share the content width equally.

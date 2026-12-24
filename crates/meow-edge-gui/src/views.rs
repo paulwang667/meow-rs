@@ -13,7 +13,7 @@ use crate::types::Screen;
 use crate::ui::{Busy, Model, Msg};
 
 const PRIVACY_LINE: &str =
-    "不访问你的局域网，不记录浏览内容；积分仅站内闭环，不提现不交易，随时可停。";
+    "不扫描局域网，不读取本机浏览记录；积分仅限平台内使用，不可转让或兑换现金。";
 
 pub fn view(m: &Model) -> Element<Msg> {
     let body = match m.screen {
@@ -306,9 +306,9 @@ fn join_view(m: &Model) -> Element<Msg> {
     );
 
     col().w_full().max_w(PAGE_MAX_W).gap(SP5).children([
-        page_title("把闲置网络变成站内积分"),
+        page_title("把闲置网络变成有用的连接"),
         secondary_text(
-            "三步完成：填入邀请码 → 看一页说明 → 点一次同意。之后全自动运行，不用管它。",
+            "三步完成：填入邀请码 → 看一页说明 → 点一次同意。之后在后台安静运行，可随时暂停。",
         ),
         col().gap(SP4).children(fields),
     ])
@@ -321,16 +321,20 @@ fn consent_view(m: &Model) -> Element<Msg> {
         page_title("开始之前，用一分钟了解").autofocus(),
         panel::<Msg>(CARD_PAD, SP3).w_full().children([
             check_bullet(
-                "共享内容：仅在你同意后，用家庭宽带帮其他用户中转流量，按贡献获得站内积分。",
+                "共享内容：仅在你明确同意后，共享家庭宽带的闲置上行，为符合平台规则的公网访问提供转发支持，并按实际贡献记录站内积分。",
             ),
             check_bullet(
-                "边界：不访问你的局域网、不读取浏览记录、不占用管理员权限；只转发公网目标。",
+                "边界：不扫描你的局域网、不读取本机浏览记录、不申请管理员权限；只处理符合规则的公网目标。",
             ),
             check_bullet(
-                "双重身份：你既可以贡献积分，也可以用积分访问别人的节点；自己的节点不产生积分。",
+                "双重身份：你既可以贡献积分，也可以用积分使用平台内其他贡献者共享的网络资源；自己的设备不产生积分。",
             ),
-            check_bullet("积分口径：新赚积分需约一天解冻后可用；积分仅站内闭环，不提现、不交易。"),
-            check_bullet("控制权：随时暂停，或点「退出并撤销授权」立即停止并清除本机配置。"),
+            check_bullet(
+                "积分口径：新增积分约一天解冻后可用；积分仅限平台内使用，不可转让或兑换现金，不具有货币价值。",
+            ),
+            check_bullet(
+                "控制权：经你同意后后台服务会常驻运行；随时可暂停，或点「退出并撤销授权」立即停止并清除本机配置。",
+            ),
         ]),
         terms_readiness(m),
     ];
@@ -657,7 +661,7 @@ fn wallet_note(m: &Model) -> Option<Element<Msg>> {
     let total_earned = wallet.total_earned.max(0);
     if available == 0 && pending == 0 && hold == 0 && balance == 0 && total_earned == 0 {
         return Some(secondary_text(
-            "还没有积分入账。有人通过你的网络转发流量后，积分会出现在这里；新赚积分约一天解冻后可用。",
+            "还没有积分入账。有人通过你的网络转发流量后，积分会出现在这里；新增积分约一天解冻后可用。",
         ));
     }
     let mut parts = vec![format!("可用 {available} 分")];
@@ -668,7 +672,7 @@ fn wallet_note(m: &Model) -> Option<Element<Msg>> {
         parts.push(format!("暂扣中 {hold} 分"));
     }
     let mut note = format!(
-        "{} = 账户余额 {balance} 分；累计获得 {total_earned} 分。",
+        "{} = 当前积分总额 {balance} 分；累计获得 {total_earned} 分。",
         parts.join(" + ")
     );
     if pending > 0 {
@@ -745,7 +749,7 @@ fn details_view(m: &Model) -> Element<Msg> {
             detail_row("明日可用（冻结中）", score(m.wallet.pending)),
             detail_row("今日贡献", score(m.wallet.today_contributed)),
             detail_row("累计获得", score(m.wallet.total_earned)),
-            detail_row("账户余额", score(m.wallet.balance)),
+            detail_row("当前积分总额", score(m.wallet.balance)),
             detail_row("本次转发（服务启动以来）", traffic),
         ],
     ));
