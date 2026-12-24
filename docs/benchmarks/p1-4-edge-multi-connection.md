@@ -13,7 +13,13 @@ MiB/s raw tunnel, 96 → 120 MiB/s production path) while CPU per byte rises
 7–10% and peak RSS rises 12–16%. Neither configuration saturates the 8-core
 host (~2.8 vs ~3.7 cores of whole-process CPU). On real residential uplinks
 the per-edge bandwidth ceiling is far below this, so the gain is an upper
-bound. P1-4, if implemented, should be opt-in (`connections: 1` default).
+bound.
+
+**Decision (2026-12-24): P1-4 is not planned.** The gain does not justify the
+complexity or the extra memory, and the loopback numbers do not establish a
+benefit on real residential uplinks. Re-open only if a real edge is observed
+saturating its single connection while the uplink is not full and CPU has
+headroom.
 
 ## Harness
 
@@ -160,7 +166,13 @@ rather than trusting a single pair.
   counters) and define what happens when only one of N connections dies.
   The benchmark also only exercises even round-robin placement (no
   load-aware distribution), so real gains depend on the placement policy.
-- **Decision:** the loopback gain (+20–25%) is real but conditional. Ship
-  P1-4, if at all, as opt-in (`connections` default 1, allow 2) and validate
-  on a real edge with a real uplink; do not make multi-connection the default
-  based on loopback results alone.
+- **Decision:** **not planned (2026-12-24).** The loopback gain (+20–25%) is
+  real but conditional, and comes with ~3–7 points of extra CPU per byte and
+  ~28–35 MiB extra peak RSS. Residential uplinks make the single connection's
+  capacity far from the bottleneck for typical edge traffic, so the expected
+  production benefit is small or nil while the implementation touches the
+  registry, admission, BUSY failover, sticky bindings, reconnect and
+  observability. Left in the tree as a documented decision: if a real edge is
+  later observed hitting a single-connection limit (e.g. sustained high active
+  stream counts with CPU headroom and spare uplink), revisit this benchmark
+  first and implement only as opt-in (`connections` default 1).

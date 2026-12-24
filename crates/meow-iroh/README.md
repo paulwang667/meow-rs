@@ -409,8 +409,11 @@ connections (200 concurrent 512 KiB echo streams on loopback) — scripts,
 commands and the full result tables — is in
 [`docs/benchmarks/p1-4-edge-multi-connection.md`](../../docs/benchmarks/p1-4-edge-multi-connection.md).
 Summary: two connections gave +20–25% loopback throughput at +7–10% CPU per
-byte and +12–16% peak RSS while CPU stayed below 4 of 8 cores. If P1-4 is
-implemented, it should be opt-in (`connections: 1` default).
+byte and +12–16% peak RSS while CPU stayed below 4 of 8 cores. **Decision
+(2026-12-24): P1-4 is not planned** — the loopback gain does not justify the
+complexity or extra memory, and residential uplinks make the single
+connection's capacity far from the bottleneck in practice. Revisit only if a
+real edge is seen saturating one connection with spare CPU and uplink.
 
 ## Remote billing (P2-1)
 
