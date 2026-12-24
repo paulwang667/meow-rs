@@ -14,19 +14,25 @@
 //!
 //! Spool overflow or a failed spool write returns `Unavailable`; the gateway
 //! then degrades (or refuses the dial when `fail_closed` is configured).
+//!
+//! Two dedicated OS threads share the client and spool state:
+//! - the command worker serializes online `reserve`/`finalize`/`release`;
+//! - the maintenance thread replays the spool and refreshes the authorized
+//!   edge set on `retry_interval`, so a slow or blocked controller call never
+//!   stalls online billing commands (and vice versa).
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, OnceLock};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use meow_common::{BillingError, BillingEvent, BillingSink};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use reqwest::blocking::Client;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -320,6 +326,17 @@ pub struct RemoteBillingSink {
     timeout: Duration,
     fail_closed: bool,
     counters: Arc<Counters>,
+    shutdown: Arc<Shutdown>,
+    maint: Option<JoinHandle<()>>,
+}
+
+impl Drop for RemoteBillingSink {
+    fn drop(&mut self) {
+        self.shutdown.trigger();
+        if let Some(handle) = self.maint.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl fmt::Debug for RemoteBillingSink {
@@ -333,35 +350,55 @@ impl fmt::Debug for RemoteBillingSink {
 }
 
 impl RemoteBillingSink {
-    /// Start the dedicated HTTP worker thread and return the sink. The worker
-    /// exits when the sink is dropped.
+    /// Start the dedicated command worker and background maintenance thread
+    /// and return the sink. Both threads exit when the sink is dropped.
     pub fn spawn(config: RemoteBillingConfig) -> Result<Arc<Self>, String> {
         let timeout = config.timeout;
         let fail_closed = config.fail_closed;
         let counters = Arc::new(Counters::default());
         let worker_counters = Arc::clone(&counters);
+        let shutdown = Arc::new(Shutdown::new());
+        let worker_shutdown = Arc::clone(&shutdown);
         let (tx, rx) = mpsc::channel();
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<JoinHandle<()>, String>>(1);
 
         thread::Builder::new()
             .name("meow-remote-billing".into())
-            .spawn(move || match RemoteWorker::new(config, worker_counters) {
-                Ok(mut worker) => {
-                    let _ = ready_tx.send(Ok(()));
-                    worker.run(&rx);
-                }
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
-                }
-            })
+            .spawn(
+                move || match RemoteShared::new(config, worker_counters, worker_shutdown) {
+                    Ok(shared) => {
+                        let shared = Arc::new(shared);
+                        let maint_shared = Arc::clone(&shared);
+                        let maint = thread::Builder::new()
+                            .name("meow-billing-maint".into())
+                            .spawn(move || maintenance_loop(&maint_shared));
+                        match maint {
+                            Ok(handle) => {
+                                let _ = ready_tx.send(Ok(handle));
+                                command_loop(&shared, &rx);
+                            }
+                            Err(e) => {
+                                let _ = ready_tx.send(Err(format!(
+                                    "failed to spawn billing maintenance worker: {e}"
+                                )));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                },
+            )
             .map_err(|e| format!("failed to spawn remote billing worker: {e}"))?;
 
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Arc::new(Self {
+            Ok(Ok(maint)) => Ok(Arc::new(Self {
                 tx: Mutex::new(tx),
                 timeout,
                 fail_closed,
                 counters,
+                shutdown,
+                maint: Some(maint),
             })),
             Ok(Err(e)) => Err(e),
             Err(_) => Err("remote billing worker exited during startup".into()),
@@ -427,24 +464,71 @@ impl BillingSink for RemoteBillingSink {
     }
 }
 
-struct RemoteWorker {
+/// Shutdown signal shared between the sink and the maintenance thread so a
+/// dropped sink wakes the maintenance thread out of its retry-interval wait.
+struct Shutdown {
+    flag: AtomicBool,
+    lock: Mutex<()>,
+    wake: Condvar,
+}
+
+impl Shutdown {
+    fn new() -> Self {
+        Self {
+            flag: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn is_set(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    fn trigger(&self) {
+        self.flag.store(true, Ordering::Release);
+        let _guard = self.lock.lock();
+        self.wake.notify_all();
+    }
+
+    /// Sleep for `interval`, waking early when shutdown is triggered.
+    fn wait(&self, interval: Duration) {
+        if self.is_set() {
+            return;
+        }
+        let mut guard = self.lock.lock();
+        if self.is_set() {
+            return;
+        }
+        let _ = self.wake.wait_for(&mut guard, interval);
+    }
+}
+
+/// Spool state shared by the command worker (spools new transient failures)
+/// and the maintenance thread (replays the spool in the background).
+struct SpoolState {
+    pending: Vec<SpoolOp>,
+    offline: bool,
+}
+
+struct RemoteShared {
     client: Client,
     base: String,
     token: String,
     spool_path: PathBuf,
     retry_interval: Duration,
     max_spool: usize,
-    pending: Vec<SpoolOp>,
-    offline: bool,
-    /// Whether the authorization feed has been synced at least once. Until
-    /// then enforcement stays disabled so a cold start with a temporarily
-    /// unreachable controller does not black-hole every edge.
-    authorization_synced: bool,
+    spool: Mutex<SpoolState>,
+    shutdown: Arc<Shutdown>,
     counters: Arc<Counters>,
 }
 
-impl RemoteWorker {
-    fn new(config: RemoteBillingConfig, counters: Arc<Counters>) -> Result<Self, String> {
+impl RemoteShared {
+    fn new(
+        config: RemoteBillingConfig,
+        counters: Arc<Counters>,
+        shutdown: Arc<Shutdown>,
+    ) -> Result<Self, String> {
         let mut builder = Client::builder()
             .timeout(config.timeout)
             .connect_timeout(config.timeout);
@@ -474,32 +558,22 @@ impl RemoteWorker {
             spool_path: config.spool_path,
             retry_interval: config.retry_interval,
             max_spool: config.max_spool,
-            offline: !pending.is_empty(),
-            authorization_synced: false,
-            pending,
+            spool: Mutex::new(SpoolState {
+                offline: !pending.is_empty(),
+                pending,
+            }),
+            shutdown,
             counters,
         })
-    }
-
-    fn run(&mut self, rx: &Receiver<Command>) {
-        self.flush_pending();
-        self.refresh_authorized_edges();
-        loop {
-            match rx.recv_timeout(self.retry_interval) {
-                Ok(command) => self.handle(command),
-                Err(RecvTimeoutError::Timeout) => {
-                    self.flush_pending();
-                    self.refresh_authorized_edges();
-                }
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        }
     }
 
     /// Poll the controller's dispatchable edge set (P2-2). Once installed,
     /// the pool refuses any edge outside the last known set; a poll failure
     /// keeps the previous set rather than silently re-admitting revoked edges.
-    fn refresh_authorized_edges(&mut self) {
+    /// `synced` records whether the feed has been synced at least once so a
+    /// cold start with an unreachable controller stays permissive (enforcement
+    /// off) until the first successful sync.
+    fn refresh_authorized_edges(&self, synced: &mut bool) {
         #[derive(Deserialize)]
         struct Edge {
             edge_id: String,
@@ -529,16 +603,16 @@ impl RemoteWorker {
                     let blocked: std::collections::HashSet<String> = domains.into_iter().collect();
                     crate::compliance::set_blocked_domains(Some(blocked));
                 }
-                if !self.authorization_synced {
+                if !*synced {
                     tracing::info!(
                         authorized_edges = count,
                         "billing edge authorization synced"
                     );
                 }
-                self.authorization_synced = true;
+                *synced = true;
             }
             Err(e) => {
-                if self.authorization_synced {
+                if *synced {
                     tracing::debug!(error = %e, "billing edge authorization refresh failed; keeping last known set");
                 } else {
                     tracing::warn!(
@@ -550,30 +624,8 @@ impl RemoteWorker {
         }
     }
 
-    fn handle(&mut self, command: Command) {
-        match command {
-            Command::Reserve {
-                trace_id,
-                credential_hash,
-                hold,
-                reply,
-            } => {
-                let result = self.reserve_remote(&trace_id, &credential_hash, hold);
-                let _ = reply.send(result);
-            }
-            Command::Finalize { event, reply } => {
-                let result = self.deliver_or_spool(SpoolOp::Finalize { event });
-                let _ = reply.send(result);
-            }
-            Command::Release { trace_id, reply } => {
-                let result = self.deliver_or_spool(SpoolOp::Release { trace_id });
-                let _ = reply.send(result);
-            }
-        }
-    }
-
     fn reserve_remote(
-        &mut self,
+        &self,
         trace_id: &str,
         credential_hash: &str,
         hold: i64,
@@ -603,8 +655,9 @@ impl RemoteWorker {
             }
         };
         if response.status().is_success() {
-            if self.offline && self.pending.is_empty() {
-                self.offline = false;
+            let mut spool = self.spool.lock();
+            if spool.offline && spool.pending.is_empty() {
+                spool.offline = false;
                 tracing::info!("billing controller reachable again");
             }
             return Ok(());
@@ -653,15 +706,16 @@ impl RemoteWorker {
         classify_response(response)
     }
 
-    fn deliver_or_spool(&mut self, op: SpoolOp) -> Result<(), BillingError> {
+    fn deliver_or_spool(&self, op: SpoolOp) -> Result<(), BillingError> {
         let trace_id = op.trace_id().to_owned();
         match self.deliver_once(&op) {
             Delivery::Delivered => {
                 self.counters
                     .delivered_total
                     .fetch_add(1, Ordering::Relaxed);
-                if self.offline {
-                    self.offline = false;
+                let mut spool = self.spool.lock();
+                if spool.offline {
+                    spool.offline = false;
                     tracing::info!("billing controller reachable again; resuming settlement");
                 }
                 Ok(())
@@ -678,34 +732,35 @@ impl RemoteWorker {
                 Ok(())
             }
             Delivery::Transient(reason) => {
-                if self.pending.len() >= self.max_spool {
+                let mut spool = self.spool.lock();
+                if spool.pending.len() >= self.max_spool {
                     self.counters.spool_errors.fetch_add(1, Ordering::Relaxed);
                     tracing::error!(
                         trace_id = %trace_id,
-                        pending = self.pending.len(),
+                        pending = spool.pending.len(),
                         "billing spool is full; event dropped"
                     );
                     return Err(BillingError::Unavailable);
                 }
-                self.pending.push(op);
-                if let Err(e) = self.persist() {
-                    self.pending.pop();
+                spool.pending.push(op);
+                if let Err(e) = self.persist(&spool.pending) {
+                    spool.pending.pop();
                     self.counters.spool_errors.fetch_add(1, Ordering::Relaxed);
                     tracing::error!(trace_id = %trace_id, error = %e, "billing spool write failed");
                     return Err(BillingError::Unavailable);
                 }
                 self.counters
                     .pending
-                    .store(self.pending.len() as u64, Ordering::Relaxed);
+                    .store(spool.pending.len() as u64, Ordering::Relaxed);
                 self.counters.spooled_total.fetch_add(1, Ordering::Relaxed);
-                if self.offline {
+                if spool.offline {
                     tracing::debug!(
                         trace_id = %trace_id,
                         reason = %reason,
                         "billing event spooled while controller is offline"
                     );
                 } else {
-                    self.offline = true;
+                    spool.offline = true;
                     tracing::warn!(
                         trace_id = %trace_id,
                         reason = %reason,
@@ -722,27 +777,34 @@ impl RemoteWorker {
         }
     }
 
-    fn flush_pending(&mut self) {
-        if self.pending.is_empty() {
-            return;
-        }
-        let ops = std::mem::take(&mut self.pending);
-        let mut remaining = Vec::with_capacity(ops.len());
-        let mut delivered = 0usize;
-        let mut blocked = false;
-        for op in ops {
-            if blocked {
-                remaining.push(op);
-                continue;
+    /// Replay spooled operations in order, stopping at the first transient
+    /// failure. Runs on the maintenance thread; the command worker may append
+    /// new operations at the tail of the spool concurrently, and the spool
+    /// mutex keeps every persist and counter update serialized.
+    fn flush_pending(&self) {
+        let ops = {
+            let spool = self.spool.lock();
+            if spool.pending.is_empty() {
+                return;
             }
-            match self.deliver_once(&op) {
+            spool.pending.clone()
+        };
+        let mut resolved = 0usize;
+        let mut delivered = 0usize;
+        for op in &ops {
+            if self.shutdown.is_set() {
+                break;
+            }
+            match self.deliver_once(op) {
                 Delivery::Delivered => {
                     delivered += 1;
+                    resolved += 1;
                     self.counters
                         .delivered_total
                         .fetch_add(1, Ordering::Relaxed);
                 }
                 Delivery::Permanent(reason) => {
+                    resolved += 1;
                     self.counters
                         .dropped_permanent
                         .fetch_add(1, Ordering::Relaxed);
@@ -754,30 +816,35 @@ impl RemoteWorker {
                 }
                 Delivery::Transient(reason) => {
                     tracing::debug!(reason = %reason, "billing spool replay still failing");
-                    blocked = true;
-                    remaining.push(op);
+                    break;
                 }
             }
         }
-        self.pending = remaining;
-        self.counters
-            .pending
-            .store(self.pending.len() as u64, Ordering::Relaxed);
-        if delivered > 0 {
-            if let Err(e) = self.persist() {
+        let mut spool = self.spool.lock();
+        if resolved > 0 {
+            // New operations are only appended at the tail, so the resolved
+            // operations are still the prefix of the shared spool.
+            let remove = resolved.min(spool.pending.len());
+            spool.pending.drain(0..remove);
+            self.counters
+                .pending
+                .store(spool.pending.len() as u64, Ordering::Relaxed);
+            if let Err(e) = self.persist(&spool.pending) {
                 self.counters.spool_errors.fetch_add(1, Ordering::Relaxed);
                 tracing::error!(error = %e, "billing spool persist failed after replay");
             }
         }
-        if self.pending.is_empty() && self.offline {
-            self.offline = false;
-            tracing::info!(delivered, "billing spool drained; controller reachable");
-        } else if !self.pending.is_empty() {
-            self.offline = true;
+        if spool.pending.is_empty() {
+            if spool.offline {
+                spool.offline = false;
+                tracing::info!(delivered, "billing spool drained; controller reachable");
+            }
+        } else {
+            spool.offline = true;
         }
     }
 
-    fn persist(&self) -> Result<(), String> {
+    fn persist(&self, pending: &[SpoolOp]) -> Result<(), String> {
         if let Some(parent) = self.spool_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
@@ -785,8 +852,8 @@ impl RemoteWorker {
                 restrict_mode(parent, 0o700);
             }
         }
-        let body = serde_json::to_vec(&self.pending)
-            .map_err(|e| format!("spool serialization failed: {e}"))?;
+        let body =
+            serde_json::to_vec(pending).map_err(|e| format!("spool serialization failed: {e}"))?;
         let tmp = self.spool_path.with_extension("tmp");
         {
             let mut file = open_private(&tmp)?;
@@ -805,6 +872,49 @@ impl RemoteWorker {
             }
         }
         Ok(())
+    }
+}
+
+/// Command worker: serializes online `reserve`/`finalize`/`release` requests.
+/// Spool replay and authorization refresh run on the separate maintenance
+/// thread, so they never queue behind (or block) online billing commands.
+fn command_loop(shared: &RemoteShared, rx: &Receiver<Command>) {
+    while let Ok(command) = rx.recv() {
+        match command {
+            Command::Reserve {
+                trace_id,
+                credential_hash,
+                hold,
+                reply,
+            } => {
+                let result = shared.reserve_remote(&trace_id, &credential_hash, hold);
+                let _ = reply.send(result);
+            }
+            Command::Finalize { event, reply } => {
+                let result = shared.deliver_or_spool(SpoolOp::Finalize { event });
+                let _ = reply.send(result);
+            }
+            Command::Release { trace_id, reply } => {
+                let result = shared.deliver_or_spool(SpoolOp::Release { trace_id });
+                let _ = reply.send(result);
+            }
+        }
+    }
+}
+
+/// Maintenance thread: replays the spool and refreshes the authorized edge
+/// set every `retry_interval`, independently of the online billing loop.
+fn maintenance_loop(shared: &RemoteShared) {
+    let mut authorization_synced = false;
+    shared.flush_pending();
+    shared.refresh_authorized_edges(&mut authorization_synced);
+    while !shared.shutdown.is_set() {
+        shared.shutdown.wait(shared.retry_interval);
+        if shared.shutdown.is_set() {
+            break;
+        }
+        shared.flush_pending();
+        shared.refresh_authorized_edges(&mut authorization_synced);
     }
 }
 

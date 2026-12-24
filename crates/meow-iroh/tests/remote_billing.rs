@@ -88,24 +88,38 @@ impl meow_billing::api::BillingAudit for NoopAudit {
     fn append(&self, _record: meow_billing::api::BillingAuditRecord) {}
 }
 
-async fn gate(State(up): State<Arc<AtomicBool>>, req: Request<Body>, next: Next) -> Response {
-    if up.load(Ordering::SeqCst) {
-        next.run(req).await
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "controller down").into_response()
+struct GateState {
+    up: AtomicBool,
+    auth_delay: Duration,
+}
+
+async fn gate(State(state): State<Arc<GateState>>, req: Request<Body>, next: Next) -> Response {
+    if !state.up.load(Ordering::SeqCst) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "controller down").into_response();
     }
+    if req.uri().path().ends_with("/edges/authorized") && !state.auth_delay.is_zero() {
+        tokio::time::sleep(state.auth_delay).await;
+    }
+    next.run(req).await
 }
 
 struct IngestServer {
     addr: SocketAddr,
-    up: Arc<AtomicBool>,
+    state: Arc<GateState>,
     handle: tokio::task::JoinHandle<()>,
 }
 
 impl IngestServer {
     async fn start(ledger: Arc<Ledger>) -> Self {
-        let up = Arc::new(AtomicBool::new(true));
-        let state = BillingIngestState {
+        Self::start_with_auth_delay(ledger, Duration::ZERO).await
+    }
+
+    async fn start_with_auth_delay(ledger: Arc<Ledger>, auth_delay: Duration) -> Self {
+        let state = Arc::new(GateState {
+            up: AtomicBool::new(true),
+            auth_delay,
+        });
+        let ingest = BillingIngestState {
             ledger,
             auth: Arc::new(TestIngestAuth),
             ownership: Arc::new(NoOwnership),
@@ -114,18 +128,22 @@ impl IngestServer {
             ))) as Arc<dyn BillingEdgeAuthenticity>,
             audit: Arc::new(NoopAudit),
         };
-        let router = billing_ingest_router(state)
-            .layer(middleware::from_fn_with_state(Arc::clone(&up), gate));
+        let router = billing_ingest_router(ingest)
+            .layer(middleware::from_fn_with_state(Arc::clone(&state), gate));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        Self { addr, up, handle }
+        Self {
+            addr,
+            state,
+            handle,
+        }
     }
 
     fn set_up(&self, up: bool) {
-        self.up.store(up, Ordering::SeqCst);
+        self.state.up.store(up, Ordering::SeqCst);
     }
 
     fn stop(self) {
@@ -374,6 +392,39 @@ async fn remote_sink_drops_permanent_errors_and_bounds_spool() {
     assert_eq!(stats.pending, 1);
     assert_eq!(stats.spooled_total, 1);
     assert_eq!(stats.spool_errors, 1);
+    drop(sink);
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_authorization_refresh_does_not_block_online_billing() {
+    let ledger = test_ledger();
+    // The authorized-edge feed hangs longer than the sink timeout, while the
+    // ingest reserve/finalize endpoints keep responding immediately.
+    let server =
+        IngestServer::start_with_auth_delay(Arc::clone(&ledger), Duration::from_millis(1_500))
+            .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = remote_config(server.addr, dir.path().join("spool.json"));
+    cfg.timeout = Duration::from_millis(600);
+    let sink = RemoteBillingSink::spawn(cfg).unwrap();
+
+    // Give the maintenance thread time to enter the slow authorization fetch.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = Instant::now();
+    sink.reserve("t-fast-reserve", CRED, 160).unwrap();
+    sink.finalize(event("t-fast-reserve", 2)).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "online billing waited for the slow maintenance cycle: {elapsed:?}"
+    );
+    wait_until(|| {
+        ledger
+            .account(&consumer_account(CRED))
+            .is_some_and(|(_, s)| s.balance == 980 && s.hold == 0)
+    })
+    .await;
     drop(sink);
     server.stop();
 }
