@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use iroh::{Endpoint, EndpointId, SecretKey};
 use meow_common::{MeowError, Result};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
@@ -88,8 +88,21 @@ impl EdgeConfig {
     }
 }
 
-/// Timeouts guarding each data-stream setup step on the edge. A stuck client
-/// or target must not pin a stream permit or a Tokio task indefinitely.
+/// Initial per-direction scratch buffer. Keeps mostly-idle residential streams
+/// cheap while still moving 4 KiB per syscall.
+const EDGE_COPY_BUF_SIZE: usize = 4 * 1024;
+/// Bulk scratch buffer once a direction has proven to carry real traffic.
+const EDGE_COPY_BULK_BUF_SIZE: usize = 32 * 1024;
+/// Bytes a direction must relay before its scratch buffer is upgraded.
+const EDGE_COPY_BULK_UPGRADE_BYTES: u64 = 128 * 1024;
+/// Default idle window for the surviving copy direction after its peer
+/// reached EOF, so a half-closed connection that goes silent cannot pin a
+/// stream permit forever.
+pub const EDGE_TEARDOWN_LINGER: Duration = Duration::from_secs(30);
+
+/// Timeouts guarding each data-stream setup and teardown step on the edge. A
+/// stuck client or target must not pin a stream permit or a Tokio task
+/// indefinitely.
 #[derive(Debug, Clone, Copy)]
 pub struct EdgeTimeouts {
     /// Maximum wait for the gateway's OPEN frame after a stream is accepted.
@@ -98,6 +111,9 @@ pub struct EdgeTimeouts {
     pub resolve: Duration,
     /// Maximum wait for the outbound TCP connect to the target.
     pub connect: Duration,
+    /// Idle window for the surviving copy direction after the other side
+    /// reached EOF. `Duration::ZERO` disables the bound.
+    pub teardown: Duration,
 }
 
 impl Default for EdgeTimeouts {
@@ -106,6 +122,7 @@ impl Default for EdgeTimeouts {
             open_read: Duration::from_secs(5),
             resolve: Duration::from_secs(5),
             connect: Duration::from_secs(10),
+            teardown: EDGE_TEARDOWN_LINGER,
         }
     }
 }
@@ -657,7 +674,14 @@ async fn handle_stream(
                 .map_err(edge_wire_err)?;
             // Full-duplex copy with half-close: each direction finishes
             // independently, so a client that sends FIN still reads the reply.
-            copy_bidirectional(&mut recv, &mut send, &mut upstream, control).await?;
+            copy_bidirectional(
+                &mut recv,
+                &mut send,
+                &mut upstream,
+                control,
+                timeouts.teardown,
+            )
+            .await?;
             Ok(())
         }
         Err(reply) => {
@@ -697,11 +721,29 @@ async fn handle_open(
         ));
     }
 
+    let stream = dial_tcp(addr, timeouts.connect).await.map_err(|e| {
+        OpenReply::refused(
+            wire::REPLY_DIAL_FAILED,
+            if e.kind() == io::ErrorKind::TimedOut {
+                "connect timed out".to_owned()
+            } else {
+                format!("connect failed: {e}")
+            },
+        )
+    })?;
+    Ok(stream)
+}
+
+/// Connect to the resolved target and disable Nagle on the upstream socket so
+/// small interactive request bytes are not delayed behind unacknowledged data.
+async fn dial_tcp(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
     let connect = TcpStream::connect(addr);
-    let stream = tokio::time::timeout(timeouts.connect, connect)
+    let stream = tokio::time::timeout(timeout, connect)
         .await
-        .map_err(|_| OpenReply::refused(wire::REPLY_DIAL_FAILED, "connect timed out"))?
-        .map_err(|e| OpenReply::refused(wire::REPLY_DIAL_FAILED, format!("connect failed: {e}")))?;
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
+    if let Err(e) = stream.set_nodelay(true) {
+        debug!(error = %e, "iroh edge: upstream TCP_NODELAY could not be set");
+    }
     Ok(stream)
 }
 
@@ -730,26 +772,98 @@ async fn resolve_target(
     }
 }
 
+/// Per-direction scratch buffer with a lazy bulk tier: start with an inline
+/// 4 KiB buffer and upgrade once to a heap 32 KiB buffer after the direction
+/// has moved enough bytes to amortize the allocation.
+struct CopyScratch {
+    small: [u8; EDGE_COPY_BUF_SIZE],
+    bulk: Option<Vec<u8>>,
+}
+
+impl CopyScratch {
+    fn new() -> Self {
+        Self {
+            small: [0u8; EDGE_COPY_BUF_SIZE],
+            bulk: None,
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match &mut self.bulk {
+            Some(buf) => buf.as_mut_slice(),
+            None => &mut self.small[..],
+        }
+    }
+
+    fn maybe_upgrade(&mut self, total: u64) {
+        if total >= EDGE_COPY_BULK_UPGRADE_BYTES && self.bulk.is_none() {
+            self.bulk = Some(vec![0u8; EDGE_COPY_BULK_BUF_SIZE]);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_bulk(&self) -> bool {
+        self.bulk.is_some()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.bulk.as_ref().map_or(self.small.len(), Vec::len)
+    }
+}
+
+/// Copy one direction, updating `progress` after every written chunk so a
+/// half-closed connection's surviving direction can be bounded by idle time.
+async fn copy_direction<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    progress: &AtomicU64,
+) -> io::Result<u64>
+where
+    R: tokio::io::AsyncRead + Unpin + ?Sized,
+    W: tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    let mut scratch = CopyScratch::new();
+    let mut total = 0u64;
+    loop {
+        let n = {
+            let buf = scratch.as_mut_slice();
+            reader.read(buf).await?
+        };
+        if n == 0 {
+            return Ok(total);
+        }
+        writer.write_all(&scratch.as_mut_slice()[..n]).await?;
+        let n = n as u64;
+        total = total.saturating_add(n);
+        progress.fetch_add(n, Ordering::Relaxed);
+        scratch.maybe_upgrade(total);
+    }
+}
+
 /// Bidirectional copy with independent half-close propagation.
 async fn copy_bidirectional(
     client_recv: &mut iroh::endpoint::RecvStream,
     client_send: &mut iroh::endpoint::SendStream,
     upstream: &mut TcpStream,
     control: Option<&EdgeControl>,
+    teardown: Duration,
 ) -> Result<()> {
     let (mut up_read, mut up_write) = tokio::io::split(upstream);
+    let c2s_progress = AtomicU64::new(0);
+    let s2c_progress = AtomicU64::new(0);
 
     // Each direction propagates its own half-close as soon as it reaches EOF,
     // independently of the other direction. A fatal copy error cancels the
     // opposite direction promptly so the handler (and its stream permit) is
     // released instead of waiting on a hung peer.
     let c2s = async {
-        let res = tokio::io::copy(client_recv, &mut up_write).await;
+        let res = copy_direction(&mut *client_recv, &mut up_write, &c2s_progress).await;
         let _ = up_write.shutdown().await;
         res
     };
     let s2c = async {
-        let res = tokio::io::copy(&mut up_read, client_send).await;
+        let res = copy_direction(&mut up_read, &mut *client_send, &s2c_progress).await;
         let _ = client_send.finish();
         res
     };
@@ -758,7 +872,27 @@ async fn copy_bidirectional(
 
     let mut c2s_out: Option<io::Result<u64>> = None;
     let mut s2c_out: Option<io::Result<u64>> = None;
+    let linger_window = (!teardown.is_zero()).then_some(teardown);
+    let linger = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(linger);
+    let mut linger_armed = false;
+    let mut linger_progress = 0u64;
+
     while c2s_out.is_none() || s2c_out.is_none() {
+        if let Some(window) = linger_window {
+            if c2s_out.is_some() || s2c_out.is_some() {
+                let progress = if c2s_out.is_some() {
+                    s2c_progress.load(Ordering::Relaxed)
+                } else {
+                    c2s_progress.load(Ordering::Relaxed)
+                };
+                if !linger_armed || progress != linger_progress {
+                    linger_armed = true;
+                    linger_progress = progress;
+                    linger.as_mut().reset(tokio::time::Instant::now() + window);
+                }
+            }
+        }
         tokio::select! {
             res = &mut c2s, if c2s_out.is_none() => {
                 let failed = res.is_err();
@@ -774,17 +908,22 @@ async fn copy_bidirectional(
                     break;
                 }
             }
+            _ = &mut linger, if linger_armed => {
+                // The surviving direction stayed idle for the full teardown
+                // window; drop both halves so the stream permit is released.
+                break;
+            }
         }
     }
     let c2s_bytes = match c2s_out {
         Some(Ok(n)) => n,
         Some(Err(e)) => return Err(MeowError::Proxy(format!("iroh edge c2s copy: {e}"))),
-        None => 0,
+        None => c2s_progress.load(Ordering::Relaxed),
     };
     let s2c_bytes = match s2c_out {
         Some(Ok(n)) => n,
         Some(Err(e)) => return Err(MeowError::Proxy(format!("iroh edge s2c copy: {e}"))),
-        None => 0,
+        None => s2c_progress.load(Ordering::Relaxed),
     };
     if let Some(c) = control {
         c.add_bytes(c2s_bytes.saturating_add(s2c_bytes));
@@ -795,4 +934,41 @@ async fn copy_bidirectional(
 #[allow(clippy::needless_pass_by_value)] // used as map_err(fn) callback — must take by value
 fn edge_wire_err(e: WireError) -> MeowError {
     MeowError::Proxy(format!("iroh protocol: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_scratch_starts_small_and_upgrades_once() {
+        let mut scratch = CopyScratch::new();
+        assert_eq!(scratch.len(), EDGE_COPY_BUF_SIZE);
+        assert!(!scratch.is_bulk());
+
+        scratch.maybe_upgrade(EDGE_COPY_BULK_UPGRADE_BYTES - 1);
+        assert!(!scratch.is_bulk());
+
+        scratch.maybe_upgrade(EDGE_COPY_BULK_UPGRADE_BYTES);
+        assert!(scratch.is_bulk());
+        assert_eq!(scratch.len(), EDGE_COPY_BULK_BUF_SIZE);
+    }
+
+    #[tokio::test]
+    async fn dial_tcp_sets_nodelay_on_upstream_socket() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        let stream = dial_tcp(addr, Duration::from_secs(2)).await.unwrap();
+        assert!(
+            stream.nodelay().unwrap(),
+            "edge upstream socket must have TCP_NODELAY enabled"
+        );
+        accept.await.unwrap();
+    }
 }

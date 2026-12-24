@@ -335,6 +335,7 @@ async fn open_read_timeout_releases_permit_and_stream_slot() {
         open_read: Duration::from_millis(150),
         resolve: Duration::from_secs(1),
         connect: Duration::from_secs(2),
+        ..EdgeTimeouts::default()
     };
     let edge_task = tokio::spawn(async move {
         connect_and_serve_with_options(
