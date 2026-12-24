@@ -196,6 +196,7 @@ async fn serve_state(
     billing: Option<&BillingRuntime>,
 ) -> Result<(), String> {
     let mut router = build_router(state.clone());
+    router = router.merge(crate::console::console_router());
     if let Some(runtime) = billing {
         router = router.merge(runtime.router.clone());
         router = router.merge(runtime.join_router.clone());

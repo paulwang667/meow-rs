@@ -14,6 +14,7 @@
 pub mod agent_daemon;
 pub mod billing;
 pub mod config;
+pub mod console;
 pub mod controller;
 pub mod tls_runtime;
 

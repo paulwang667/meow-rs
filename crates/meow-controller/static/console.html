@@ -1,0 +1,3331 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>喵节点 · 平台运营后台</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b1210'/%3E%3Ccircle cx='22' cy='34' r='6' fill='%232ea56d'/%3E%3Ccircle cx='42' cy='22' r='5' fill='%2386efac'/%3E%3Ccircle cx='44' cy='44' r='5' fill='%2386efac'/%3E%3Cpath d='M27 32l11-8M27 36l12 6' stroke='%232ea56d' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+/* 喵节点 platform operator console — shared design language with
+   platform-site and the gateway console. Tokens mirror
+   crates/meow-api/static/gateway.html. No build step, no external assets. */
+
+:root {
+  color-scheme: light;
+  --bg: #f4f6f5;
+  --surface: #ffffff;
+  --surface-2: #edf2ef;
+  --surface-3: #e4ece7;
+  --ink: #141815;
+  --ink-2: #4d5751;
+  --ink-3: #737f78;
+  --line: rgba(20, 24, 21, 0.09);
+  --line-2: rgba(20, 24, 21, 0.16);
+  --accent: #0e8a54;
+  --accent-deep: #0a6a40;
+  --accent-ink: #ffffff;
+  --accent-soft: #e4f4ea;
+  --accent-line: #bfe3ce;
+  --danger-soft: #fbeeea;
+  --danger-line: #e9c2b8;
+  --danger-ink: #9c3b27;
+  --warn-soft: #fbf4e3;
+  --warn-line: #e7d5a8;
+  --warn-ink: #7a5a16;
+  --info-soft: #eaf1f8;
+  --info-line: #bfd5ea;
+  --info-ink: #2b66a0;
+  --shadow-sm: 0 1px 2px rgba(16, 40, 26, 0.06);
+  --shadow: 0 1px 2px rgba(16, 40, 26, 0.05), 0 18px 40px -22px rgba(16, 40, 26, 0.22);
+  --shadow-lg: 0 2px 4px rgba(16, 40, 26, 0.05), 0 32px 64px -28px rgba(16, 40, 26, 0.28);
+  --radius-sm: 10px;
+  --radius: 16px;
+  --radius-lg: 26px;
+  --max: 1280px;
+  --sans: "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei",
+    system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0e0c;
+  --surface: #131715;
+  --surface-2: #191e1b;
+  --surface-3: #212723;
+  --ink: #eef1ef;
+  --ink-2: #b2bbb5;
+  --ink-3: #7d8982;
+  --line: rgba(255, 255, 255, 0.08);
+  --line-2: rgba(255, 255, 255, 0.16);
+  --accent: #3cba7f;
+  --accent-deep: #2ea56d;
+  --accent-ink: #06150d;
+  --accent-soft: #11261b;
+  --accent-line: #1f4a33;
+  --danger-soft: #2a1511;
+  --danger-line: #63362c;
+  --danger-ink: #f0a794;
+  --warn-soft: #241c0d;
+  --warn-line: #5c4a20;
+  --warn-ink: #e5c67e;
+  --info-soft: #101e2b;
+  --info-line: #24425d;
+  --info-ink: #9cc9ee;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 24px 48px -24px rgba(0, 0, 0, 0.7);
+  --shadow-lg: 0 2px 4px rgba(0, 0, 0, 0.4), 0 40px 80px -32px rgba(0, 0, 0, 0.8);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: var(--sans);
+  font-size: 14.5px;
+  line-height: 1.6;
+  background: var(--bg);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+svg {
+  display: block;
+}
+
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+}
+
+.hidden {
+  display: none !important;
+}
+
+.mono {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  letter-spacing: -0.01em;
+}
+
+.muted {
+  color: var(--ink-3);
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
+a {
+  color: var(--accent-deep);
+  text-decoration: none;
+}
+
+[data-theme="dark"] a {
+  color: var(--accent);
+}
+
+a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* ── login gate ─────────────────────────────────────────────── */
+.gate {
+  position: relative;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 24px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.gate::before {
+  content: "";
+  position: absolute;
+  inset: -30% -10% auto -10%;
+  height: 90%;
+  pointer-events: none;
+  background:
+    radial-gradient(48% 52% at 78% 22%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 70%),
+    radial-gradient(40% 44% at 12% 8%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 72%);
+}
+
+[data-theme="dark"] .gate::before {
+  background:
+    radial-gradient(48% 52% at 78% 22%, color-mix(in srgb, var(--accent) 20%, transparent), transparent 70%),
+    radial-gradient(40% 44% at 12% 8%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 72%);
+}
+
+.gate-card {
+  position: relative;
+  width: 100%;
+  max-width: 440px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  padding: 34px 34px 30px;
+  box-shadow: var(--shadow-lg);
+}
+
+.gate-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 24px;
+}
+
+.gate-brand .mark {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  filter: drop-shadow(0 2px 5px rgba(10, 106, 64, 0.28));
+}
+
+.gate-brand .name {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.gate-brand .divider {
+  width: 1px;
+  height: 13px;
+  background: var(--line-2);
+}
+
+.gate-brand .tag {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.gate-card h1 {
+  font-size: 1.65rem;
+  font-weight: 720;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+  margin-bottom: 10px;
+}
+
+.gate-card p {
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--ink-2);
+  margin-bottom: 22px;
+}
+
+.gate-foot {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--ink-3);
+}
+
+.gate-foot svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--accent);
+}
+
+.gate-meta {
+  position: relative;
+  margin-top: 22px;
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+
+.gate-card label {
+  display: grid;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.form-card label {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.form-card label input,
+.form-card label select,
+.form-card label textarea {
+  margin-top: 7px;
+}
+
+.gate-card input,
+.form-card input,
+.form-card select,
+.form-card textarea,
+.search,
+.filters input,
+.filters select,
+.dialog-field input,
+.dialog-field select {
+  background: var(--surface);
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  padding: 10px 13px;
+  color: var(--ink);
+  width: 100%;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.form-card textarea {
+  min-height: 76px;
+  resize: vertical;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+[data-theme="dark"] .gate-card input,
+[data-theme="dark"] .form-card input,
+[data-theme="dark"] .form-card select,
+[data-theme="dark"] .form-card textarea,
+[data-theme="dark"] .search,
+[data-theme="dark"] .filters input,
+[data-theme="dark"] .filters select,
+[data-theme="dark"] .dialog-field input,
+[data-theme="dark"] .dialog-field select {
+  background: var(--bg);
+}
+
+.gate-card input:focus,
+.form-card input:focus,
+.form-card select:focus,
+.form-card textarea:focus,
+.search:focus,
+.filters input:focus,
+.filters select:focus,
+.dialog-field input:focus,
+.dialog-field select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+::placeholder {
+  color: var(--ink-3);
+  opacity: 0.85;
+}
+
+.form-error {
+  color: var(--danger-ink);
+  font-size: 12.5px;
+  min-height: 19px;
+  margin: 8px 0 10px;
+}
+
+/* ── chrome ─────────────────────────────────────────────────── */
+#app {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  backdrop-filter: saturate(1.4) blur(14px);
+  -webkit-backdrop-filter: saturate(1.4) blur(14px);
+  border-bottom: 1px solid var(--line);
+}
+
+.topbar-inner {
+  max-width: var(--max);
+  margin: 0 auto;
+  min-height: 64px;
+  padding: 10px 24px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-right: auto;
+  min-width: 0;
+}
+
+.brand .mark {
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  filter: drop-shadow(0 2px 5px rgba(10, 106, 64, 0.28));
+}
+
+.brand b {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.brand-divider {
+  width: 1px;
+  height: 13px;
+  background: var(--line-2);
+  flex-shrink: 0;
+}
+
+.brand-tag {
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.chip.ok::before,
+.chip.warn::before,
+.chip.danger::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.chip.ok {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-deep);
+}
+
+[data-theme="dark"] .chip.ok {
+  color: var(--accent);
+}
+
+.chip.warn {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+}
+
+.chip.danger {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+}
+
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.switch input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.switch-ui {
+  position: relative;
+  width: 34px;
+  height: 20px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--surface-3);
+  border: 1px solid var(--line-2);
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.switch-ui::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--ink-3);
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+
+.switch input:checked + .switch-ui {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+.switch input:checked + .switch-ui::after {
+  transform: translateX(14px);
+  background: var(--accent);
+}
+
+.switch input:focus-visible + .switch-ui {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: var(--shadow-sm);
+  transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease,
+    color 0.15s ease, box-shadow 0.15s ease, filter 0.15s ease;
+}
+
+.btn:hover {
+  border-color: var(--ink-3);
+  color: var(--ink);
+}
+
+.btn:active {
+  transform: translateY(1px);
+}
+
+.btn svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.btn.primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), var(--shadow-sm);
+}
+
+.btn.primary:hover {
+  background: var(--accent-deep);
+  color: var(--accent-ink);
+}
+
+[data-theme="dark"] .btn.primary:hover {
+  background: var(--accent);
+  filter: brightness(1.08);
+}
+
+.btn.ghost {
+  background: transparent;
+  border-color: var(--line-2);
+  box-shadow: none;
+  color: var(--ink-2);
+}
+
+.btn.ghost:hover {
+  background: var(--surface-2);
+  border-color: var(--line-2);
+  color: var(--ink);
+}
+
+.btn.danger {
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+  color: var(--danger-ink);
+  box-shadow: none;
+}
+
+.btn.danger:hover {
+  border-color: var(--danger-ink);
+  color: var(--danger-ink);
+  filter: none;
+}
+
+.btn.icon {
+  width: 36px;
+  padding: 0;
+}
+
+.btn.sm {
+  height: 30px;
+  padding: 0 11px;
+  font-size: 12.5px;
+}
+
+.btn.primary.sm,
+.btn.danger.sm {
+  box-shadow: none;
+}
+
+.btn.block {
+  width: 100%;
+  height: 44px;
+  font-size: 14.5px;
+}
+
+.btn.link {
+  height: auto;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  box-shadow: none;
+  color: var(--accent-deep);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+[data-theme="dark"] .btn.link {
+  color: var(--accent);
+}
+
+.btn.link:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.btn.loading .icon-refresh {
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+[data-theme="light"] .icon-sun,
+[data-theme="dark"] .icon-moon {
+  display: none;
+}
+
+.tabs {
+  max-width: var(--max);
+  margin: 0 auto;
+  padding: 0 20px 10px;
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 999px;
+  background: none;
+  color: var(--ink-2);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.tabs button:hover {
+  color: var(--ink);
+  background: var(--surface-2);
+}
+
+.tabs button.active {
+  color: var(--ink);
+  background: var(--surface-2);
+  font-weight: 650;
+}
+
+.tab-badge {
+  min-width: 18px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.tabs button.active .tab-badge {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-deep);
+}
+
+[data-theme="dark"] .tabs button.active .tab-badge {
+  color: var(--accent);
+}
+
+.tab-badge:empty {
+  display: none;
+}
+
+main {
+  flex: 1;
+  width: 100%;
+  max-width: var(--max);
+  margin: 0 auto;
+  padding: 28px 24px 44px;
+}
+
+.panel {
+  display: grid;
+  gap: 20px;
+}
+
+.panel > *,
+.grid-2 > *,
+.card,
+.stat {
+  min-width: 0;
+}
+
+.page-head {
+  display: grid;
+  gap: 6px;
+}
+
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: var(--accent-deep);
+}
+
+[data-theme="dark"] .eyebrow {
+  color: var(--accent);
+}
+
+.eyebrow::before {
+  content: "";
+  width: 14px;
+  height: 2px;
+  border-radius: 2px;
+  background: currentColor;
+}
+
+.page-title {
+  font-size: clamp(1.35rem, 2.4vw, 1.65rem);
+  font-weight: 720;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+}
+
+.page-desc {
+  max-width: 68ch;
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--ink-2);
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 20px 22px;
+  box-shadow: var(--shadow-sm);
+}
+
+.card h3 {
+  font-size: 15px;
+  font-weight: 660;
+  letter-spacing: -0.01em;
+  margin-bottom: 14px;
+}
+
+.card h4 {
+  font-size: 12px;
+  color: var(--ink-3);
+  margin: 20px 0 10px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.card-head h3 {
+  margin-bottom: 0;
+  margin-right: auto;
+}
+
+.note {
+  font-size: 13px;
+  line-height: 1.75;
+  color: var(--ink-2);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  box-shadow: none;
+}
+
+.note b {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.hint {
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--ink-3);
+  margin-top: 0;
+}
+
+.banner {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 14px 18px;
+  border-radius: var(--radius);
+  border: 1px solid var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+  font-size: 13.5px;
+  line-height: 1.65;
+}
+
+.banner.danger {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+}
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(172px, 1fr));
+  gap: 14px;
+}
+
+.stat {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 18px 20px;
+  box-shadow: var(--shadow-sm);
+}
+
+.stat .label {
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.stat .value {
+  font-family: var(--mono);
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.04em;
+  line-height: 1.15;
+  margin-top: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stat .value.accent {
+  color: var(--accent-deep);
+}
+
+[data-theme="dark"] .stat .value.accent {
+  color: var(--accent);
+}
+
+.stat .value.warn {
+  color: var(--warn-ink);
+}
+
+.stat .value.danger {
+  color: var(--danger-ink);
+}
+
+.stat .sub {
+  color: var(--ink-3);
+  font-size: 11.5px;
+  margin-top: 5px;
+}
+
+.stat.primary {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.stat.primary .value {
+  color: var(--accent-deep);
+}
+
+[data-theme="dark"] .stat.primary .value {
+  color: var(--accent);
+}
+
+.stat.primary .sub {
+  color: var(--ink-2);
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 20px;
+  align-items: start;
+}
+
+.kv {
+  display: grid;
+  grid-template-columns: 132px 1fr;
+  gap: 10px 14px;
+  font-size: 13px;
+  padding: 10px 0;
+  border-bottom: 1px dashed var(--line);
+}
+
+.kv:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.kv > span {
+  color: var(--ink-3);
+  font-size: 12.5px;
+}
+
+.kv > b {
+  font-weight: 550;
+  word-break: break-all;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.toolbar .search {
+  max-width: 340px;
+  height: 38px;
+  padding: 0 13px;
+  font-size: 13px;
+}
+
+.toolbar .grow {
+  margin-right: auto;
+}
+
+.toolbar .search.wide {
+  max-width: none;
+  flex: 1 1 360px;
+}
+
+.filters {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.filters input,
+.filters select {
+  width: auto;
+  min-width: 140px;
+  height: 38px;
+  padding: 0 12px;
+  font-size: 12.5px;
+}
+
+.filters input.grow {
+  flex: 1;
+  min-width: 190px;
+}
+
+.table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.card .table-wrap {
+  box-shadow: none;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th,
+td {
+  text-align: left;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  vertical-align: middle;
+}
+
+th {
+  color: var(--ink-3);
+  font-weight: 650;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  background: var(--surface-2);
+  position: sticky;
+  top: 0;
+}
+
+tbody tr:last-child td {
+  border-bottom: none;
+}
+
+tbody tr {
+  transition: background 0.12s ease;
+}
+
+tbody tr:hover {
+  background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+}
+
+td.actions {
+  white-space: nowrap;
+}
+
+td.actions .btn + .btn {
+  margin-left: 6px;
+}
+
+td.right,
+th.right {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.empty {
+  padding: 44px 16px;
+  text-align: center;
+  color: var(--ink-3);
+  font-size: 13px;
+}
+
+.empty.small {
+  padding: 18px 12px;
+  text-align: left;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.badge.ok {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-deep);
+}
+
+[data-theme="dark"] .badge.ok {
+  color: var(--accent);
+}
+
+.badge.warn {
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
+  color: var(--warn-ink);
+}
+
+.badge.danger {
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+  color: var(--danger-ink);
+}
+
+.badge.info {
+  background: var(--info-soft);
+  border-color: var(--info-line);
+  color: var(--info-ink);
+}
+
+.badge.neutral {
+  background: var(--surface-2);
+  border-color: var(--line-2);
+  color: var(--ink-2);
+}
+
+.badge + .badge {
+  margin-left: 4px;
+}
+
+.form-card {
+  border-color: var(--line-2);
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 14px;
+}
+
+.form-grid .full {
+  grid-column: 1 / -1;
+}
+
+.req {
+  color: var(--danger-ink);
+}
+
+.form-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 16px;
+  flex-wrap: wrap;
+}
+
+.chips {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.secret-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.secret-box code {
+  font-family: var(--mono);
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink);
+  word-break: break-all;
+  flex: 1;
+  min-width: 200px;
+}
+
+/* ── modal / toast / footer ───────────────────────────────────── */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(3, 8, 6, 0.62);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 60;
+}
+
+.modal {
+  width: 100%;
+  max-width: 450px;
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+  background: var(--surface);
+  border: 1px solid var(--line-2);
+  border-radius: 22px;
+  padding: 26px;
+  box-shadow: var(--shadow-lg);
+}
+
+.modal.wide {
+  max-width: 760px;
+}
+
+.modal h3 {
+  font-size: 17px;
+  font-weight: 680;
+  letter-spacing: -0.01em;
+  margin-bottom: 10px;
+}
+
+.modal p {
+  font-size: 13.5px;
+  color: var(--ink-2);
+  line-height: 1.7;
+  word-break: break-word;
+}
+
+.modal .table-wrap {
+  margin-top: 12px;
+  box-shadow: none;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 22px;
+  flex-wrap: wrap;
+}
+
+.dialog-fields {
+  display: grid;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.dialog-field {
+  display: grid;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.dialog-field input,
+.dialog-field select {
+  padding: 9px 12px;
+  font-size: 13px;
+}
+
+.dialog-error {
+  color: var(--danger-ink);
+  font-size: 12.5px;
+  min-height: 18px;
+  margin-top: 10px;
+}
+
+.toast {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  max-width: min(460px, calc(100vw - 44px));
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line-2);
+  color: var(--ink);
+  font-size: 13px;
+  box-shadow: var(--shadow-lg);
+  opacity: 0;
+  transform: translateY(8px);
+  pointer-events: none;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+  z-index: 80;
+}
+
+.toast.show {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.toast.ok {
+  border-color: var(--accent-line);
+}
+
+.toast.error {
+  border-color: var(--danger-line);
+  color: var(--danger-ink);
+}
+
+.site-footer {
+  width: 100%;
+  max-width: var(--max);
+  margin: 0 auto;
+  padding: 18px 24px 28px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-3);
+  font-size: 12.5px;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 760px) {
+  .topbar-inner {
+    padding: 10px 14px;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+  }
+  .brand-tag,
+  .brand-divider {
+    display: none;
+  }
+  .brand {
+    flex: 1 1 100%;
+    margin-right: 0;
+  }
+  .top-actions {
+    width: 100%;
+    justify-content: flex-start;
+    gap: 6px;
+  }
+  .top-actions .btn {
+    padding: 0 11px;
+    font-size: 12.5px;
+  }
+  .top-actions .btn.icon {
+    width: 34px;
+    padding: 0;
+  }
+  .top-actions .chip {
+    padding: 3px 8px;
+    font-size: 11.5px;
+  }
+  .tabs {
+    padding: 0 10px 8px;
+  }
+  main {
+    padding: 20px 14px 32px;
+  }
+  .site-footer {
+    padding: 16px 14px 24px;
+  }
+  .stat .value {
+    font-size: 24px;
+  }
+  .kv {
+    grid-template-columns: 108px 1fr;
+  }
+  .grid-2 {
+    grid-template-columns: 1fr;
+  }
+  .card {
+    padding: 16px;
+  }
+  .toolbar .search {
+    max-width: none;
+    flex: 1 1 200px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+</style>
+</head>
+<body>
+
+<div id="gate" class="gate hidden">
+  <form id="gate-form" class="gate-card">
+    <div class="gate-brand">
+      <svg class="mark" viewBox="0 0 64 64" aria-hidden="true">
+        <defs><linearGradient id="mg-gate-a" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1fb26b"/><stop offset="1" stop-color="#0a6a40"/></linearGradient></defs>
+        <rect width="64" height="64" rx="16" fill="url(#mg-gate-a)"/>
+        <path d="M21 32 43 19M21 32l22 13" stroke="#fff" stroke-width="4.6" stroke-linecap="round" fill="none"/>
+        <circle cx="43" cy="19" r="5.8" fill="#fff"/><circle cx="21" cy="32" r="5.8" fill="#fff"/><circle cx="43" cy="45" r="5.8" fill="#fff"/>
+      </svg>
+      <span class="name">喵节点</span>
+      <span class="divider" aria-hidden="true"></span>
+      <span class="tag">平台运营后台</span>
+    </div>
+    <h1>进入平台运营后台</h1>
+    <p>输入控制器的 RBAC API 密钥，管理邀请码、账户、边缘归属、风控关联、合规资格与结算报表。</p>
+    <label>API 密钥
+      <input id="gate-secret" type="password" autocomplete="current-password" placeholder="controller RBAC token" spellcheck="false">
+    </label>
+    <div id="gate-error" class="form-error"></div>
+    <button type="submit" class="btn primary block">进入运营后台</button>
+    <div class="gate-foot">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>
+      <span>密钥仅保存在当前标签页会话中，只通过 Authorization 请求头发送，不会写入 URL 或本地存储。</span>
+    </div>
+  </form>
+  <p class="gate-meta">喵节点 · 平台运营后台</p>
+</div>
+
+<div id="app" class="hidden">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="mark" viewBox="0 0 64 64" aria-hidden="true">
+          <defs><linearGradient id="mg-top-a" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1fb26b"/><stop offset="1" stop-color="#0a6a40"/></linearGradient></defs>
+          <rect width="64" height="64" rx="16" fill="url(#mg-top-a)"/>
+          <path d="M21 32 43 19M21 32l22 13" stroke="#fff" stroke-width="4.6" stroke-linecap="round" fill="none"/>
+          <circle cx="43" cy="19" r="5.8" fill="#fff"/><circle cx="21" cy="32" r="5.8" fill="#fff"/><circle cx="43" cy="45" r="5.8" fill="#fff"/>
+        </svg>
+        <b>喵节点</b>
+        <span class="brand-divider" aria-hidden="true"></span>
+        <span class="brand-tag">平台运营后台 · 计费与合规</span>
+      </div>
+      <div class="top-actions">
+        <span id="mode-chip" class="chip"></span>
+        <button class="btn ghost" data-action="refresh" id="btn-refresh" title="立即刷新">
+          <svg class="icon-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          刷新
+        </button>
+        <label class="switch"><input type="checkbox" id="auto-refresh" checked><span class="switch-ui" aria-hidden="true"></span>自动刷新</label>
+        <button class="btn icon ghost" id="btn-theme" data-action="theme" aria-label="切换深浅色" title="切换深浅色">
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.65 17.65l1.42 1.42M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.65 6.35l1.42-1.42"/></svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
+        <button class="btn ghost" id="btn-key" data-action="change-key">更换密钥</button>
+      </div>
+    </div>
+    <nav class="tabs" id="tabs" role="tablist" aria-label="运营后台分区">
+      <button role="tab" aria-selected="true" data-action="tab" data-tab="overview" class="active">概览</button>
+      <button role="tab" aria-selected="false" data-action="tab" data-tab="invites">邀请码 <span class="tab-badge" id="tb-invites"></span></button>
+      <button role="tab" aria-selected="false" data-action="tab" data-tab="accounts">账户</button>
+      <button role="tab" aria-selected="false" data-action="tab" data-tab="edges">边缘 <span class="tab-badge" id="tb-edges"></span></button>
+      <button role="tab" aria-selected="false" data-action="tab" data-tab="risk">风控 <span class="tab-badge" id="tb-risk"></span></button>
+      <button role="tab" aria-selected="false" data-action="tab" data-tab="compliance">合规 <span class="tab-badge" id="tb-compliance"></span></button>
+      <button role="tab" aria-selected="false" data-action="tab" data-tab="rates">费率</button>
+      <button role="tab" aria-selected="false" data-action="tab" data-tab="reports">报表与对账</button>
+    </nav>
+  </header>
+
+  <main>
+    <section class="panel" id="panel-overview" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">概览</div>
+        <h2 class="page-title">平台运营状态</h2>
+        <p class="page-desc">邀请、边缘归属、身份关联、合规资格与最近结算日的快照；开启自动刷新时每 10 秒拉取一次。</p>
+      </div>
+      <div id="ov-banner"></div>
+      <div class="stats" id="ov-stats"></div>
+      <div class="grid-2">
+        <div class="card" id="ov-info"></div>
+        <div class="card" id="ov-report"></div>
+      </div>
+      <div class="card note">
+        <b>范围说明：</b>本页只调用现有的 <span class="mono">/api/v1/billing/*</span> 管理接口，不新增后端能力。读取需要 viewer 及以上；绑定归属、身份关联、条款与对账需要 operator；签发/撤销邀请码、账户调整、撤销归属、身份解绑、合规审核与条款撤销需要 admin。所有写操作都写入控制面审计日志，本页不缓存业务数据。
+      </div>
+    </section>
+
+    <section class="panel hidden" id="panel-invites" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">邀请码</div>
+        <h2 class="page-title">邀请码签发与撤销</h2>
+        <p class="page-desc">为新的边缘节点签发邀请码；明文只在签发成功时显示一次，列表仅保留摘要，可用于核对授权状态。</p>
+      </div>
+      <div class="toolbar">
+        <input id="invite-search" class="search" placeholder="按 owner / subject / gateway / 摘要筛选" autocomplete="off" spellcheck="false">
+        <span id="invites-summary" class="muted"></span>
+        <span class="grow"></span>
+        <button class="btn primary" data-action="invite-toggle">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          签发邀请码
+        </button>
+      </div>
+      <form id="invite-form" class="card form-card hidden">
+        <h3>签发邀请码</h3>
+        <div class="form-grid">
+          <label>归属人 owner_id <span class="req">*</span>
+            <input id="invite-owner" name="owner_id" placeholder="例如 owner-1001" autocomplete="off" spellcheck="false">
+          </label>
+          <label>主体 subject_id <span class="req">*</span>
+            <input id="invite-subject" name="subject_id" placeholder="例如 subject-1001" autocomplete="off" spellcheck="false">
+          </label>
+          <label>网关 ID gateway_id <span class="req">*</span>
+            <input id="invite-gateway" name="gateway_id" placeholder="64 位小写十六进制" autocomplete="off" spellcheck="false">
+          </label>
+          <label>绑定边缘 edge_id（可选）
+            <input id="invite-edge" name="edge_id" placeholder="64 位小写十六进制" autocomplete="off" spellcheck="false">
+          </label>
+          <label>凭证哈希 credential_hash（可选）
+            <input id="invite-credential" name="credential_hash" placeholder="cred_<hex>" autocomplete="off" spellcheck="false">
+          </label>
+          <label>有效期（小时，可选）
+            <input id="invite-ttl" name="ttl_hours" type="number" min="1" max="720" step="1" placeholder="留空默认 1 小时，最大 720">
+          </label>
+          <label>次数上限（可选）
+            <input id="invite-max-uses" name="max_uses" type="number" min="1" max="100" step="1" placeholder="留空默认 1 次，最大 100">
+          </label>
+          <label>TOS 链接 tos_url（可选）
+            <input id="invite-tos" name="tos_url" placeholder="https://..." autocomplete="off" spellcheck="false">
+          </label>
+          <label class="full">引导文案 consent_text（可选）
+            <input id="invite-consent" name="consent_text" placeholder="客户端同意页展示的说明文本" autocomplete="off">
+          </label>
+          <label class="full">Relay URL 列表（可选，每行一个）
+            <textarea id="invite-relays" name="relay_urls" placeholder="https://relay.example.com/wss&#10;wss://relay.example.com" spellcheck="false"></textarea>
+          </label>
+        </div>
+        <p class="hint">协议版本固定为 <span class="mono">residential-edge-v1</span>；gateway_id / edge_id 必须为 64 位小写十六进制，credential_hash 必须以 <span class="mono">cred_</span> 开头。邀请码可多次使用（受次数上限约束），可撤销，非一次性。</p>
+        <div class="form-actions">
+          <button type="submit" class="btn primary">签发邀请码</button>
+          <button type="button" class="btn" data-action="invite-cancel">取消</button>
+        </div>
+      </form>
+      <div id="invite-result"></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>状态</th><th>邀请摘要</th><th>归属人</th><th>主体</th><th>网关</th><th>已接入边缘</th><th class="right">使用次数</th><th>过期时间</th><th>操作</th>
+          </tr></thead>
+          <tbody id="invite-rows"></tbody>
+        </table>
+      </div>
+      <p class="hint">列表只返回摘要（SHA-256），不保存也不回显明文；撤销立即生效且不可恢复，已加入的边缘不会被自动解绑。</p>
+    </section>
+
+    <section class="panel hidden" id="panel-accounts" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">账户</div>
+        <h2 class="page-title">账户余额、流水与人工调整</h2>
+        <p class="page-desc">按账户 ID 查询余额快照与最近流水；管理员可做带原因的人工调整（记录为 reversal 条目）。</p>
+      </div>
+      <form id="account-form" class="toolbar">
+        <input id="account-id" class="search wide" placeholder="账户 ID，例如 consumer:cred_... 或 provider:edge:..." autocomplete="off" spellcheck="false">
+        <button type="submit" class="btn primary">查询账户</button>
+      </form>
+      <div id="account-body"></div>
+      <p class="hint">账户 ID 由账本约定生成（消费账户 consumer:…、供给账户 provider:…）；页面只展示最近 200 条流水，完整分页可调用 entries 接口。</p>
+    </section>
+
+    <section class="panel hidden" id="panel-edges" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">边缘</div>
+        <h2 class="page-title">边缘归属与协议</h2>
+        <p class="page-desc">查看边缘的归属协议、接受记录与历史；operator 可绑定/变更归属，admin 可撤销归属。</p>
+      </div>
+      <div class="toolbar">
+        <input id="edge-search" class="search" placeholder="按 edge_id 或 owner_id 筛选" autocomplete="off" spellcheck="false">
+        <span id="edges-summary" class="muted"></span>
+        <span class="grow"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>边缘</th><th>归属人</th><th>协议版本</th><th>接受时间</th><th>接受人</th><th>状态</th><th>操作</th>
+          </tr></thead>
+          <tbody id="edge-rows"></tbody>
+        </table>
+      </div>
+      <p class="hint">绑定/变更归属需要 operator，撤销需要 admin；协议版本当前只支持 <span class="mono">residential-edge-v1</span>。每次变更都会记录归属历史与审计日志，撤销后边缘不再可调度。</p>
+    </section>
+
+    <section class="panel hidden" id="panel-risk" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">风控</div>
+        <h2 class="page-title">风控阈值与身份关联</h2>
+        <p class="page-desc">查看当前生效的风控护栏，维护主体与标识（owner / edge / credential / device / egress_ip 等）的关联图。</p>
+      </div>
+      <div class="card" id="risk-policy"></div>
+      <form id="risk-form" class="card form-card">
+        <h3>新增身份关联</h3>
+        <div class="form-grid">
+          <label>主体 subject_id <span class="req">*</span>
+            <input id="risk-subject" name="subject_id" placeholder="例如 subject-1001" autocomplete="off" spellcheck="false">
+          </label>
+          <label>类型 kind <span class="req">*</span>
+            <select id="risk-kind" name="kind">
+              <option value="owner">owner</option>
+              <option value="edge">edge</option>
+              <option value="credential">credential</option>
+              <option value="credential_group">credential_group</option>
+              <option value="device">device</option>
+              <option value="egress_ip">egress_ip</option>
+            </select>
+          </label>
+          <label>标识值 value <span class="req">*</span>
+            <input id="risk-value" name="value" placeholder="例如 owner-1001 或 edge id" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <p class="hint">同一 (kind, value) 只能关联一个 subject，冲突会返回 identity_conflict；新增需要 operator，解绑需要 admin。</p>
+        <div class="form-actions">
+          <button type="submit" class="btn primary">新增关联</button>
+        </div>
+      </form>
+      <div class="toolbar">
+        <input id="risk-search" class="search" placeholder="按 subject / kind / value 筛选" autocomplete="off" spellcheck="false">
+        <span id="risk-summary" class="muted"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>主体</th><th>类型</th><th>标识值</th><th>记录人</th><th>记录时间</th><th>操作</th>
+          </tr></thead>
+          <tbody id="risk-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel hidden" id="panel-compliance" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">合规</div>
+        <h2 class="page-title">边缘资格与条款接受</h2>
+        <p class="page-desc">查看合规策略与各边缘的资格判定；admin 可人工复核资格，operator 可记录条款接受，admin 可撤销条款。</p>
+      </div>
+      <div class="card" id="comp-policy"></div>
+      <div class="toolbar">
+        <input id="comp-search" class="search" placeholder="按 edge_id / 出口地址 / 原因筛选" autocomplete="off" spellcheck="false">
+        <span id="comp-summary" class="muted"></span>
+        <span class="grow"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>边缘</th><th>出口地址（脱敏）</th><th>ASN</th><th>网络类型</th><th>状态</th><th>原因</th><th class="right">上报次数</th><th>更新时间</th><th>操作</th>
+          </tr></thead>
+          <tbody id="comp-rows"></tbody>
+        </table>
+      </div>
+      <p class="hint">出口地址已按 /24（IPv4）与 /64（IPv6）脱敏展示；条款接受/撤销与资格审核在「详情」弹窗中完成，所有操作都会写入审计日志与资格历史。</p>
+    </section>
+
+    <section class="panel hidden" id="panel-rates" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">费率</div>
+        <h2 class="page-title">费率卡与系数</h2>
+        <p class="page-desc">查看当前生效费率卡、历史版本以及消费档位、边缘区域与质量系数绑定。</p>
+      </div>
+      <div id="rates-body"></div>
+      <p class="hint">费率卡按版本不可变；新建、修改与系数绑定目前仍需通过 <span class="mono">/api/v1/billing/rates*</span> 与 <span class="mono">/pricing/*</span> 接口完成，本页只读展示。</p>
+    </section>
+
+    <section class="panel hidden" id="panel-reports" role="tabpanel">
+      <div class="page-head">
+        <div class="eyebrow">报表与对账</div>
+        <h2 class="page-title">每日结算报表与审计对账</h2>
+        <p class="page-desc">按 UTC 结算日重算确定性日报；对账会读取内核审计快照并与账本比对，只报告不修改。</p>
+      </div>
+      <div class="toolbar filters">
+        <label class="switch" style="gap:6px">结算日（UTC）</label>
+        <input id="report-day" type="date" aria-label="结算日（UTC）">
+        <button type="button" class="btn primary" data-action="report-load">查询日报</button>
+        <button type="button" class="btn" data-action="report-default">最近结算日</button>
+      </div>
+      <div id="report-body"></div>
+      <div class="card" id="reconcile-card">
+        <div class="card-head">
+          <h3>审计对账</h3>
+          <button type="button" class="btn" data-action="reconcile">执行对账</button>
+        </div>
+        <p class="hint">对账需要 operator 及以上角色，会向内核拉取审计快照并写入审计日志；只输出缺失、多余与字节不一致的 trace，不会自动修正账本。</p>
+        <div id="reconcile-result"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <span>喵节点平台运营后台 · 数据来自 /api/v1/billing/*</span>
+    <span>凭据仅保存在本标签页会话</span>
+  </footer>
+</div>
+
+<div id="modal-root"></div>
+<div id="toast" class="toast"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  var TOKEN_KEY = "meow-console-token";
+  var THEME_KEY = "meow-console-theme";
+  var POLL_MS = 10000;
+  var AGREEMENT_VERSION = "residential-edge-v1";
+  var ACCOUNT_ENTRY_LIMIT = 200;
+
+  var ERROR_TEXT = {
+    "unauthorized": "密钥无效或已过期",
+    "forbidden": "权限不足：当前密钥角色无权执行该操作",
+    "invalid_request": "请求参数无效",
+    "invalid amount": "调整金额不能为 0，或原因不能为空",
+    "account not found": "账户不存在",
+    "insufficient points": "账户积分不足",
+    "duplicate billing event": "重复的计费事件",
+    "reservation conflict": "预留冲突",
+    "risk_rejected": "触发风控拒绝",
+    "edge_not_found": "边缘不存在",
+    "invalid_compliance_request": "合规请求无效",
+    "compliance_not_found": "合规记录不存在",
+    "invalid_pricing_request": "费率请求无效",
+    "rate_not_found": "费率版本不存在",
+    "rate_conflict": "费率版本冲突",
+    "rate_card_locked": "费率卡已生效或已归档，不可修改",
+    "identity_conflict": "该标识已关联到其他主体",
+    "identity_not_found": "身份关联不存在",
+    "unsupported identity kind": "不支持的身份类型",
+    "invalid owner_id, subject_id or actor": "owner_id / subject_id 不能为空且不能包含空白字符",
+    "credential_hash must be cred_<hex>": "credential_hash 必须以 cred_ 开头",
+    "edge_id must be 64 lowercase hex": "edge_id 必须为 64 位小写十六进制",
+    "bootstrap.gateway_id must be 64 lowercase hex": "gateway_id 必须为 64 位小写十六进制",
+    "ttl_secs must be 1..=2592000": "有效期必须在 1 到 720 小时之间",
+    "max_uses must be 1..=100": "次数上限必须在 1 到 100 之间",
+    "unsupported agreement_version": "不支持的协议版本",
+    "invalid bootstrap relay URL": "Relay URL 必须以 https:// 或 wss:// 开头且包含域名",
+    "audit source unavailable": "内核审计源不可用",
+    "audit source failed": "内核审计源执行失败"
+  };
+
+  var state = {
+    token: "",
+    noAuth: false,
+    billingDisabled: false,
+    tab: "overview",
+    auto: true,
+    loading: false,
+    data: {
+      invites: null,
+      edges: null,
+      links: null,
+      riskPolicy: null,
+      compPolicy: null,
+      compEdges: null,
+      rates: null,
+      report: null,
+    },
+    reportDay: "",
+    account: null,
+    accountEntries: null,
+    accountId: "",
+    inviteOpen: false,
+    inviteResult: null,
+    complianceDetail: null,
+    lastFocused: null,
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  function esc(value) {
+    return String(value == null ? "" : value).replace(/[&<>"']/g, function (ch) {
+      return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch];
+    });
+  }
+
+  function storageGet(storage, key) {
+    try { return storage.getItem(key) || ""; } catch (e) { return ""; }
+  }
+  function storageSet(storage, key, value) {
+    try { storage.setItem(key, value); } catch (e) { /* private mode */ }
+  }
+  function storageRemove(storage, key) {
+    try { storage.removeItem(key); } catch (e) { /* private mode */ }
+  }
+
+  function AuthError(message) { this.name = "AuthError"; this.message = message || "unauthorized"; }
+  AuthError.prototype = Object.create(Error.prototype);
+
+  function safeArray(value) { return Array.isArray(value) ? value : []; }
+
+  function shortId(id) {
+    var s = String(id || "");
+    return s.length <= 18 ? s : s.slice(0, 10) + "\u2026" + s.slice(-6);
+  }
+
+  function fmtPoints(n) {
+    var value = Number(n);
+    if (!isFinite(value)) return "\u2014";
+    return value.toLocaleString("en-US");
+  }
+
+  function fmtSigned(n) {
+    var value = Number(n) || 0;
+    return (value > 0 ? "+" : "") + fmtPoints(value);
+  }
+
+  function fmtTime(ms) {
+    if (!ms) return "\u2014";
+    var d = new Date(Number(ms));
+    if (isNaN(d.getTime())) return "\u2014";
+    var p = function (n) { return String(n).padStart(2, "0"); };
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " +
+      p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + " B";
+    var units = ["KiB", "MiB", "GiB", "TiB"];
+    var i = -1;
+    do { n /= 1024; i += 1; } while (n >= 1024 && i < units.length - 1);
+    return n.toFixed(n >= 100 ? 0 : n >= 10 ? 1 : 2) + " " + units[i];
+  }
+
+  function fmtRemaining(ms) {
+    ms = Math.max(0, Number(ms) || 0);
+    var total = Math.ceil(ms / 1000);
+    var d = Math.floor(total / 86400);
+    var h = Math.floor((total % 86400) / 3600);
+    var m = Math.floor((total % 3600) / 60);
+    var s = total % 60;
+    if (d > 0) return d + " 天 " + h + " 小时";
+    if (h > 0) return h + " 小时 " + m + " 分";
+    if (m > 0) return m + " 分 " + s + " 秒";
+    return s + " 秒";
+  }
+
+  function errorText(code, fallbackStatus) {
+    var raw = String(code == null ? "" : code);
+    if (ERROR_TEXT[raw]) return ERROR_TEXT[raw];
+    if (/^HTTP \d+$/.test(raw)) return raw;
+    return raw || ("HTTP " + (fallbackStatus || "error"));
+  }
+
+  // ── toast ─────────────────────────────────────────────────────
+  var toastTimer = null;
+  function toast(message, kind) {
+    var node = $("toast");
+    if (!node) return;
+    node.textContent = String(message || "");
+    node.className = "toast show " + (kind === "error" ? "error" : kind === "success" ? "ok" : "");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { node.className = "toast"; }, 3400);
+  }
+
+  // ── modal helpers ─────────────────────────────────────────────
+  function focusables(container) {
+    return Array.prototype.slice.call(container.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href]'
+    )).filter(function (el) { return el.offsetParent !== null || el === document.activeElement; });
+  }
+
+  function trapTab(container, e) {
+    if (e.key !== "Tab") return;
+    var list = focusables(container);
+    if (list.length === 0) return;
+    var first = list[0];
+    var last = list[list.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  function closeModal() {
+    var root = $("modal-root");
+    root.innerHTML = "";
+    modalKeyHandler = null;
+    document.removeEventListener("keydown", onModalKey);
+    if (state.lastFocused && typeof state.lastFocused.focus === "function") {
+      try { state.lastFocused.focus(); } catch (e) { /* ignore */ }
+    }
+    state.lastFocused = null;
+  }
+
+  var modalKeyHandler = null;
+  function onModalKey(e) {
+    if (modalKeyHandler) modalKeyHandler(e);
+  }
+
+  function openModal(html) {
+    var root = $("modal-root");
+    state.lastFocused = document.activeElement;
+    root.innerHTML = html;
+    var modal = root.querySelector(".modal");
+    return modal;
+  }
+
+  function attachModalKeys(modal, onEscape) {
+    modalKeyHandler = function (e) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onEscape();
+        return;
+      }
+      trapTab(modal, e);
+    };
+    document.addEventListener("keydown", onModalKey);
+  }
+
+  function confirmDialog(opts) {
+    return new Promise(function (resolve) {
+      var danger = !!opts.danger;
+      var modal = openModal(
+        '<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true" aria-label="' + esc(opts.title) + '">' +
+        "<h3>" + esc(opts.title) + "</h3><p>" + esc(opts.body) + "</p>" +
+        '<div class="modal-actions">' +
+        '<button type="button" class="btn" data-modal="cancel">取消</button>' +
+        '<button type="button" class="btn ' + (danger ? "danger" : "primary") + '" data-modal="ok">' + esc(opts.label || "确认") + "</button>" +
+        "</div></div></div>"
+      );
+      function done(ok) {
+        closeModal();
+        resolve(ok);
+      }
+      attachModalKeys(modal, function () { done(false); });
+      modal.querySelector('[data-modal="cancel"]').onclick = function () { done(false); };
+      modal.querySelector('[data-modal="ok"]').onclick = function () { done(true); };
+      modal.parentNode.addEventListener("click", function (e) {
+        if (e.target === e.currentTarget) done(false);
+      });
+      try { modal.querySelector('[data-modal="ok"]').focus(); } catch (e) { /* ignore */ }
+    });
+  }
+
+  function detailModal(title, bodyHtml, actionsHtml) {
+    var modal = openModal(
+      '<div class="modal-backdrop"><div class="modal wide" role="dialog" aria-modal="true" aria-label="' + esc(title) + '">' +
+      "<h3>" + esc(title) + "</h3>" + bodyHtml +
+      '<div class="modal-actions">' + (actionsHtml || "") +
+      '<button type="button" class="btn" data-modal="close">关闭</button>' +
+      "</div></div></div>"
+    );
+    attachModalKeys(modal, closeModal);
+    modal.querySelector('[data-modal="close"]').onclick = closeModal;
+    modal.parentNode.addEventListener("click", function (e) {
+      if (e.target === e.currentTarget) closeModal();
+    });
+    try { modal.querySelector('[data-modal="close"]').focus(); } catch (e) { /* ignore */ }
+    return modal;
+  }
+
+  function formDialog(opts) {
+    return new Promise(function (resolve) {
+      var fields = opts.fields || [];
+      var fieldsHtml = fields.map(function (f) {
+        var control;
+        if (f.type === "select") {
+          control = '<select name="' + esc(f.name) + '">' + (f.options || []).map(function (o) {
+            var value = typeof o === "string" ? o : o.value;
+            var label = typeof o === "string" ? o : o.label;
+            return '<option value="' + esc(value) + '"' + (String(f.value) === String(value) ? " selected" : "") + ">" + esc(label) + "</option>";
+          }).join("") + "</select>";
+        } else {
+          control = '<input name="' + esc(f.name) + '" type="' + esc(f.type || "text") + '" value="' + esc(f.value == null ? "" : f.value) + '" placeholder="' + esc(f.placeholder || "") + '" autocomplete="off" spellcheck="false">';
+        }
+        return '<label class="dialog-field">' + esc(f.label) + (f.required ? ' <span class="req">*</span>' : "") + control + "</label>";
+      }).join("");
+      var modal = openModal(
+        '<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true" aria-label="' + esc(opts.title) + '">' +
+        "<h3>" + esc(opts.title) + "</h3>" +
+        (opts.body ? "<p>" + esc(opts.body) + "</p>" : "") +
+        '<form class="dialog-form"><div class="dialog-fields">' + fieldsHtml + "</div>" +
+        '<div class="dialog-error" data-dialog-error></div>' +
+        '<div class="modal-actions">' +
+        '<button type="button" class="btn" data-dialog="cancel">取消</button>' +
+        '<button type="submit" class="btn ' + (opts.danger ? "danger" : "primary") + '">' + esc(opts.okLabel || "确认") + "</button>" +
+        "</div></form></div></div>"
+      );
+      function done(value) {
+        closeModal();
+        resolve(value);
+      }
+      attachModalKeys(modal, function () { done(null); });
+      modal.parentNode.addEventListener("click", function (e) {
+        if (e.target === e.currentTarget) done(null);
+      });
+      modal.querySelector('[data-dialog="cancel"]').onclick = function () { done(null); };
+      modal.querySelector(".dialog-form").onsubmit = function (e) {
+        e.preventDefault();
+        var result = {};
+        var error = "";
+        fields.forEach(function (f) {
+          var el = modal.querySelector('[name="' + f.name + '"]');
+          var value = el ? String(el.value || "").trim() : "";
+          if (f.required && !value) error = error || ("请填写" + f.label);
+          result[f.name] = value;
+        });
+        if (error) {
+          modal.querySelector("[data-dialog-error]").textContent = error;
+          return;
+        }
+        done(result);
+      };
+      var firstInput = modal.querySelector("input, select");
+      try { (firstInput || modal.querySelector("button[type=submit]")).focus(); } catch (e) { /* ignore */ }
+    });
+  }
+
+  function copyText(text, okMessage) {
+    var value = String(text || "");
+    if (!value) return Promise.resolve(false);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(value).then(function () {
+        toast(okMessage || "已复制", "success");
+        return true;
+      }).catch(function () { return fallbackCopy(value, okMessage); });
+    }
+    return Promise.resolve(fallbackCopy(value, okMessage));
+  }
+
+  function fallbackCopy(value, okMessage) {
+    try {
+      var area = document.createElement("textarea");
+      area.value = value;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      var ok = document.execCommand("copy");
+      area.remove();
+      toast(ok ? (okMessage || "已复制") : "复制失败，请手动选择", ok ? "success" : "error");
+      return ok;
+    } catch (e) {
+      toast("复制失败", "error");
+      return false;
+    }
+  }
+
+  // ── api ───────────────────────────────────────────────────────
+  function api(path, opts) {
+    opts = opts || {};
+    var headers = { "Accept": "application/json" };
+    if (state.token) headers["Authorization"] = "Bearer " + state.token;
+    if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+    var init = {
+      method: opts.method || "GET",
+      headers: headers,
+      cache: "no-store",
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    };
+    return fetch(path, init).then(function (res) {
+      if (res.status === 401) throw new AuthError("unauthorized");
+      var type = (res.headers && res.headers.get && res.headers.get("content-type")) || "";
+      var parse = type.indexOf("json") >= 0
+        ? res.json().catch(function () { return null; })
+        : res.text().catch(function () { return ""; });
+      return parse.then(function (payload) {
+        if (!res.ok) {
+          var code = "";
+          if (payload && typeof payload === "object") code = payload.error || payload.message || "";
+          else if (typeof payload === "string" && payload.length < 120) code = payload.trim();
+          var err = new Error(errorText(code || ("HTTP " + res.status), res.status));
+          err.status = res.status;
+          err.code = code;
+          err.payload = payload;
+          throw err;
+        }
+        return payload;
+      });
+    });
+  }
+
+  function billingPath(suffix) {
+    return "/api/v1/billing/" + suffix;
+  }
+
+  function fetchPaths() {
+    var paths = {
+      invites: billingPath("invites"),
+      edges: billingPath("edges"),
+      links: billingPath("risk/identities"),
+      riskPolicy: billingPath("risk/policy"),
+      compPolicy: billingPath("compliance/policy"),
+      compEdges: billingPath("compliance/edges"),
+      rates: billingPath("rates"),
+      report: billingPath("reports/daily") + (state.reportDay ? "?day=" + encodeURIComponent(state.reportDay) : ""),
+    };
+    return paths;
+  }
+
+  function refreshAll() {
+    if (state.loading) return Promise.resolve();
+    if (state.billingDisabled) {
+      renderAll();
+      return Promise.resolve();
+    }
+    state.loading = true;
+    var refreshBtn = $("btn-refresh");
+    if (refreshBtn) refreshBtn.classList.add("loading");
+    var paths = fetchPaths();
+    var jobs = Object.keys(paths).map(function (key) {
+      return api(paths[key]).then(function (payload) {
+        state.data[key] = payload;
+      }).then(function () { return null; }, function (err) { return { key: key, err: err }; });
+    });
+    return Promise.all(jobs).then(function (results) {
+      state.loading = false;
+      if (refreshBtn) refreshBtn.classList.remove("loading");
+      for (var i = 0; i < results.length; i += 1) {
+        if (results[i] && results[i].err instanceof AuthError) { onUnauthorized(); return; }
+      }
+      var failed = results.filter(function (r) { return r && r.err; });
+      if (failed.length === results.length && failed.length > 0 && failed[0].err.status === 404) {
+        state.billingDisabled = true;
+      } else if (failed.length > 0) {
+        toast("部分数据刷新失败：" + failed[0].err.message, "error");
+      }
+      renderAll();
+    });
+  }
+
+  function onUnauthorized() {
+    state.loading = false;
+    state.token = "";
+    storageRemove(sessionStorage, TOKEN_KEY);
+    showGate("密钥无效或已更改，请重新输入。");
+  }
+
+  // ── overview ──────────────────────────────────────────────────
+  function inviteStatus(inv, now) {
+    if (inv.revoked_ts_ms) return { key: "revoked", label: "已撤销", tone: "danger" };
+    if ((Number(inv.uses) || 0) >= (Number(inv.max_uses) || 0)) return { key: "exhausted", label: "已用尽", tone: "neutral" };
+    if (now >= Number(inv.expires_ts_ms)) return { key: "expired", label: "已过期", tone: "warn" };
+    return { key: "active", label: "生效中", tone: "ok" };
+  }
+
+  function ownershipStatus(edge) {
+    return edge && !edge.revoked_ts_ms
+      ? { label: "生效中", tone: "ok" }
+      : { label: "已撤销", tone: "danger" };
+  }
+
+  function statCard(label, value, tone, sub, primary) {
+    return '<div class="stat' + (primary ? " primary" : "") + '">' +
+      '<div class="label">' + esc(label) + "</div>" +
+      '<div class="value' + (tone ? " " + tone : "") + '">' + esc(value) + "</div>" +
+      (sub ? '<div class="sub">' + esc(sub) + "</div>" : "") +
+      "</div>";
+  }
+
+  function kv(label, html) {
+    return '<div class="kv"><span>' + esc(label) + "</span><b>" + html + "</b></div>";
+  }
+
+  function badge(tone, text) {
+    return '<span class="badge ' + esc(tone || "neutral") + '">' + esc(text) + "</span>";
+  }
+
+  function renderOverview() {
+    var banner = $("ov-banner");
+    var stats = $("ov-stats");
+    var info = $("ov-info");
+    var reportBox = $("ov-report");
+    if (state.billingDisabled) {
+      banner.innerHTML = '<div class="banner danger"><div><b>当前控制器未启用计费模块</b>（<span class="mono">billing.enabled=false</span> 或未配置），<span class="mono">/api/v1/billing/*</span> 路由不存在；运营后台无法读取业务数据。</div></div>';
+      stats.innerHTML = "";
+      info.innerHTML = "<h3>业务信息</h3><div class=\"muted\">计费模块未启用。</div>";
+      reportBox.innerHTML = "<h3>最近结算日</h3><div class=\"muted\">计费模块未启用。</div>";
+      return;
+    }
+    var invites = state.data.invites;
+    if (!invites) {
+      banner.innerHTML = "";
+      stats.innerHTML = '<div class="stat"><div class="label">加载中\u2026</div></div>';
+      info.innerHTML = '<h3>平台配置</h3><div class="muted">正在读取快照\u2026</div>';
+      reportBox.innerHTML = '<h3>最近结算日</h3><div class="muted">正在读取快照\u2026</div>';
+      return;
+    }
+    banner.innerHTML = "";
+    var now = Date.now();
+    var inviteList = safeArray(invites.invites);
+    var edgeList = safeArray((state.data.edges || {}).edges);
+    var linkList = safeArray((state.data.links || {}).links);
+    var compList = safeArray((state.data.compEdges || {}).edges);
+    var report = state.data.report;
+    var activeInvites = inviteList.filter(function (i) { return inviteStatus(i, now).key === "active"; }).length;
+    var activeEdges = edgeList.filter(function (e) { return e && !e.revoked_ts_ms; }).length;
+    var eligible = compList.filter(function (e) { return e && e.status === "eligible"; }).length;
+
+    stats.innerHTML =
+      statCard("生效邀请", activeInvites, "accent", "共 " + inviteList.length + " 条邀请", true) +
+      statCard("生效归属", activeEdges, "", "共 " + edgeList.length + " 个边缘") +
+      statCard("身份关联", linkList.length, "", "风控身份图") +
+      statCard("合格边缘", eligible, eligible < compList.length ? "warn" : "", "共 " + compList.length + " 个边缘有记录") +
+      statCard("结算事件", report ? fmtPoints(report.settled_events) : "\u2014", "", report ? report.date : "暂无日报") +
+      statCard("平台费", report ? fmtPoints(report.platform_fees) : "\u2014", "", report ? (report.balanced ? "账目平衡" : "账目不平衡") : "\u2014");
+
+    var rates = state.data.rates || {};
+    var current = rates.current || {};
+    var compPolicy = (state.data.compPolicy || {}).policy || {};
+    var riskPolicy = (state.data.riskPolicy || {}).policy || {};
+    info.innerHTML = "<h3>平台配置</h3>" +
+      kv("费率卡", esc("v" + (current.version == null ? "\u2014" : current.version) + " · " + (current.rate_id || "\u2014")) +
+        ' <span class="muted">消费 ' + esc(current.consumer_points_per_mib == null ? "\u2014" : current.consumer_points_per_mib) +
+        " / 供给 " + esc(current.provider_points_per_mib == null ? "\u2014" : current.provider_points_per_mib) + " 积分/MiB</span>") +
+      kv("合规策略", (compPolicy.require_verification ? badge("ok", "要求验证") : badge("neutral", "不要求验证")) +
+        " " + badge("info", "条款 " + (compPolicy.terms_version || "\u2014")) +
+        " " + esc(safeArray(compPolicy.blocked_domains).length + " 个禁用域名")) +
+      kv("风控护栏", '<span class="muted">单边缘日上限 ' + esc(fmtPoints(riskPolicy.per_edge_daily_credit_cap)) +
+        " · 单账户日预留上限 " + esc(fmtPoints(riskPolicy.per_account_daily_reserve_cap)) +
+        " · 并发隧道 " + esc(riskPolicy.max_concurrent_tunnels == null ? "\u2014" : riskPolicy.max_concurrent_tunnels) + "</span>") +
+      kv("邀请状态", (function () {
+        var counts = { active: 0, expired: 0, revoked: 0, exhausted: 0 };
+        inviteList.forEach(function (i) { counts[inviteStatus(i, now).key] += 1; });
+        return badge("ok", "生效 " + counts.active) + badge("warn", "过期 " + counts.expired) +
+          badge("danger", "撤销 " + counts.revoked) + badge("neutral", "用尽 " + counts.exhausted);
+      })()) +
+      kv("边缘状态", (function () {
+        var revoked = edgeList.filter(function (e) { return e && e.revoked_ts_ms; }).length;
+        return badge("ok", "生效 " + activeEdges) + badge("danger", "撤销 " + revoked);
+      })());
+
+    if (!report) {
+      reportBox.innerHTML = "<h3>最近结算日</h3><div class=\"muted\">暂无日报数据。</div>";
+    } else {
+      reportBox.innerHTML = "<h3>最近结算日 · " + esc(report.date) + "</h3>" +
+        kv("结算事件", esc(fmtPoints(report.settled_events))) +
+        kv("消费扣减", esc(fmtPoints(report.total_debits))) +
+        kv("供给入账", esc(fmtPoints(report.total_credits))) +
+        kv("平台费", esc(fmtPoints(report.platform_fees))) +
+        kv("账目状态", report.balanced ? badge("ok", "平衡") : badge("danger", "不平衡")) +
+        (safeArray(report.top_providers).length
+          ? kv("头部供给", esc(safeArray(report.top_providers).map(function (r) { return r.account_id + " (" + fmtPoints(r.points) + ")"; }).join("、")))
+          : "") +
+        (safeArray(report.top_consumers).length
+          ? kv("头部消费", esc(safeArray(report.top_consumers).map(function (r) { return r.account_id + " (" + fmtPoints(r.points) + ")"; }).join("、")))
+          : "");
+    }
+  }
+
+  // ── invites ───────────────────────────────────────────────────
+  function renderInvites() {
+    var box = $("invite-rows");
+    var summary = $("invites-summary");
+    var resultBox = $("invite-result");
+    if (state.inviteResult) {
+      resultBox.innerHTML = '<div class="card note"><div class="card-head"><h3>邀请码已签发（仅显示一次）</h3>' +
+        '<button type="button" class="btn sm ghost" data-action="copy" data-copy="' + esc(state.inviteResult.code) + '">复制邀请码</button>' +
+        '<button type="button" class="btn sm" data-action="invite-new">关闭</button></div>' +
+        '<div class="secret-box"><code>' + esc(state.inviteResult.code) + "</code></div>" +
+        '<p class="hint" style="margin-top:10px">摘要：<span class="mono">' + esc(state.inviteResult.hash) + "</span>；归属人 " + esc(state.inviteResult.owner || "\u2014") +
+        "，主体 " + esc(state.inviteResult.subject || "\u2014") + "，过期时间 " + esc(fmtTime(state.inviteResult.expires)) +
+        "。明文不落库，关闭或刷新后无法再次查看。</p></div>";
+    } else {
+      resultBox.innerHTML = "";
+    }
+    if (state.billingDisabled) {
+      box.innerHTML = emptyRow(9, "计费模块未启用");
+      summary.textContent = "";
+      return;
+    }
+    var invites = state.data.invites;
+    if (!invites) {
+      box.innerHTML = emptyRow(9, "正在读取快照\u2026");
+      summary.textContent = "";
+      return;
+    }
+    var now = Date.now();
+    var filter = ($("invite-search").value || "").trim().toLowerCase();
+    var list = safeArray(invites.invites).slice().sort(function (a, b) {
+      return (Number(b.created_ts_ms) || 0) - (Number(a.created_ts_ms) || 0);
+    });
+    var activeCount = list.filter(function (i) { return inviteStatus(i, now).key === "active"; }).length;
+    summary.textContent = "共 " + list.length + " 条 · 生效 " + activeCount + " 条";
+    if (filter) {
+      list = list.filter(function (i) {
+        return [i.owner_id, i.subject_id, i.code_hash, i.bootstrap && i.bootstrap.gateway_id, i.edge_id]
+          .some(function (v) { return String(v || "").toLowerCase().indexOf(filter) >= 0; });
+      });
+    }
+    if (list.length === 0) {
+      box.innerHTML = emptyRow(9, invites.invites && invites.invites.length ? "没有匹配的邀请码" : "暂无邀请码");
+      return;
+    }
+    box.innerHTML = list.map(function (inv) {
+      var st = inviteStatus(inv, now);
+      var bootstrap = inv.bootstrap || {};
+      var active = st.key === "active";
+      var expires = fmtTime(inv.expires_ts_ms);
+      if (active) expires += "（剩余 " + fmtRemaining(Number(inv.expires_ts_ms) - now) + "）";
+      return "<tr>" +
+        "<td>" + badge(st.tone, st.label) + "</td>" +
+        '<td><button type="button" class="btn link" data-action="copy" data-copy="' + esc(inv.code_hash) + '" title="点击复制摘要">' + esc(shortId(inv.code_hash)) + "</button></td>" +
+        '<td class="mono">' + esc(inv.owner_id || "\u2014") + "</td>" +
+        '<td class="mono">' + esc(inv.subject_id || "\u2014") + "</td>" +
+        '<td><span class="mono" title="' + esc(bootstrap.gateway_id) + '">' + esc(shortId(bootstrap.gateway_id)) + "</span></td>" +
+        '<td class="right">' + esc(safeArray(inv.joined_edges).length) + "</td>" +
+        '<td class="right">' + esc(inv.uses == null ? 0 : inv.uses) + " / " + esc(inv.max_uses == null ? 0 : inv.max_uses) + "</td>" +
+        '<td class="nowrap">' + esc(expires) + "</td>" +
+        '<td class="actions">' +
+          (active
+            ? '<button type="button" class="btn sm danger" data-action="invite-revoke" data-hash="' + esc(inv.code_hash) + '">撤销</button>'
+            : '<span class="muted">\u2014</span>') +
+        "</td></tr>";
+    }).join("");
+  }
+
+  function toggleInviteForm(force) {
+    var form = $("invite-form");
+    state.inviteOpen = typeof force === "boolean" ? force : !state.inviteOpen;
+    form.classList.toggle("hidden", !state.inviteOpen);
+    if (state.inviteOpen) {
+      try { $("invite-owner").focus(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function submitInvite() {
+    var owner = $("invite-owner").value.trim();
+    var subject = $("invite-subject").value.trim();
+    var gateway = $("invite-gateway").value.trim();
+    if (!owner || !subject || !gateway) {
+      toast("请填写 owner_id、subject_id 与 gateway_id", "error");
+      return;
+    }
+    var body = {
+      owner_id: owner,
+      subject_id: subject,
+      bootstrap: { gateway_id: gateway, relay_urls: [] },
+      agreement_version: AGREEMENT_VERSION,
+    };
+    var edgeId = $("invite-edge").value.trim();
+    var credential = $("invite-credential").value.trim();
+    if (edgeId) body.edge_id = edgeId;
+    if (credential) body.credential_hash = credential;
+    var ttlHours = $("invite-ttl").value.trim();
+    if (ttlHours) body.ttl_secs = Math.round(Number(ttlHours) * 3600);
+    var maxUses = $("invite-max-uses").value.trim();
+    if (maxUses) body.max_uses = Number(maxUses);
+    var tosUrl = $("invite-tos").value.trim();
+    if (tosUrl) body.bootstrap.tos_url = tosUrl;
+    var consent = $("invite-consent").value.trim();
+    if (consent) body.bootstrap.consent_text = consent;
+    var relays = $("invite-relays").value.split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
+    if (relays.length) body.bootstrap.relay_urls = relays;
+
+    runMutation(function () {
+      return api(billingPath("invites"), { method: "POST", body: body });
+    }, function (res) {
+      if (!res) return;
+      state.inviteResult = {
+        code: res.invite_code || "",
+        hash: res.code_hash || (res.invite && res.invite.code_hash) || "",
+        owner: res.invite && res.invite.owner_id,
+        subject: res.invite && res.invite.subject_id,
+        expires: res.invite && res.invite.expires_ts_ms,
+      };
+      $("invite-form").reset();
+      toggleInviteForm(false);
+    });
+  }
+
+  // ── accounts ──────────────────────────────────────────────────
+  function loadAccount(id) {
+    var accountId = String(id == null ? ($("account-id").value || "") : id).trim();
+    if (!accountId) {
+      toast("请输入账户 ID", "error");
+      return Promise.resolve();
+    }
+    state.accountId = accountId;
+    $("account-id").value = accountId;
+    return Promise.all([
+      api(billingPath("accounts/" + encodeURIComponent(accountId))),
+      api(billingPath("accounts/" + encodeURIComponent(accountId) + "/entries?limit=" + ACCOUNT_ENTRY_LIMIT)),
+    ]).then(function (res) {
+      state.account = res[0];
+      state.accountEntries = res[1];
+      renderAccount();
+    }).catch(function (err) {
+      if (err instanceof AuthError) { onUnauthorized(); return; }
+      toast(err.message || "查询账户失败", "error");
+    });
+  }
+
+  function renderAccount() {
+    var box = $("account-body");
+    if (!box) return;
+    if (!state.account) {
+      box.innerHTML = '<div class="table-wrap"><div class="empty">输入账户 ID 查询余额与最近流水</div></div>';
+      return;
+    }
+    var acc = state.account;
+    var entries = safeArray((state.accountEntries || {}).entries).slice().reverse().slice(0, ACCOUNT_ENTRY_LIMIT);
+    var total = (state.accountEntries || {}).total;
+    var stats = '<div class="stats" style="margin:20px 0">' +
+      statCard("可用余额", fmtPoints(acc.available), "accent", "积分", true) +
+      statCard("总余额", fmtPoints(acc.balance), "", "balance") +
+      statCard("冻结 hold", fmtPoints(acc.hold), "", "预留中") +
+      statCard("待成熟 pending", fmtPoints(acc.pending), "", "信任冻结期") +
+      "</div>";
+    var meta = '<div class="card" style="margin-bottom:20px"><h3>账户信息</h3>' +
+      kv("账户 ID", '<span class="mono">' + esc(acc.id) + "</span>") +
+      kv("类型 / 状态", esc(acc.owner_type || "\u2014") + " · " + esc(acc.status || "\u2014")) +
+      kv("创建时间", esc(fmtTime(acc.created_ts_ms))) +
+      kv("流水条数", esc(acc.entry_count == null ? "\u2014" : acc.entry_count) + "（展示最近 " + esc(entries.length) + " 条，接口共 " + esc(total == null ? "\u2014" : total) + " 条）") +
+      "</div>";
+    var adjust = '<form id="adjust-form" class="card form-card" style="margin-bottom:20px"><h3>人工调整（需要 admin）</h3>' +
+      '<div class="form-grid">' +
+      '<label>积分变动额 <span class="req">*</span><input id="adjust-amount" type="number" step="1" placeholder="正数增加，负数扣减，例如 -100" autocomplete="off"></label>' +
+      '<label>调整原因 <span class="req">*</span><input id="adjust-reason" placeholder="必填，写入 reversal 条目与审计日志" autocomplete="off"></label>' +
+      '</div><p class="hint">调整会立即写入账本并生成 reversal 条目，需二次确认，不可静默撤销（可再做反向调整）。</p>' +
+      '<div class="form-actions"><button type="submit" class="btn primary">提交调整</button></div></form>';
+    var rows = entries.length ? entries.map(function (e) {
+      var stateLabel = e.state === "pending" ? badge("warn", "pending") : badge("ok", "mature");
+      return "<tr>" +
+        "<td class=\"nowrap\">" + esc(fmtTime(e.ts_ms)) + "</td>" +
+        "<td>" + badge("info", e.kind || "\u2014") + "</td>" +
+        '<td class="right"><b class="mono">' + esc(fmtSigned(e.amount)) + "</b></td>" +
+        "<td>" + stateLabel + "</td>" +
+        '<td><button type="button" class="btn link" data-action="copy" data-copy="' + esc(e.trace_id || "") + '" title="点击复制 trace">' + esc(shortId(e.trace_id || "\u2014")) + "</button></td>" +
+        '<td><span class="mono" title="' + esc(e.edge_id || "") + '">' + esc(shortId(e.edge_id || "\u2014")) + "</span></td>" +
+        "<td>" + esc(fmtBytes(e.billable_bytes)) + "</td>" +
+        '<td class="nowrap">' + esc("v" + (e.rate_version == null ? "\u2014" : e.rate_version)) + "</td>" +
+        "<td>" + esc(e.reason || "\u2014") + "</td>" +
+        "</tr>";
+    }).join("") : '<tr><td colspan="9"><div class="empty">该账户暂无流水</div></td></tr>';
+    var table = '<div class="table-wrap"><table><thead><tr>' +
+      "<th>时间</th><th>类型</th><th class=\"right\">积分</th><th>状态</th><th>trace</th><th>边缘</th><th>计费字节</th><th>费率</th><th>原因 / 备注</th>" +
+      "</tr></thead><tbody>" + rows + "</tbody></table></div>";
+    box.innerHTML = stats + meta + adjust + table;
+  }
+
+  function submitAdjust() {
+    var acc = state.account;
+    if (!acc) return;
+    var amount = Number($("adjust-amount").value);
+    var reason = $("adjust-reason").value.trim();
+    if (!isFinite(amount) || amount === 0) {
+      toast("请输入非 0 的调整金额", "error");
+      return;
+    }
+    if (!reason) {
+      toast("请填写调整原因", "error");
+      return;
+    }
+    confirmDialog({
+      title: "确认人工调整余额？",
+      body: "账户 " + acc.id + " 将变动 " + fmtSigned(amount) + " 积分；原因：" + reason + "。该操作写入账本与审计日志。",
+      label: "提交调整",
+      danger: amount < 0,
+    }).then(function (ok) {
+      if (!ok) return;
+      runMutation(function () {
+        return api(billingPath("accounts/" + encodeURIComponent(acc.id) + "/adjust"), {
+          method: "POST",
+          body: { amount: amount, reason: reason },
+        });
+      }, function () {
+        return loadAccount(acc.id);
+      });
+    });
+  }
+
+  // ── edges (ownership) ─────────────────────────────────────────
+  function renderEdges() {
+    var box = $("edge-rows");
+    var summary = $("edges-summary");
+    if (state.billingDisabled) {
+      box.innerHTML = emptyRow(7, "计费模块未启用");
+      summary.textContent = "";
+      return;
+    }
+    var edges = state.data.edges;
+    if (!edges) {
+      box.innerHTML = emptyRow(7, "正在读取快照\u2026");
+      summary.textContent = "";
+      return;
+    }
+    var list = safeArray(edges.edges).slice().sort(function (a, b) {
+      return String(a.edge_id || "").localeCompare(String(b.edge_id || ""));
+    });
+    var active = list.filter(function (e) { return e && !e.revoked_ts_ms; }).length;
+    summary.textContent = "共 " + list.length + " 个边缘 · 生效 " + active + " 个";
+    var filter = ($("edge-search").value || "").trim().toLowerCase();
+    if (filter) {
+      list = list.filter(function (e) {
+        return String(e.edge_id || "").toLowerCase().indexOf(filter) >= 0 ||
+          String(e.owner_id || "").toLowerCase().indexOf(filter) >= 0;
+      });
+    }
+    if (list.length === 0) {
+      box.innerHTML = emptyRow(7, (edges.edges && edges.edges.length) ? "没有匹配的边缘" : "暂无边缘归属记录");
+      return;
+    }
+    box.innerHTML = list.map(function (e) {
+      var st = ownershipStatus(e);
+      return "<tr>" +
+        '<td><button type="button" class="btn link" data-action="copy" data-copy="' + esc(e.edge_id) + '" title="点击复制 edge_id">' + esc(shortId(e.edge_id)) + "</button></td>" +
+        '<td class="mono">' + esc(e.owner_id || "\u2014") + "</td>" +
+        '<td class="mono">' + esc(e.agreement_version || "\u2014") + "</td>" +
+        '<td class="nowrap">' + esc(fmtTime(e.accepted_ts_ms)) + "</td>" +
+        "<td>" + esc(e.accepted_by || "\u2014") + "</td>" +
+        "<td>" + badge(st.tone, st.label) + (e.revoke_reason ? ' <span class="muted">' + esc(e.revoke_reason) + "</span>" : "") + "</td>" +
+        '<td class="actions">' +
+          '<button type="button" class="btn sm" data-action="edge-bind" data-id="' + esc(e.edge_id) + '">' + (e.revoked_ts_ms ? "重新绑定" : "变更归属") + "</button>" +
+          (e.revoked_ts_ms
+            ? ""
+            : '<button type="button" class="btn sm danger" data-action="edge-revoke" data-id="' + esc(e.edge_id) + '">撤销</button>') +
+          '<button type="button" class="btn sm ghost" data-action="edge-history" data-id="' + esc(e.edge_id) + '">历史</button>' +
+        "</td></tr>";
+    }).join("");
+  }
+
+  function bindOwner(edgeId) {
+    formDialog({
+      title: "绑定 / 变更边缘归属",
+      body: "边缘 " + shortId(edgeId) + " 将按新的归属协议记录接受时间与操作人。",
+      okLabel: "绑定归属",
+      fields: [
+        { name: "owner_id", label: "归属人 owner_id", required: true, placeholder: "例如 owner-1001" },
+        { name: "agreement_version", label: "协议版本", required: true, value: AGREEMENT_VERSION, placeholder: AGREEMENT_VERSION },
+      ],
+    }).then(function (values) {
+      if (!values) return;
+      runMutation(function () {
+        return api(billingPath("edges/" + encodeURIComponent(edgeId) + "/owner"), {
+          method: "POST",
+          body: { owner_id: values.owner_id, agreement_version: values.agreement_version },
+        });
+      });
+    });
+  }
+
+  function revokeOwner(edgeId) {
+    formDialog({
+      title: "撤销边缘归属？",
+      danger: true,
+      body: "撤销后边缘 " + shortId(edgeId) + " 不再可调度，需要重新绑定归属才能恢复。",
+      okLabel: "撤销归属",
+      fields: [
+        { name: "reason", label: "撤销原因", required: true, placeholder: "必填，写入归属历史与审计日志" },
+      ],
+    }).then(function (values) {
+      if (!values) return;
+      runMutation(function () {
+        return api(billingPath("edges/" + encodeURIComponent(edgeId) + "/revoke"), {
+          method: "POST",
+          body: { reason: values.reason },
+        });
+      });
+    });
+  }
+
+  function showEdgeHistory(edgeId) {
+    api(billingPath("edges/" + encodeURIComponent(edgeId))).then(function (payload) {
+      var edge = payload.edge || {};
+      var history = safeArray(payload.history);
+      var rows = history.length ? history.slice().reverse().map(function (h) {
+        return "<tr>" +
+          '<td class="right">' + esc(h.seq) + "</td>" +
+          '<td class="nowrap">' + esc(fmtTime(h.ts_ms)) + "</td>" +
+          "<td>" + esc(h.actor || "\u2014") + "</td>" +
+          "<td>" + badge(h.action === "revoke" ? "danger" : h.action === "change" ? "warn" : "ok", h.action || "\u2014") + "</td>" +
+          '<td class="mono">' + esc(h.owner_id || "\u2014") + "</td>" +
+          '<td class="mono">' + esc(h.previous_owner_id || "\u2014") + "</td>" +
+          "<td>" + esc(h.agreement_version || "\u2014") + "</td>" +
+          "<td>" + esc(h.reason || "\u2014") + "</td>" +
+          "</tr>";
+      }).join("") : '<tr><td colspan="8"><div class="empty">暂无归属历史</div></td></tr>';
+      var body = "<p><span class=\"mono\">" + esc(edge.edge_id || edgeId) + "</span></p>" +
+        '<div class="table-wrap"><table><thead><tr>' +
+        "<th class=\"right\">seq</th><th>时间</th><th>操作人</th><th>动作</th><th>归属人</th><th>原归属人</th><th>协议版本</th><th>原因</th>" +
+        "</tr></thead><tbody>" + rows + "</tbody></table></div>";
+      detailModal("归属历史", body);
+    }).catch(function (err) {
+      if (err instanceof AuthError) { onUnauthorized(); return; }
+      toast(err.message || "读取归属历史失败", "error");
+    });
+  }
+
+  // ── risk ──────────────────────────────────────────────────────
+  function renderRiskPolicy() {
+    var box = $("risk-policy");
+    if (state.billingDisabled) {
+      box.innerHTML = '<div class="muted">计费模块未启用。</div>';
+      return;
+    }
+    var payload = state.data.riskPolicy;
+    if (!payload) {
+      box.innerHTML = '<h3>风控策略</h3><div class="muted">正在读取快照\u2026</div>';
+      return;
+    }
+    var p = payload.policy || {};
+    box.innerHTML = "<h3>当前风控策略（只读）</h3>" +
+      kv("单边缘日入账上限", esc(fmtPoints(p.per_edge_daily_credit_cap)) + " 积分") +
+      kv("单账户日预留上限", esc(fmtPoints(p.per_account_daily_reserve_cap)) + " 积分") +
+      kv("单隧道计费字节上限", esc(fmtBytes(p.max_tunnel_billable_bytes)) + ' <span class="muted">(' + esc(fmtPoints(p.max_tunnel_billable_bytes)) + " B)</span>") +
+      kv("单账户并发隧道", esc(p.max_concurrent_tunnels == null ? "\u2014" : p.max_concurrent_tunnels)) +
+      kv("同对高频检测", esc("窗口 " + (p.velocity_window_ms == null ? "\u2014" : p.velocity_window_ms) + " ms · 最多 " + (p.max_settlements_per_window == null ? "\u2014" : p.max_settlements_per_window) + " 次")) +
+      kv("双向对流检测", esc("窗口 " + (p.circular_window_ms == null ? "\u2014" : p.circular_window_ms) + " ms")) +
+      kv("单隧道突发阈值", esc(fmtBytes(p.burst_bytes_threshold))) +
+      kv("信任冻结期", esc(p.trust_freeze_ms == null ? "\u2014" : (p.trust_freeze_ms + " ms"))) +
+      '<p class="hint" style="margin-top:12px">策略由配置文件与启动参数确定，当前 API 未提供在线修改接口。</p>';
+  }
+
+  function renderRisk() {
+    renderRiskPolicy();
+    var box = $("risk-rows");
+    var summary = $("risk-summary");
+    if (state.billingDisabled) {
+      box.innerHTML = emptyRow(6, "计费模块未启用");
+      summary.textContent = "";
+      return;
+    }
+    var payload = state.data.links;
+    if (!payload) {
+      box.innerHTML = emptyRow(6, "正在读取快照\u2026");
+      summary.textContent = "";
+      return;
+    }
+    var list = safeArray(payload.links).slice().sort(function (a, b) {
+      return String(a.subject_id || "").localeCompare(String(b.subject_id || ""));
+    });
+    summary.textContent = "共 " + list.length + " 条关联";
+    var filter = ($("risk-search").value || "").trim().toLowerCase();
+    if (filter) {
+      list = list.filter(function (l) {
+        return [l.subject_id, l.kind, l.value].some(function (v) { return String(v || "").toLowerCase().indexOf(filter) >= 0; });
+      });
+    }
+    if (list.length === 0) {
+      box.innerHTML = emptyRow(6, (payload.links && payload.links.length) ? "没有匹配的关联" : "暂无身份关联");
+      return;
+    }
+    box.innerHTML = list.map(function (l) {
+      return "<tr>" +
+        '<td class="mono">' + esc(l.subject_id || "\u2014") + "</td>" +
+        "<td>" + badge("info", l.kind || "\u2014") + "</td>" +
+        '<td class="mono">' + esc(l.value || "\u2014") + "</td>" +
+        "<td>" + esc(l.added_by || "\u2014") + "</td>" +
+        '<td class="nowrap">' + esc(fmtTime(l.added_ts_ms)) + "</td>" +
+        '<td class="actions"><button type="button" class="btn sm danger" data-action="risk-unlink" data-subject="' + esc(l.subject_id) + '" data-kind="' + esc(l.kind) + '" data-value="' + esc(l.value) + '">解绑</button></td>' +
+        "</tr>";
+    }).join("");
+  }
+
+  function submitRiskLink() {
+    var subject = $("risk-subject").value.trim();
+    var kind = $("risk-kind").value;
+    var value = $("risk-value").value.trim();
+    if (!subject || !kind || !value) {
+      toast("请填写 subject_id、kind 与 value", "error");
+      return;
+    }
+    runMutation(function () {
+      return api(billingPath("risk/identities"), {
+        method: "POST",
+        body: { subject_id: subject, kind: kind, value: value },
+      });
+    }, function (res) {
+      if (!res) return;
+      $("risk-form").reset();
+    });
+  }
+
+  function unlinkIdentity(subject, kind, value) {
+    confirmDialog({
+      title: "解除身份关联？",
+      body: "将解除 " + subject + " 与 " + kind + "=" + value + " 的关联；需要 admin 角色，操作写入审计日志。",
+      label: "解除关联",
+      danger: true,
+    }).then(function (ok) {
+      if (!ok) return;
+      runMutation(function () {
+        return api(billingPath("risk/identities/unlink"), {
+          method: "POST",
+          body: { subject_id: subject, kind: kind, value: value },
+        });
+      });
+    });
+  }
+
+  // ── compliance ────────────────────────────────────────────────
+  function renderCompliancePolicy() {
+    var box = $("comp-policy");
+    if (state.billingDisabled) {
+      box.innerHTML = '<div class="muted">计费模块未启用。</div>';
+      return;
+    }
+    var payload = state.data.compPolicy;
+    if (!payload) {
+      box.innerHTML = '<h3>合规策略</h3><div class="muted">正在读取快照\u2026</div>';
+      return;
+    }
+    var p = payload.policy || {};
+    var blocked = safeArray(p.blocked_domains);
+    box.innerHTML = "<h3>当前合规策略（只读）</h3>" +
+      kv("要求验证", p.require_verification ? badge("ok", "开启") : badge("neutral", "关闭")) +
+      kv("条款版本", '<span class="mono">' + esc(p.terms_version || "\u2014") + "</span>") +
+      kv("禁用目标域名", blocked.length
+        ? '<span class="chips">' + blocked.map(function (d) { return badge("danger", d); }).join("") + "</span>"
+        : '<span class="muted">未配置</span>') +
+      '<p class="hint" style="margin-top:12px">策略修改与域名黑名单维护需通过 <span class="mono">PUT /api/v1/billing/compliance/policy</span> 完成，本页只读展示。</p>';
+  }
+
+  function renderCompliance() {
+    renderCompliancePolicy();
+    var box = $("comp-rows");
+    var summary = $("comp-summary");
+    if (state.billingDisabled) {
+      box.innerHTML = emptyRow(9, "计费模块未启用");
+      summary.textContent = "";
+      return;
+    }
+    var payload = state.data.compEdges;
+    if (!payload) {
+      box.innerHTML = emptyRow(9, "正在读取快照\u2026");
+      summary.textContent = "";
+      return;
+    }
+    var list = safeArray(payload.edges).slice().sort(function (a, b) {
+      return String(a.edge_id || "").localeCompare(String(b.edge_id || ""));
+    });
+    var eligible = list.filter(function (e) { return e && e.status === "eligible"; }).length;
+    summary.textContent = "共 " + list.length + " 个边缘 · 合格 " + eligible + " 个";
+    var filter = ($("comp-search").value || "").trim().toLowerCase();
+    if (filter) {
+      list = list.filter(function (e) {
+        return [e.edge_id, e.egress_ip, e.network_kind, safeArray(e.reasons).join(" ")]
+          .some(function (v) { return String(v || "").toLowerCase().indexOf(filter) >= 0; });
+      });
+    }
+    if (list.length === 0) {
+      box.innerHTML = emptyRow(9, (payload.edges && payload.edges.length) ? "没有匹配的边缘" : "暂无合规记录");
+      return;
+    }
+    box.innerHTML = list.map(function (e) {
+      var status = e.status === "eligible" ? badge("ok", "eligible") : badge("danger", "ineligible");
+      var reasons = safeArray(e.reasons);
+      return "<tr>" +
+        '<td><button type="button" class="btn link" data-action="copy" data-copy="' + esc(e.edge_id) + '" title="点击复制 edge_id">' + esc(shortId(e.edge_id)) + "</button></td>" +
+        '<td class="mono">' + esc(e.egress_ip || "\u2014") + "</td>" +
+        '<td class="mono">' + esc(e.asn == null ? "\u2014" : "AS" + e.asn) + "</td>" +
+        "<td>" + esc(e.network_kind || "\u2014") + "</td>" +
+        "<td>" + status + "</td>" +
+        "<td>" + (reasons.length ? reasons.map(function (r) { return badge("warn", r); }).join("") : '<span class="muted">\u2014</span>') + "</td>" +
+        '<td class="right">' + esc(e.report_count == null ? 0 : e.report_count) + "</td>" +
+        '<td class="nowrap">' + esc(fmtTime(e.updated_ts_ms)) + "</td>" +
+        '<td class="actions">' +
+          '<button type="button" class="btn sm" data-action="comp-detail" data-id="' + esc(e.edge_id) + '">详情</button>' +
+          '<button type="button" class="btn sm ghost" data-action="comp-review" data-id="' + esc(e.edge_id) + '">审核</button>' +
+        "</td></tr>";
+    }).join("");
+  }
+
+  function showComplianceDetail(edgeId) {
+    api(billingPath("compliance/edges/" + encodeURIComponent(edgeId))).then(function (payload) {
+      state.complianceDetail = { edgeId: edgeId, payload: payload };
+      var edge = payload.edge || null;
+      var terms = payload.terms || null;
+      var history = safeArray(payload.history);
+      var body = "<p><span class=\"mono\">" + esc(edgeId) + "</span></p>";
+      if (edge) {
+        body += kv("状态", edge.status === "eligible" ? badge("ok", "eligible") : badge("danger", "ineligible")) +
+          kv("出口地址", '<span class="mono">' + esc(edge.egress_ip || "\u2014") + "</span>") +
+          kv("ASN / 网络", esc((edge.asn == null ? "\u2014" : "AS" + edge.asn) + " / " + (edge.network_kind || "\u2014"))) +
+          kv("原因", safeArray(edge.reasons).length ? safeArray(edge.reasons).map(function (r) { return badge("warn", r); }).join("") : '<span class="muted">\u2014</span>') +
+          kv("首次 / 更新", esc(fmtTime(edge.first_seen_ts_ms) + " / " + fmtTime(edge.updated_ts_ms))) +
+          kv("上报", esc((edge.report_count || 0) + " 次 · 最近 " + fmtTime(edge.last_report_ts_ms))) +
+          (edge.manual_override
+            ? kv("人工覆盖", badge(edge.manual_override.status === "eligible" ? "ok" : "danger", edge.manual_override.status) +
+              ' <span class="muted">' + esc(edge.manual_override.actor + " · " + fmtTime(edge.manual_override.ts_ms) + " · " + edge.manual_override.reason) + "</span>")
+            : "");
+      } else {
+        body += '<p class="muted">暂无资格记录。</p>';
+      }
+      body += "<h4>条款接受</h4>" + (terms
+        ? '<div class="card" style="padding:14px 16px">' +
+          kv("版本", '<span class="mono">' + esc(terms.version || "\u2014") + "</span>") +
+          kv("接受时间", esc(fmtTime(terms.accepted_ts_ms))) +
+          kv("接受操作人", esc(terms.accepted_by || "\u2014")) + "</div>"
+        : '<p class="muted">该边缘尚未记录条款接受。</p>');
+      var histRows = history.length ? history.slice().reverse().map(function (h) {
+        return "<tr>" +
+          '<td class="right">' + esc(h.seq) + "</td>" +
+          '<td class="nowrap">' + esc(fmtTime(h.ts_ms)) + "</td>" +
+          "<td>" + esc(h.actor || "\u2014") + "</td>" +
+          "<td>" + badge(h.status === "eligible" ? "ok" : "danger", h.action || "\u2014") + "</td>" +
+          "<td>" + esc(h.status || "\u2014") + "</td>" +
+          "<td>" + esc(safeArray(h.reasons).join(", ") || "\u2014") + "</td>" +
+          "<td>" + esc(h.detail || h.egress_ip || "\u2014") + "</td>" +
+          "</tr>";
+      }).join("") : '<tr><td colspan="7"><div class="empty">暂无资格历史</div></td></tr>';
+      body += "<h4>资格历史</h4>" +
+        '<div class="table-wrap"><table><thead><tr>' +
+        '<th class="right">seq</th><th>时间</th><th>操作人</th><th>动作</th><th>结果</th><th>原因</th><th>详情</th>' +
+        "</tr></thead><tbody>" + histRows + "</tbody></table></div>";
+      var actions = '<button type="button" class="btn" data-action="comp-terms-accept" data-id="' + esc(edgeId) + '">接受条款</button>' +
+        (terms ? '<button type="button" class="btn danger" data-action="comp-terms-revoke" data-id="' + esc(edgeId) + '">撤销条款</button>' : "") +
+        '<button type="button" class="btn primary" data-action="comp-review" data-id="' + esc(edgeId) + '">审核资格</button>';
+      detailModal("合规详情", body, actions);
+    }).catch(function (err) {
+      if (err instanceof AuthError) { onUnauthorized(); return; }
+      toast(err.message || "读取合规详情失败", "error");
+    });
+  }
+
+  function reviewCompliance(edgeId) {
+    formDialog({
+      title: "人工审核边缘资格",
+      body: "边缘 " + shortId(edgeId) + " 的资格判定将被人为覆盖并写入资格历史与审计日志（需要 admin）。",
+      okLabel: "提交审核",
+      fields: [
+        { name: "decision", label: "审核结论", type: "select", options: [
+          { value: "eligible", label: "eligible（恢复/保持合格）" },
+          { value: "ineligible", label: "ineligible（暂停/保持不合格）" },
+        ], value: "eligible" },
+        { name: "reason", label: "审核原因", required: true, placeholder: "必填，写入审计与资格历史" },
+      ],
+    }).then(function (values) {
+      if (!values) return;
+      closeModal();
+      runMutation(function () {
+        return api(billingPath("compliance/edges/" + encodeURIComponent(edgeId) + "/review"), {
+          method: "POST",
+          body: { decision: values.decision, reason: values.reason },
+        });
+      });
+    });
+  }
+
+  function acceptTerms(edgeId) {
+    var policy = (state.data.compPolicy || {}).policy || {};
+    formDialog({
+      title: "记录条款接受",
+      body: "为边缘 " + shortId(edgeId) + " 记录当前条款版本的接受（需要 operator）。",
+      okLabel: "记录接受",
+      fields: [
+        { name: "version", label: "条款版本", required: true, value: policy.terms_version || "", placeholder: "例如 residential-use-v1" },
+      ],
+    }).then(function (values) {
+      if (!values) return;
+      closeModal();
+      runMutation(function () {
+        return api(billingPath("compliance/edges/" + encodeURIComponent(edgeId) + "/terms"), {
+          method: "POST",
+          body: { version: values.version },
+        });
+      });
+    });
+  }
+
+  function revokeTerms(edgeId) {
+    formDialog({
+      title: "撤销条款接受？",
+      danger: true,
+      body: "撤销后边缘 " + shortId(edgeId) + " 的条款接受记录失效并清除人工恢复标记（需要 admin）。",
+      okLabel: "撤销条款",
+      fields: [
+        { name: "reason", label: "撤销原因", required: true, placeholder: "必填，写入审计日志" },
+      ],
+    }).then(function (values) {
+      if (!values) return;
+      closeModal();
+      runMutation(function () {
+        return api(billingPath("compliance/edges/" + encodeURIComponent(edgeId) + "/terms/revoke"), {
+          method: "POST",
+          body: { reason: values.reason },
+        });
+      });
+    });
+  }
+
+  // ── rates ─────────────────────────────────────────────────────
+  function renderRates() {
+    var box = $("rates-body");
+    if (state.billingDisabled) {
+      box.innerHTML = '<div class="card"><div class="muted">计费模块未启用。</div></div>';
+      return;
+    }
+    var payload = state.data.rates;
+    if (!payload) {
+      box.innerHTML = '<div class="card"><div class="muted">正在读取快照\u2026</div></div>';
+      return;
+    }
+    var current = payload.current || {};
+    var cards = safeArray(payload.cards).slice().sort(function (a, b) {
+      return (Number(b.version) || 0) - (Number(a.version) || 0);
+    });
+    var head = '<div class="stats" style="margin-bottom:20px">' +
+      statCard("生效版本", "v" + (current.version == null ? "\u2014" : current.version), "accent", current.rate_id || "\u2014", true) +
+      statCard("消费价", current.consumer_points_per_mib == null ? "\u2014" : fmtPoints(current.consumer_points_per_mib), "", "积分 / MiB") +
+      statCard("供给价", current.provider_points_per_mib == null ? "\u2014" : fmtPoints(current.provider_points_per_mib), "", "积分 / MiB") +
+      statCard("计费口径", current.billable_basis || "\u2014", "", "effective " + fmtTime(current.effective_from_ts_ms)) +
+      "</div>";
+    var cardRows = cards.length ? cards.map(function (c) {
+      return "<tr>" +
+        "<td>" + badge(Number(c.version) === Number(current.version) ? "ok" : "neutral", "v" + c.version) + "</td>" +
+        '<td class="mono">' + esc(c.rate_id || "\u2014") + "</td>" +
+        '<td class="nowrap">' + esc(fmtTime(c.effective_from_ts_ms)) + "</td>" +
+        '<td class="right">' + esc(fmtPoints(c.consumer_points_per_mib)) + "</td>" +
+        '<td class="right">' + esc(fmtPoints(c.provider_points_per_mib)) + "</td>" +
+        "<td>" + esc(c.billable_basis || "\u2014") + "</td>" +
+        '<td class="nowrap">' + esc(fmtTime(c.created_ts_ms)) + "</td>" +
+        "<td>" + esc(c.created_by || "\u2014") + "</td>" +
+        "</tr>";
+    }).join("") : '<tr><td colspan="8"><div class="empty">暂无费率卡</div></td></tr>';
+    var cardsTable = '<div class="card" style="margin-bottom:20px"><h3>费率卡版本</h3><div class="table-wrap"><table><thead><tr>' +
+      "<th>版本</th><th>rate_id</th><th>生效时间</th><th class=\"right\">消费 积分/MiB</th><th class=\"right\">供给 积分/MiB</th><th>口径</th><th>创建时间</th><th>创建人</th>" +
+      "</tr></thead><tbody>" + cardRows + "</tbody></table></div></div>";
+    var tiers = payload.consumer_tiers || {};
+    var regions = payload.edge_regions || {};
+    var quality = payload.quality || {};
+    function mapTable(obj, keyLabel, valLabel) {
+      var keys = Object.keys(obj || {});
+      if (keys.length === 0) return '<div class="empty small">暂无绑定</div>';
+      return '<div class="table-wrap"><table><thead><tr><th>' + esc(keyLabel) + "</th><th>" + esc(valLabel) + "</th></tr></thead><tbody>" +
+        keys.map(function (k) {
+          var v = obj[k];
+          return "<tr><td class=\"mono\" title=\"" + esc(k) + "\">" + esc(shortId(k)) + "</td><td class=\"mono\">" +
+            esc(typeof v === "string" ? v : JSON.stringify(v)) + "</td></tr>";
+        }).join("") + "</tbody></table></div>";
+    }
+    var modifiers = '<div class="grid-2">' +
+      '<div class="card"><h3>消费档位</h3><p class="hint" style="margin-bottom:10px">credential_hash → 档位名</p>' + mapTable(tiers, "credential_hash", "档位") + "</div>" +
+      '<div class="card"><h3>边缘区域</h3><p class="hint" style="margin-bottom:10px">edge_id → 区域标签</p>' + mapTable(regions, "edge_id", "区域") + "</div>" +
+      "</div>" +
+      '<div class="card" style="margin-top:20px"><h3>质量系数绑定</h3><p class="hint" style="margin-bottom:10px">edge_id → 质量指标</p>' + mapTable(quality, "edge_id", "质量参数") + "</div>";
+    box.innerHTML = head + cardsTable + modifiers;
+  }
+
+  // ── reports ───────────────────────────────────────────────────
+  function renderReports() {
+    var box = $("report-body");
+    if (state.billingDisabled) {
+      box.innerHTML = '<div class="card"><div class="muted">计费模块未启用。</div></div>';
+      return;
+    }
+    var report = state.data.report;
+    if (!report) {
+      box.innerHTML = '<div class="card"><div class="muted">正在读取快照\u2026</div></div>';
+      return;
+    }
+    var dayInput = $("report-day");
+    if (dayInput && !dayInput.value && report.date) dayInput.value = report.date;
+    var stats = '<div class="stats" style="margin-bottom:20px">' +
+      statCard("结算事件", fmtPoints(report.settled_events), "accent", report.date, true) +
+      statCard("消费扣减", fmtPoints(report.total_debits), "", "debits") +
+      statCard("供给入账", fmtPoints(report.total_credits), "", "credits（含 pending）") +
+      statCard("平台费", fmtPoints(report.platform_fees), "", "spread / reserve") +
+      statCard("成熟积分", fmtPoints(report.matured_points), "", "lots " + (report.matured_lots == null ? "\u2014" : report.matured_lots)) +
+      statCard("账目状态", report.balanced ? "平衡" : "不平衡", report.balanced ? "" : "danger", "debits = credits + fees") +
+      "</div>";
+    function rankTable(title, list) {
+      var rows = safeArray(list).length ? safeArray(list).map(function (r) {
+        return "<tr>" +
+          '<td class="mono">' + esc(r.account_id || "\u2014") + "</td>" +
+          '<td class="right">' + esc(fmtPoints(r.points)) + "</td>" +
+          '<td class="right">' + esc(r.events == null ? "\u2014" : r.events) + "</td>" +
+          "</tr>";
+      }).join("") : '<tr><td colspan="3"><div class="empty">暂无数据</div></td></tr>';
+      return '<div class="card"><h3>' + esc(title) + '</h3><div class="table-wrap"><table><thead><tr>' +
+        '<th>账户</th><th class="right">积分</th><th class="right">事件数</th>' +
+        "</tr></thead><tbody>" + rows + "</tbody></table></div></div>";
+    }
+    box.innerHTML = stats +
+      '<div class="grid-2">' + rankTable("头部供给方", report.top_providers) + rankTable("头部消费方", report.top_consumers) + "</div>" +
+      '<p class="hint" style="margin-top:12px">日报时间窗（UTC）：<span class="mono">' + esc(fmtTime(report.start_ts_ms)) + "</span> 至 <span class=\"mono\">" + esc(fmtTime(report.end_ts_ms)) + "</span>；报表由账本条目重算，同一天多次查询结果一致。</p>";
+  }
+
+  function loadReport(day) {
+    var query = day ? "?day=" + encodeURIComponent(day) : "";
+    state.reportDay = day || "";
+    return api(billingPath("reports/daily") + query).then(function (payload) {
+      state.data.report = payload;
+      if ($("report-day") && payload && payload.date) $("report-day").value = payload.date;
+      renderReports();
+      renderOverview();
+    }).catch(function (err) {
+      if (err instanceof AuthError) { onUnauthorized(); return; }
+      toast(err.message || "读取日报失败", "error");
+    });
+  }
+
+  function runReconcile() {
+    var box = $("reconcile-result");
+    box.innerHTML = '<div class="muted" style="margin-top:12px">对账中，正在拉取内核审计快照\u2026</div>';
+    api(billingPath("reconcile")).then(function (payload) {
+      var missing = safeArray(payload.missing);
+      var extra = safeArray(payload.extra);
+      var mismatch = safeArray(payload.bytes_mismatch);
+      var clean = missing.length === 0 && extra.length === 0 && mismatch.length === 0;
+      var html = '<div class="stats" style="margin-top:14px">' +
+        statCard("审计 trace", fmtPoints(payload.expected), "", "内核审计快照", true) +
+        statCard("账本缺失", missing.length, missing.length ? "danger" : "", "audit 有、ledger 无") +
+        statCard("账本多余", extra.length, extra.length ? "warn" : "", "ledger 有、audit 无") +
+        statCard("字节不一致", mismatch.length, mismatch.length ? "danger" : "", "billable_bytes 差异") +
+        "</div>";
+      if (clean) {
+        html += '<div class="banner" style="margin-top:14px"><div><b>对账一致：</b>账本与内核审计快照没有缺失、多余或字节差异。</div></div>';
+      } else {
+        function listBlock(title, rows, fmt) {
+          if (!rows.length) return "";
+          return "<h4>" + esc(title) + '</h4><div class="table-wrap"><table><thead><tr>' + fmt.head + "</tr></thead><tbody>" +
+            rows.slice(0, 100).map(fmt.row).join("") + "</tbody></table></div>";
+        }
+        html += listBlock("缺失 trace", missing, {
+          head: "<th>trace_id</th>",
+          row: function (id) { return '<tr><td class="mono">' + esc(id) + "</td></tr>"; },
+        });
+        html += listBlock("多余 trace", extra, {
+          head: "<th>trace_id</th>",
+          row: function (id) { return '<tr><td class="mono">' + esc(id) + "</td></tr>"; },
+        });
+        html += listBlock("字节不一致", mismatch, {
+          head: "<th>trace_id</th><th class=\"right\">审计字节</th><th class=\"right\">账本字节</th>",
+          row: function (m) {
+            return '<tr><td class="mono">' + esc(m.trace_id) + '</td><td class="right">' + esc(fmtPoints(m.audit_bytes)) +
+              '</td><td class="right">' + esc(fmtPoints(m.ledger_bytes)) + "</td></tr>";
+          },
+        });
+      }
+      box.innerHTML = html;
+      toast(clean ? "对账一致" : "对账发现差异", clean ? "success" : "error");
+    }).catch(function (err) {
+      if (err instanceof AuthError) { onUnauthorized(); return; }
+      box.innerHTML = '<div class="banner danger" style="margin-top:14px"><div>对账失败：' + esc(err.message || "未知错误") + "</div></div>";
+    });
+  }
+
+  // ── shared chrome ─────────────────────────────────────────────
+  function emptyRow(cols, message) {
+    return '<tr><td colspan="' + cols + '"><div class="empty">' + esc(message) + "</div></td></tr>";
+  }
+
+  function renderAll() {
+    renderOverview();
+    renderInvites();
+    renderEdges();
+    renderRisk();
+    renderCompliance();
+    renderRates();
+    renderReports();
+    updateTabBadges();
+  }
+
+  function updateTabBadges() {
+    var invites = state.data.invites || {};
+    var edges = state.data.edges || {};
+    var links = state.data.links || {};
+    var comp = state.data.compEdges || {};
+    setBadge("tb-invites", safeArray(invites.invites).length);
+    setBadge("tb-edges", safeArray(edges.edges).length);
+    setBadge("tb-risk", safeArray(links.links).length);
+    setBadge("tb-compliance", safeArray(comp.edges).length);
+  }
+
+  function setBadge(id, n) {
+    var node = $(id);
+    if (node) node.textContent = n > 0 ? String(n) : "";
+  }
+
+  function updateModeChip() {
+    var chip = $("mode-chip");
+    if (!chip) return;
+    if (state.billingDisabled) {
+      chip.className = "chip danger";
+      chip.textContent = "未启用计费";
+    } else if (state.noAuth) {
+      chip.className = "chip warn";
+      chip.textContent = "无鉴权模式";
+    } else {
+      chip.className = "chip ok";
+      chip.textContent = "已鉴权";
+    }
+  }
+
+  function switchTab(tab) {
+    state.tab = tab;
+    var buttons = document.querySelectorAll("#tabs [data-tab]");
+    for (var i = 0; i < buttons.length; i += 1) {
+      var active = buttons[i].dataset.tab === tab;
+      buttons[i].classList.toggle("active", active);
+      buttons[i].setAttribute("aria-selected", active ? "true" : "false");
+    }
+    var panels = document.querySelectorAll("main .panel");
+    for (var j = 0; j < panels.length; j += 1) {
+      panels[j].classList.toggle("hidden", panels[j].id !== "panel-" + tab);
+    }
+  }
+
+  function applyTheme(theme) {
+    var value = theme === "light" ? "light" : "dark";
+    document.documentElement.dataset.theme = value;
+    var btn = $("btn-theme");
+    if (btn) {
+      var next = value === "light" ? "深色" : "浅色";
+      btn.setAttribute("aria-label", "切换到" + next + "模式");
+      btn.setAttribute("title", "切换到" + next + "模式");
+    }
+    storageSet(localStorage, THEME_KEY, value);
+  }
+
+  // ── gate ──────────────────────────────────────────────────────
+  function showGate(message) {
+    $("app").classList.add("hidden");
+    $("gate").classList.remove("hidden");
+    $("gate-error").textContent = message || "";
+    $("gate-secret").value = "";
+    try { $("gate-secret").focus(); } catch (e) { /* ignore */ }
+  }
+
+  function hideGate() {
+    $("gate").classList.add("hidden");
+    $("app").classList.remove("hidden");
+    $("gate-error").textContent = "";
+  }
+
+  function submitGate() {
+    var value = $("gate-secret").value.trim();
+    if (!value) {
+      $("gate-error").textContent = "请输入 API 密钥";
+      return;
+    }
+    $("gate-error").textContent = "";
+    state.token = value;
+    api(billingPath("risk/policy")).then(function () {
+      state.noAuth = false;
+      state.billingDisabled = false;
+      storageSet(sessionStorage, TOKEN_KEY, value);
+      hideGate();
+      updateModeChip();
+      switchTab(state.tab);
+      return refreshAll();
+    }).catch(function (err) {
+      if (err instanceof AuthError) {
+        state.token = "";
+        storageRemove(sessionStorage, TOKEN_KEY);
+        $("gate-error").textContent = "密钥不正确，请重试";
+        return;
+      }
+      if (err.status === 404) {
+        // Billing module disabled: the shell can still open read-only.
+        state.billingDisabled = true;
+        state.noAuth = false;
+        storageSet(sessionStorage, TOKEN_KEY, value);
+        hideGate();
+        updateModeChip();
+        renderAll();
+        return;
+      }
+      state.token = "";
+      storageRemove(sessionStorage, TOKEN_KEY);
+      $("gate-error").textContent = "连接失败：" + err.message;
+    });
+  }
+
+  // ── mutations ─────────────────────────────────────────────────
+  function runMutation(fn, onSuccess) {
+    return fn().then(function (res) {
+      toast("操作成功", "success");
+      return Promise.resolve(onSuccess ? onSuccess(res) : null).then(function () {
+        return refreshAll().then(function () { return true; });
+      });
+    }).catch(function (err) {
+      if (err instanceof AuthError) { onUnauthorized(); return false; }
+      toast(err.message || "操作失败", "error");
+      return false;
+    });
+  }
+
+  function handleAction(btn) {
+    var action = btn.dataset.action;
+    if (action === "tab") { switchTab(btn.dataset.tab); return Promise.resolve(); }
+    if (action === "copy") { return copyText(btn.dataset.copy || ""); }
+    if (action === "theme") {
+      applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
+      return Promise.resolve();
+    }
+    if (action === "refresh") { return refreshAll(); }
+    if (action === "change-key") {
+      state.token = "";
+      storageRemove(sessionStorage, TOKEN_KEY);
+      showGate(state.billingDisabled ? "计费模块未启用；也可输入密钥切换其他角色。" : "");
+      return Promise.resolve();
+    }
+    if (action === "invite-toggle") { toggleInviteForm(); return Promise.resolve(); }
+    if (action === "invite-cancel") { toggleInviteForm(false); return Promise.resolve(); }
+    if (action === "invite-new") { state.inviteResult = null; renderInvites(); return Promise.resolve(); }
+    if (action === "invite-revoke") {
+      var hash = btn.dataset.hash || "";
+      return formDialog({
+        title: "撤销邀请码？",
+        danger: true,
+        body: "撤销摘要 " + shortId(hash) + " 的邀请码后，该邀请立即失效且不可恢复；已加入的边缘不会被自动解绑。",
+        okLabel: "撤销邀请码",
+        fields: [{ name: "reason", label: "撤销原因", required: true, placeholder: "必填，写入审计日志" }],
+      }).then(function (values) {
+        if (!values) return false;
+        return runMutation(function () {
+          return api(billingPath("invites/" + encodeURIComponent(hash) + "/revoke"), {
+            method: "POST",
+            body: { reason: values.reason },
+          });
+        });
+      });
+    }
+    if (action === "edge-bind") { bindOwner(btn.dataset.id || ""); return Promise.resolve(); }
+    if (action === "edge-revoke") { revokeOwner(btn.dataset.id || ""); return Promise.resolve(); }
+    if (action === "edge-history") { showEdgeHistory(btn.dataset.id || ""); return Promise.resolve(); }
+    if (action === "risk-unlink") {
+      unlinkIdentity(btn.dataset.subject || "", btn.dataset.kind || "", btn.dataset.value || "");
+      return Promise.resolve();
+    }
+    if (action === "comp-detail") { showComplianceDetail(btn.dataset.id || ""); return Promise.resolve(); }
+    if (action === "comp-review") { reviewCompliance(btn.dataset.id || ""); return Promise.resolve(); }
+    if (action === "comp-terms-accept") { acceptTerms(btn.dataset.id || ""); return Promise.resolve(); }
+    if (action === "comp-terms-revoke") { revokeTerms(btn.dataset.id || ""); return Promise.resolve(); }
+    if (action === "report-load") {
+      var day = ($("report-day").value || "").trim();
+      return loadReport(day);
+    }
+    if (action === "report-default") {
+      if ($("report-day")) $("report-day").value = "";
+      return loadReport("");
+    }
+    if (action === "reconcile") { runReconcile(); return Promise.resolve(); }
+    return Promise.resolve();
+  }
+
+  // ── bootstrap ─────────────────────────────────────────────────
+  function bootstrap() {
+    var savedTheme = storageGet(localStorage, THEME_KEY);
+    if (savedTheme !== "light" && savedTheme !== "dark") {
+      savedTheme = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    }
+    applyTheme(savedTheme);
+
+    document.addEventListener("click", function (e) {
+      var target = e.target;
+      var btn = target && target.closest ? target.closest("[data-action]") : null;
+      if (!btn) return;
+      Promise.resolve(handleAction(btn)).catch(function (err) {
+        if (err instanceof AuthError) onUnauthorized();
+        else toast(err.message || "操作失败", "error");
+      });
+    });
+
+    document.addEventListener("input", function (e) {
+      var t = e.target;
+      if (!t) return;
+      if (t.id === "invite-search") { renderInvites(); return; }
+      if (t.id === "edge-search") { renderEdges(); return; }
+      if (t.id === "risk-search") { renderRisk(); return; }
+      if (t.id === "comp-search") { renderCompliance(); return; }
+    });
+
+    document.addEventListener("change", function (e) {
+      if (e.target && e.target.id === "auto-refresh") {
+        state.auto = !!e.target.checked;
+        if (state.auto) refreshAll();
+      }
+    });
+
+    document.addEventListener("submit", function (e) {
+      var form = e.target;
+      if (!form) return;
+      if (form.id === "gate-form") { e.preventDefault(); submitGate(); return; }
+      if (form.id === "invite-form") { e.preventDefault(); submitInvite(); return; }
+      if (form.id === "account-form") { e.preventDefault(); loadAccount(); return; }
+      if (form.id === "adjust-form") { e.preventDefault(); submitAdjust(); return; }
+      if (form.id === "risk-form") { e.preventDefault(); submitRiskLink(); return; }
+    });
+
+    setInterval(function () {
+      if (state.auto && !document.hidden) refreshAll();
+    }, POLL_MS);
+
+    state.token = storageGet(sessionStorage, TOKEN_KEY);
+    renderAccount();
+    if (state.token) {
+      hideGate();
+      updateModeChip();
+      refreshAll();
+      return;
+    }
+    // Probe without credentials: 401 means a token is required, 404 means the
+    // billing module is disabled, 200 means no-auth mode is active.
+    api(billingPath("risk/policy")).then(function () {
+      state.noAuth = true;
+      hideGate();
+      updateModeChip();
+      return refreshAll();
+    }).catch(function (err) {
+      if (err instanceof AuthError) {
+        showGate("");
+      } else if (err.status === 404) {
+        state.billingDisabled = true;
+        hideGate();
+        updateModeChip();
+        renderAll();
+      } else {
+        hideGate();
+        updateModeChip();
+        refreshAll();
+      }
+    });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bootstrap);
+  } else {
+    bootstrap();
+  }
+})();
+</script>
+</body>
+</html>
