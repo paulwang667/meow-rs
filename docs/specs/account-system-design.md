@@ -1,6 +1,6 @@
 # Spec: 统一账号体系设计（设备凭证 + 一键配对码）
 
-Status: Accepted — 阶段 A 已实施（2026-12-24）；阶段 B–D 待实施
+Status: Accepted — 阶段 A、B 已实施（2026-12-24）；阶段 C–D 待实施
 Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号，以 `dev-` 设备凭证与一次性 `pair-` 配对码完成跨机/换机登录，**普通用户不使用 OTP、邮箱验证码、密码或注册流程**；把现有 `wlt-` 只读钱包令牌降级为遗留设备凭证，兼容旧 `~/.meow/edge.json`，并为 `/portal` 解冻与跨机查账、申诉提供身份基座。
 依赖：`docs/specs/edge-onboarding-plan.md`（P3「一个账号、一个钱包、双重身份」模型）、`docs/runbooks/billing.md`（贡献者门户冻结决策）、`platform-site/terms.html`（条款与隐私口径）。
 
@@ -172,7 +172,7 @@ Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号
 
 ## 7. 前端解冻与体验
 
-按 2026-12-24 冻结决策，**账号体系落地后重启 `/portal`，并收窄为 GUI 缺失的能力**：
+按 2026-12-24 冻结决策，阶段 A 落地后**已重启 `/portal`，并收窄为 GUI 缺失的能力**：
 
 | 分区 | 内容 | 与 GUI 的关系 |
 |---|---|---|
@@ -192,7 +192,7 @@ Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号
 | 阶段 | 范围 | 验收标准 |
 |---|---|---|
 | **A. 账号后端基座** ✅ 已实施 | `AccountStore`、`ControllerAccountStore`、`join` 自动建账号与 `dev-`、`pair-` 一次性配对码、`acc-`/`rfr-` 会话、`claim`、`dev-`/`acc-` 钱包鉴权扩展、可选联系方式与申诉、注销、单测/API 集成/e2e 持久化与损坏 fail-closed | 既有 `wlt-` 全部测试原样通过；运营 RBAC 令牌仍 401；join→`dev-` 签发 `pair-`→换 `acc-`→认领旧 `wlt-`→读 `wallet/summary|edges|entries`→`dev-` 只能撤销本设备→`acc-` 可撤销多设备；配对码一次性/过期/上限 401/409；账号状态重启保持、损坏启动 fail-closed |
-| **B. 门户解冻** | `/portal` 改为配对码接入 + 收窄为 §7 的互补分区 + 申诉表单 + `portal_ui_test.cjs` 更新 | 移除重复概览卡与撤销授权入口；配对/刷新/401/条款重确认流程通过；mock + 无头浏览器实测无横向溢出与 JS 异常；`docs/runbooks/billing.md` 解除冻结状态 |
+| **B. 门户解冻** ✅ 已实施 | `/portal` 改为配对码接入（兼容 `dev-`/`wlt-` 换发配对码） + 收窄为 §7 的 6 个互补分区 + 申诉表单 + `portal_ui_test.cjs` 更新 + `refresh`/`logout` 同源 `Origin` 校验 | 移除重复概览卡与撤销授权入口；配对/刷新/401/条款重确认流程通过；mock + 无头浏览器实测 6 分区 390px 无横向溢出与 JS 异常；`docs/runbooks/billing.md` 解除冻结状态 |
 | **C. 客户端与运营打通** | `edge.json` `device_token`、GUI 配对码入口、`NewInvite.account_id`、`/console` 账号与申诉分区 | 旧 `edge.json` 加载无回归；新 edge 入网直接拿到 `dev-`；运营能审核申诉并吊销设备凭证，全部有审计 |
 | **D. 消费侧与自助化** | 按 `subject_id` 的统一钱包视图、消费凭证绑定与自助签发、条款升级重确认 | 同一账号的贡献与消费流水统一呈现；自交易不计分回归测试通过；无需运营介入即可完成换机/找回 |
 

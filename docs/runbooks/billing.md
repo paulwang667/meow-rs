@@ -140,17 +140,18 @@ spool 文件为追加日志（JSONL，目录 0700、文件 0600）：每条 fina
 
 ### 贡献者门户（`/portal`）
 
-> **状态（2026-12-24 决策）：已冻结，不再追加功能。** 首版与桌面 GUI 的数据重叠度较高（汇总指标、设备信息、撤销授权在两端都有），且门户依赖的 `wlt-` 令牌只存在本机 `~/.meow/edge.json`，换机/重装后拿不到令牌，无法承担跨机查账。等账号体系（入网自动建账号 + 设备凭证 + 一键配对码，普通用户不使用 OTP）落地后再一并重启：届时门户收窄为 GUI 看不到的能力（跨机配对、积分流水明细、合规资格与原因、同 owner 多设备列表），并去掉与 GUI 重复的概览指标与撤销入口。在此之前只做缺陷修复，不新增区块或接口。统一账号体系方案见 `docs/specs/account-system-design.md`；阶段 A 后端基座已实施，门户解冻属阶段 B。
+> **状态（2026-12-24 阶段 B 解冻）：已重启并收窄。** 首版因与桌面 GUI 数据重叠、且 `wlt-` 令牌只存在本机 `~/.meow/edge.json` 无法跨机查账而冻结；阶段 A 账号体系落地后，门户改为**配对码接入**，并移除重复的概览指标卡与「撤销 edge 授权」入口，只保留 GUI 看不到的互补能力（积分流水明细、合规资格与原因、同 owner 多设备列表）与账号/申诉自助。统一账号体系方案见 `docs/specs/account-system-design.md`。
 
-`meow-controller` 同样内置单文件静态页（`crates/meow-controller/static/portal.html`，`src/portal.rs` 打包并在 `/portal`、`/portal/` 提供），面向边缘贡献者本人；外壳不携带数据、不鉴权。用户输入加入时下发的只读钱包令牌（`wlt-…`，见阶段 2 GUI 说明）后，令牌仅存 `sessionStorage`，经 `Authorization: Bearer` 调用 **wallet 作用域**接口，不接受运营 RBAC 令牌，也不展示运营数据：
+`meow-controller` 内置单文件静态页（`crates/meow-controller/static/portal.html`，`src/portal.rs` 打包并在 `/portal`、`/portal/` 提供），面向边缘贡献者本人；外壳不携带数据、不鉴权。用户粘贴已授权设备生成的一次性 `pair-` 配对码（或兼容遗留 `dev-` / `wlt-` 设备凭证，先自动换发配对码再配对）进入门户；`acc-` 访问令牌仅存 `sessionStorage`，经 `Authorization: Bearer` 调用用户作用域接口，`rfr-` 刷新令牌仅存 `HttpOnly; Secure; SameSite=Strict` Cookie，不接受运营 RBAC 令牌，也不展示运营数据：
 
-- **wallet 作用域接口**（挂在无 RBAC 中间件的 `billing_join_router`，阶段 A 起可按前缀接受 `wlt-` / `dev-` / `acc-`；`wlt-` 对应邀请被撤销即 401，`dev-` 仅能撤销本设备 `edge_id`，运营 RBAC 令牌仍 401）：
-  - 既有 `GET /api/v1/billing/wallet/summary`、`POST /api/v1/billing/wallet/revoke`；
-  - 新增只读 `GET /api/v1/billing/wallet/edges`：只列令牌 owner 名下的边缘（`active`、协议版本、接入/撤销时间）与脱敏后的合规资格（状态、原因、网络类型、ASN、`/24` 或 `/64` 网段）；不返回 `accepted_by`、`revoked_by`、`revoke_reason`、人工覆盖等运营字段；
-  - 新增只读 `GET /api/v1/billing/wallet/entries?limit=`（默认 50、上限 200）：按时间倒序返回 `provider:<owner>` 账户的流水视图（`seq/ts_ms/kind/amount/state/edge_id/billable_bytes/reason/mature_ts_ms`），不含 `trace_id`、`credential_hash`、`rate_id`。
-- **页面分区**：概览（可用/冻结中/待成熟/累计贡献/今日贡献/流水条数 + 身份与账户 + 积分说明）、我的设备（状态、合规资格及原因、脱敏出口网段、网络、接入时间；「复制 ID」与「撤销授权」二次确认，原因选填）、积分流水（条数切换 50/100/200，类型与状态中文标签）。
-- **交互**：`wlt-` 前缀本地校验（可在客户端加入完成页找到令牌）；401 清空令牌回登录页；无令牌时用公开 `GET /api/v1/billing/join/terms` 探测，404 表示计费模块未启用并在登录页提示；自动刷新每 15 秒一次。
-- **测试**：`crates/meow-controller/tests/portal_ui_test.cjs`（脚本语法、三分区、令牌只走 Bearer + `sessionStorage`、无外链/内联事件、只出现 wallet 接口路径）；`portal::tests::portal_shell_is_served_unauthenticated`；`meow-billing` 的 `wallet_edges_and_entries_are_owner_scoped_and_redacted` 覆盖无令牌/运营令牌 401、owner 过滤、出口脱敏、运营字段不泄露、limit 夹取及自撤销后的状态。
+- **wallet 作用域接口**（挂在无 RBAC 中间件的 `billing_join_router`，按前缀接受 `wlt-` / `dev-` / `acc-`；`wlt-` 对应邀请被撤销即 401，`dev-` 的 `revoke` 仅能撤销本设备 `edge_id`，运营 RBAC 令牌仍 401）：
+  - 既有 `GET /api/v1/billing/wallet/summary`、`POST /api/v1/billing/wallet/revoke`（门户不再调用 `revoke`，撤销授权留在桌面 GUI）；
+  - 只读 `GET /api/v1/billing/wallet/edges`：只列令牌 owner 名下的边缘（`active`、协议版本、接入/撤销时间）与脱敏后的合规资格（状态、原因、网络类型、ASN、`/24` 或 `/64` 网段）；不返回 `accepted_by`、`revoked_by`、`revoke_reason`、人工覆盖等运营字段；
+  - 只读 `GET /api/v1/billing/wallet/entries?limit=`（默认 50、上限 200）：按时间倒序返回 `provider:<owner>` 账户的流水视图（`seq/ts_ms/kind/amount/state/edge_id/billable_bytes/reason/mature_ts_ms`），不含 `trace_id`、`credential_hash`、`rate_id`。
+- **账号作用域接口**（`/api/v1/account/*`，见阶段 A 小节）：门户使用 `pair`、`pairing-codes`、`refresh`、`logout`、`terms`、`terms/accept`、`me`、`contacts`、`devices`、`appeals`、`claim`、`close`；`refresh` 与 `logout` 校验 `Origin` 同源，条款升级时 `me.must_accept_terms` 触发全页重确认横幅，写操作被 403 `terms_required` 拦截。
+- **页面分区（6 个，无概览指标卡）**：跨机配对（签发一次性配对码 / 粘贴配对码切换账号）、积分流水（条数切换 50/100/200，类型与状态中文标签）、合规资格（合格/不合格原因、脱敏出口网段、网络类型）、我的设备（同 owner 多设备列表与脱敏状态，仅「复制 ID」）、账号与安全（账号标识、条款版本、可选联系方式线索、设备凭证解绑、认领存量 owner、退出配对、注销账号）、申诉与帮助（提交/查看工单）。
+- **交互**：不出现验证码/密码输入框；401 清空会话回配对页；无会话时用公开 `GET /api/v1/account/terms` 探测，404 表示计费与账号模块未启用并在登录页提示；访问令牌临近过期前主动刷新，自动刷新每 15 秒一次；tab 支持方向键导航，弹窗具焦点陷阱。
+- **测试**：`crates/meow-controller/tests/portal_ui_test.cjs`（脚本语法、六分区、无密码/OTP 输入、令牌只走 Bearer + `sessionStorage`、配对/刷新/条款流程、无外链/内联事件、只出现用户作用域接口与键盘无障碍）；`portal::tests::portal_shell_is_served_unauthenticated`；`meow-billing` 的 `wallet_edges_and_entries_are_owner_scoped_and_redacted`、`account_api.rs` 的 `refresh_rejects_cross_origin_cookie_requests` 与 `same_origin_accepts_same_host_and_rejects_cross_origin`。
 
 ### 统一账号体系后端（阶段 A，已实施）
 
