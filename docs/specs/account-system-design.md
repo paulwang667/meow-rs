@@ -87,7 +87,7 @@ Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号
 
 1. 已授权设备（持 `dev-`、旧 `wlt-` 或 `acc-`）调用 `POST /api/v1/account/pairing-codes`，服务端生成 `pair-<36 hex>`，10 min 有效、一次性、同账号最多 5 个活跃；只存 SHA-256，明文只返回一次。
 2. 新设备或浏览器输入配对码，调用 `POST /api/v1/account/pair`，换取 `acc-` 访问令牌 + `HttpOnly` 刷新 Cookie；配对码立即消费（复用/过期/注销后一律 401 `invalid_pairing_code`，不区分原因）。
-3. 15 min 访问令牌过期后由 `POST /api/v1/account/refresh` 轮换续期；`POST /api/v1/account/logout` 撤销当前会话并清 Cookie；`/api/v1/account/close` 撤销所有会话、设备凭证与配对码并清除联系方式。
+3. 15 min 访问令牌过期后由 `POST /api/v1/account/refresh` 轮换续期；`POST /api/v1/account/logout` 撤销当前会话并清 Cookie；`GET /api/v1/account/sessions` 查看本账号的全部登录会话（标记当前会话、不返回令牌摘要），`DELETE /api/v1/account/sessions/{session_id}` 单点吊销任意一条会话——吊销后其 `acc-` 访问令牌立即失效（不再等到 15 min 到期）、`rfr-` 无法刷新，吊销当前会话时同时清除刷新 Cookie，不影响其他会话与设备凭证；`/api/v1/account/close` 撤销所有会话、设备凭证与配对码并清除联系方式。
 4. 条款：join 自动建账号时记录当前平台用户协议/隐私政策版本；若条款升级，`GET /api/v1/account/me` 返回 `must_accept_terms: true`，写操作（除注销/退出）被 `403 terms_required` 拦截，直至调用 `POST /api/v1/account/terms/accept`。**这与边缘协议 `residential-edge-v1` 及 `EdgeAuthenticityStore.policy().terms_version` 是不同维度，互不覆盖。**
 
 ### 4.3 存量贡献者认领（claim）
@@ -160,6 +160,8 @@ Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号
 | `DELETE` | `/api/v1/account/contacts/{contact_id}` | 解绑联系方式（可删至空，非登录因子） | 已实现 |
 | `GET` | `/api/v1/account/devices` | 设备凭证列表（不含令牌摘要明文） | 已实现 |
 | `DELETE` | `/api/v1/account/devices/{device_id}` | 撤销设备凭证 | 已实现 |
+| `GET` | `/api/v1/account/sessions` | 登录会话列表（含 `current` 标记，不含令牌摘要） | 已实现 |
+| `DELETE` | `/api/v1/account/sessions/{session_id}` | 单点吊销登录会话；吊销当前会话时清 Cookie，写 `billing.account.session.revoke` 审计 | 已实现 |
 | `GET` / `POST` | `/api/v1/account/appeals` | 申诉工单列表 / 提交（资格、积分、找回） | 已实现 |
 | `POST` | `/api/v1/account/close` | 申请注销 | 已实现 |
 
@@ -187,7 +189,7 @@ Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号
 | 积分流水 | 按 `subject_id` 聚合贡献与消费两个账本的余额与 50/100/200 条合并明细（带贡献/消费侧标签），类型与状态中文标签 | GUI 只有汇总数字，无明细 |
 | 合规资格与原因 | 每台设备的合格/不合格原因、脱敏出口网段、网络类型 | GUI 无此视图 |
 | 我的设备 | 同 owner 多设备列表、脱敏状态、设备凭证撤销 | **去掉重复的概览指标卡与「撤销 edge 授权」入口**；撤销授权留在 GUI 或账号设备解绑 |
-| 账号与安全 | 联系方式提示线索、条款版本、登录会话、设备凭证、签发配对码、消费凭证自助签发/绑定 | 新增，支撑找回与统一消费视图 |
+| 账号与安全 | 联系方式提示线索、条款版本、登录会话列表与单点吊销、设备凭证、签发配对码、消费凭证自助签发/绑定 | 新增，支撑找回与统一消费视图 |
 | 申诉与帮助 | 提交/查看申诉工单 | 新增 |
 
 - `/portal` 令牌策略：`acc-` 存 `sessionStorage` 走 `Authorization: Bearer`，`rfr-` 存 `HttpOnly; Secure; SameSite=Strict` Cookie，刷新时校验 `Origin`。
