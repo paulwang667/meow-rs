@@ -125,10 +125,20 @@ Two kinds of streams on the edge↔gateway connection:
    - Gateway writes an OPEN header first:
      `ver(1) | addr_type(1) | addr(v) | port(2) | trace_id(16) | flags(1)`
    - Edge replies on the same stream's reverse direction with
-     `code(1) | msg_len(2) | msg` (0 = ok).
-   - Then raw bytes flow both ways; `finish()` propagates TCP half-close;
-     stream reset = error, not EOF.
+     `code(1) | msg_len(2) | msg` (`0` ok, `1` ACL denied, `2` dial failed,
+     `3` bad request, `4` busy — the edge stream admission is full).
+   - Then raw bytes flow both ways; `finish()` propagates TCP half-close in each
+     direction independently; stream reset = error, not EOF.
    - Gateway applies backpressure by not reading until credit is available.
+   - Transport/stream limits: both endpoints use the shared QUIC transport
+     config (default 256 concurrent bidi streams, 32 uni control streams,
+     32 MiB aggregate receive window). The edge keeps a per-connection semaphore
+     of the configurable cap (`max_streams` / `MEOW_EDGE_MAX_STREAMS`,
+     1..=8192, default 256) and advertises 16 extra stream credits at the QUIC
+     layer, so an overflow stream opens, gets `REPLY_BUSY` immediately without
+     parsing the OPEN, and releases its credit. OPEN read (5s), DNS resolve (5s,
+     async with resolved-IP ACL recheck) and TCP connect (10s) are bounded;
+     timeouts refuse the stream and release its admission permit.
 
 Admission: gateway checks the edge's EndpointId against a registry and a token
 (sha256 stored, constant-time compare, revocable). Ignore any HELLO from an
@@ -232,9 +242,11 @@ needs a dialer, not a rule engine):
 1. Load/generate a SecretKey; persist it → stable EndpointId.
 2. `Endpoint::bind(presets::N0)` with our relay config; `connect(gateway_id, ALPN)`.
 3. Open the control stream, `HELLO`, keep `PING`/`STATS` running.
-4. For each accepted data stream: read OPEN → validate target against local ACL →
-   `TcpStream::connect` → bidirectional copy with half-close propagation →
-   close stream.
+4. For each accepted data stream: acquire a per-connection admission permit
+   (overflow → `REPLY_BUSY`), read OPEN → validate target against local ACL →
+   resolve asynchronously → `TcpStream::connect` → bidirectional copy with
+   independent half-close propagation → release the permit on any exit path.
+   OPEN read, DNS and connect are bounded by timeouts.
 5. Reconnect with exponential backoff (1s→30s); reset after a stable period.
 
 Local ACL is mandatory: refuse loopback, private ranges, link-local, cloud
@@ -249,7 +261,9 @@ SSRF boundary — a residential node must never be used to reach its own LAN.
 - REST snapshots: `/api/iroh/edges` exposes the live edge registry (gateway
   id, admission mode, egress IP, connection age); `/api/iroh/sticky` exposes
   each live pool's sticky bindings and remaining TTL. Both are read-only and
-  inherit the controller's Bearer policy.
+  inherit the controller's Bearer policy. The edge's local `edge-status.json`
+  also reports `active_streams`, `max_streams` and `busy_rejects` for GUI and
+  troubleshooting views.
 - Alerts: edge offline, exit IP changed (residential IPs can rotate), duplicate
   exit spike, relay-fallback ratio high, sticky-binding failures.
 - Metering by credential (bytes in/out) — the basis for quotas/billing if needed.

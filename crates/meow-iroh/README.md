@@ -12,9 +12,9 @@ IP.
 ## What is implemented
 
 - `wire` — `meow-edge/1` frames: OPEN (domain/IPv4/IPv6 + port + trace) and
-  REPLY (ok/refused) for data streams; a HELLO control frame on a unidirectional
-  stream for edge identity + observed egress IP. All with read/write helpers and
-  unit tests.
+  REPLY (ok / ACL denied / dial failed / bad request / busy) for data streams;
+  a HELLO control frame on a unidirectional stream for edge identity + observed
+  egress IP. All with read/write helpers and unit tests.
 - `acl` — mandatory edge-side SSRF boundary (loopback, private, link-local,
   CGNAT, cloud metadata, abuse ports). Production default is `StrictAcl`.
 - `conn` — `IrohStreamConn`: iroh 1.7's owned `SendStream`/`RecvStream` adapted
@@ -32,7 +32,16 @@ IP.
 - `adapter` — `IrohAdapter`: the `type: iroh` outbound. UDP unsupported in v1.
 - `edge` — the lightweight agent: persisted secret key (stable EndpointId),
   dials the gateway, sends HELLO with its egress IP, serves data streams,
-  reconnects with exponential backoff.
+  reconnects with exponential backoff. Each connection admits at most
+  `max_streams` concurrent data streams (default 256): overflow streams get
+  `REPLY_BUSY` immediately, and OPEN read / DNS resolve / TCP connect each have
+  a timeout so a stuck request cannot pin a permit.
+- `transport` — shared QUIC transport config for both endpoints: 256
+  bidirectional streams by default (vs iroh's 100), 32 unidirectional control
+  streams, and an explicit 32 MiB aggregate receive window per connection. The
+  edge advertises `EDGE_STREAM_HEADROOM` (16) extra stream credits above its
+  admission cap so overflow requests reach the admission gate and receive a
+  fast `REPLY_BUSY` rather than stalling in the gateway's `open_bi`.
 - `egress` — injectable egress probe. Default is a dependency-light plain-HTTP
   GET to a text echo service (`http://api.ipify.org`); no TLS client or new
   dependency. Tests inject a static value.
@@ -304,6 +313,39 @@ reports the gateway's configured `relay_urls` (empty = n0 default). Note that
 this wires the **client-side** configuration entry; running an authenticated
 relay server and its WebSocket front remains a deployment task.
 
+## Stream admission and timeouts (P1)
+
+One edge↔gateway connection carries every tunneled connection of that edge.
+The default iroh transport allowed only 100 concurrent bidirectional streams;
+both endpoints now build their QUIC transport with the shared
+`transport::transport_config` helper (256 bidi streams, 32 uni control
+streams, 32 MiB total receive window). The edge uses
+`transport::edge_transport_config(max_streams)`, which advertises
+`max_streams + 16` stream credits so an overflow stream can still be opened
+and immediately refused with `REPLY_BUSY`.
+
+- **Edge admission**: each connection admits up to `max_streams` active data
+  streams. An overflow stream is refused immediately with `REPLY_BUSY` (code 4,
+  `wire::REPLY_BUSY`) instead of hanging waiting for a stream credit. Permits
+  are RAII and released on normal close, refusal, timeout, cancellation or
+  write error.
+- **Timeouts**: reading OPEN (5s), DNS resolution (5s, async
+  `tokio::net::lookup_host` with the resolved-IP ACL check preserved) and the
+  outbound TCP connect (10s). A timed-out stream replies with a refusal and
+  releases its permit.
+- **Configuration**:
+
+  | Variable / field | Purpose |
+  |---|---|
+  | `MEOW_EDGE_MAX_STREAMS` | edge stream admission cap and transport stream limit (default `256`, allowed `1..=8192`) |
+  | `edge.json` `max_streams` | optional per-edge cap; older configs without it default to `256` |
+  | `MEOW_IROH_MAX_STREAMS` | gateway endpoint transport stream limit (default `256`) |
+
+- **Status**: `edge-status.json` now also reports `active_streams`,
+  `max_streams` and `busy_rejects`; older status files missing these fields
+  deserialize with zero defaults. Covered by `tests/e2e_admission.rs` (130
+  concurrent streams, BUSY refusal and recovery, OPEN timeout permit release).
+
 ## Remote billing (P2-1)
 
 Gateways deployed apart from the controller settle through the controller's
@@ -427,6 +469,9 @@ cargo test -p meow-iroh
 - `tests/e2e_pool_phase3.rs` — Phase 3: transparent retry, per-edge circuit
   breaker, and strict sticky fail-closed under injected failures.
 - `tests/e2e_token_auth.rs` — SEC-01: valid/bad/legacy token admission.
+- `tests/e2e_admission.rs` — P1: 130 concurrent streams ride one edge
+  connection, overflow returns `REPLY_BUSY` and recovers after a stream closes,
+  and an OPEN read timeout releases the admission permit.
 - `tests/e2e_observability.rs` — OBS-01/02: a real pool dial writes an audit
   event and increments the per-credential byte/request meters.
 - `tests/e2e_realnode_readiness.rs` — UP-01/04: offline models of the real-node
