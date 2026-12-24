@@ -12,19 +12,19 @@ use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt;
 use meow_billing::api::{
-    account_router, billing_join_router, billing_router, BillingApiState, BillingAudit,
-    BillingAuditRecord, BillingAuth, BillingEdgeAuthenticity, BillingEdgeOwnership,
-    BillingPricingControl, BillingPrincipal, BillingRiskControl, BillingRole, EdgeOwnerError,
-    EdgeOwnershipChange, EdgeOwnershipView, PricingControlError, RiskControlError,
-    StaticAuditSource,
+    account_router, billing_ingest_router, billing_join_router, billing_router, BillingApiState,
+    BillingAudit, BillingAuditRecord, BillingAuth, BillingEdgeAuthenticity, BillingEdgeOwnership,
+    BillingIngestAuth, BillingIngestState, BillingPricingControl, BillingPrincipal,
+    BillingRiskControl, BillingRole, EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView,
+    PricingControlError, RiskControlError, StaticAuditSource,
 };
 use meow_billing::{
-    hash_contact, hash_invite_code, AccountState, AccountStore, AuthenticityError,
-    AuthenticityPolicy, DeviceCredential, EdgeAuthenticityStore, EdgeEligibilityView,
-    EligibilityEvent, EligibilityStatus, IdentityGraph, IdentityLink, Invite, InviteBootstrap,
-    InviteStore, MemoryAccountStore, MemoryInviteStore, MemoryLedger, NetworkDirectory,
-    NewRateCard, PairingCode, PricingSnapshot, ProviderQuality, RateCard, RateTable, RiskPolicy,
-    CURRENT_PLATFORM_TERMS_VERSION,
+    default_reserve_points, hash_contact, hash_invite_code, AccountState, AccountStore,
+    AuthenticityError, AuthenticityPolicy, BillingEvent, DeviceCredential, EdgeAuthenticityStore,
+    EdgeEligibilityView, EligibilityEvent, EligibilityStatus, EntryKind, IdentityGraph,
+    IdentityLink, Invite, InviteBootstrap, InviteStore, Ledger, MemoryAccountStore,
+    MemoryInviteStore, MemoryLedger, NetworkDirectory, NewRateCard, PairingCode, PricingSnapshot,
+    ProviderQuality, RateCard, RateTable, RiskPolicy, CURRENT_PLATFORM_TERMS_VERSION,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -139,9 +139,17 @@ impl BillingEdgeOwnership for TestOwnership {
     }
 }
 
+struct TestIngestAuth;
+
+impl BillingIngestAuth for TestIngestAuth {
+    fn authenticate(&self, token: &str) -> bool {
+        token == "ingest-token"
+    }
+}
+
 #[derive(Default)]
 struct TestRiskControl {
-    graph: IdentityGraph,
+    graph: Arc<IdentityGraph>,
 }
 
 impl BillingRiskControl for TestRiskControl {
@@ -358,6 +366,8 @@ struct Fixture {
     invites: Arc<MemoryInviteStore>,
     ownership: Arc<TestOwnership>,
     audit: Arc<TestAudit>,
+    ledger: Arc<Ledger>,
+    risk: Arc<TestRiskControl>,
 }
 
 fn fixture() -> Fixture {
@@ -366,35 +376,52 @@ fn fixture() -> Fixture {
     let ownership = Arc::new(TestOwnership::default());
     let audit = Arc::new(TestAudit::default());
     let authenticity = Arc::new(TestAuthenticity::new());
+    // Share one identity graph between the risk bridge and the ledger so
+    // self-service credential bindings actually drive `same_subject` checks.
+    let identity_graph = Arc::new(IdentityGraph::new());
+    let risk = Arc::new(TestRiskControl {
+        graph: Arc::clone(&identity_graph),
+    });
+    let ledger = Arc::new(
+        Ledger::with_store_and_risk_and_rates(
+            Box::new(MemoryLedger::default()),
+            RiskPolicy::default(),
+            identity_graph,
+            Arc::new(RateTable::new()),
+        )
+        .unwrap(),
+    );
     let state = BillingApiState {
-        ledger: Arc::new(
-            meow_billing::Ledger::with_store_and_risk_and_rates(
-                Box::new(MemoryLedger::default()),
-                RiskPolicy::default(),
-                Arc::new(IdentityGraph::new()),
-                Arc::new(RateTable::new()),
-            )
-            .unwrap(),
-        ),
+        ledger: Arc::clone(&ledger),
         auth: Arc::new(TestAuth),
         audit: Arc::clone(&audit) as Arc<dyn BillingAudit>,
         audit_source: Arc::new(StaticAuditSource::default()),
         ownership: Arc::clone(&ownership) as Arc<dyn BillingEdgeOwnership>,
-        risk: Arc::new(TestRiskControl::default()) as Arc<dyn BillingRiskControl>,
+        risk: Arc::clone(&risk) as Arc<dyn BillingRiskControl>,
         pricing: Arc::new(TestPricing) as Arc<dyn BillingPricingControl>,
         authenticity: Arc::clone(&authenticity) as Arc<dyn BillingEdgeAuthenticity>,
         invites: Arc::clone(&invites) as Arc<dyn InviteStore>,
         accounts: Arc::clone(&accounts) as Arc<dyn AccountStore>,
         account_secret: SECRET,
     };
+    let ingest_state = BillingIngestState {
+        ledger: Arc::clone(&ledger),
+        auth: Arc::new(TestIngestAuth),
+        ownership: Arc::clone(&ownership) as Arc<dyn BillingEdgeOwnership>,
+        authenticity: Arc::clone(&authenticity) as Arc<dyn BillingEdgeAuthenticity>,
+        audit: Arc::clone(&audit) as Arc<dyn BillingAudit>,
+    };
     Fixture {
         router: billing_router(state.clone())
             .merge(billing_join_router(state.clone()))
-            .merge(account_router(state)),
+            .merge(account_router(state))
+            .merge(billing_ingest_router(ingest_state)),
         accounts,
         invites,
         ownership,
         audit,
+        ledger,
+        risk,
     }
 }
 
@@ -1314,4 +1341,351 @@ async fn operator_reviews_accounts_devices_and_appeals_with_audit() {
         .iter()
         .any(|r| r.action == "billing.account.device.revoke" && r.target == device_id));
     assert!(!format!("{:?}", *audit).contains("review@example.com"));
+}
+
+async fn settle_ingest(
+    f: &Fixture,
+    trace_id: &str,
+    credential_hash: &str,
+    edge_id: &str,
+    start_ts_ms: u64,
+    billable_bytes: u64,
+) {
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/ingest/reserve",
+        Some("ingest-token"),
+        None,
+        Some(json!({
+            "trace_id": trace_id,
+            "credential_hash": credential_hash,
+            "hold": default_reserve_points(),
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reserve failed: {body}");
+    let event = BillingEvent {
+        trace_id: trace_id.into(),
+        start_ts_ms,
+        end_ts_ms: start_ts_ms + 1,
+        credential_hash: credential_hash.into(),
+        edge_id: edge_id.into(),
+        outcome: "established".into(),
+        bytes_out: billable_bytes / 2,
+        bytes_in: billable_bytes / 2,
+        billable_bytes,
+    };
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/ingest/finalize",
+        Some("ingest-token"),
+        None,
+        Some(serde_json::to_value(event).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "finalize failed: {body}");
+}
+
+#[tokio::test]
+async fn unified_wallet_and_consumer_credential_self_issue() {
+    let f = fixture();
+    let joined = join_fresh(&f, EDGE1, "owner-u1").await;
+    let dev = joined["device_token"].as_str().unwrap().to_owned();
+    let code = mint_pair_code(&f, &dev).await;
+    let (acc, rfr) = pair(&f, &code).await;
+
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&acc),
+        None,
+        Some(json!({ "credential_hash": "plain-secret" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_credential_hash");
+
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&acc),
+        None,
+        Some(json!({ "label": "daily" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "issue failed: {body}");
+    let cred_self = body["credential_hash"].as_str().unwrap().to_owned();
+    assert!(cred_self.starts_with("cred_"));
+    assert_eq!(body["source"], "self_issued");
+    assert_eq!(body["subject_id"], "subj:owner-u1");
+
+    let cred_bound = "cred_12345678";
+    for _ in 0..2 {
+        let (status, body, _) = call(
+            &f.router,
+            "POST",
+            "/api/v1/account/credentials",
+            Some(&acc),
+            None,
+            Some(json!({ "credential_hash": cred_bound, "label": "platform" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "bind failed: {body}");
+        assert_eq!(body["source"], "bound");
+    }
+    let (status, body, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/credentials",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let creds = body["credentials"].as_array().unwrap();
+    assert_eq!(creds.len(), 2);
+    assert!(creds.iter().all(|c| c["subject_linked"] == true));
+
+    f.risk
+        .graph
+        .link("subj:other", "credential", "cred_aaaaaaaa", "test", 1)
+        .unwrap();
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&acc),
+        None,
+        Some(json!({ "credential_hash": "cred_aaaaaaaa" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "credential_subject_conflict");
+
+    f.ledger.link_edge(EDGE1, "owner-u1");
+    for cred in [cred_self.as_str(), cred_bound, "cred_99999999"] {
+        f.ledger
+            .adjust(&format!("consumer:{cred}"), 10000, "test grant", 1)
+            .unwrap();
+    }
+    settle_ingest(
+        &f,
+        "trace-u1-ext",
+        "cred_99999999",
+        EDGE1,
+        10,
+        10 * 1024 * 1024,
+    )
+    .await;
+    settle_ingest(&f, "trace-u1-self", &cred_self, EDGE1, 20, 10 * 1024 * 1024).await;
+
+    let (status, wallet, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/wallet?limit=50",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "wallet failed: {wallet}");
+    assert_eq!(wallet["subject_id"], "subj:owner-u1");
+    assert_eq!(wallet["providers"].as_array().unwrap().len(), 1);
+    assert!(wallet["providers"][0]["total_earned"].as_i64().unwrap() > 0);
+    let consumers = wallet["consumers"].as_array().unwrap();
+    assert_eq!(consumers.len(), 2);
+    assert!(consumers.iter().any(|c| c["credential_hash"] == cred_self));
+    assert!(consumers.iter().any(|c| c["credential_hash"] == cred_bound));
+    let entries = wallet["entries"].as_array().unwrap();
+    assert!(entries
+        .iter()
+        .any(|e| e["side"] == "provider" && e["kind"] == "credit"));
+    assert!(entries
+        .iter()
+        .any(|e| e["side"] == "consumer" && e["reason"] == "risk:same_subject"));
+    assert!(wallet["total_available"].as_i64().unwrap() > 0);
+
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/refresh",
+        None,
+        Some(&rfr),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["must_accept_terms"], false);
+}
+
+#[tokio::test]
+async fn bound_consumer_credential_blocks_self_trade_points_without_harming_others() {
+    let f = fixture();
+    let joined = join_fresh(&f, EDGE2, "owner-u2").await;
+    let dev = joined["device_token"].as_str().unwrap().to_owned();
+    let code = mint_pair_code(&f, &dev).await;
+    let (acc, _) = pair(&f, &code).await;
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&acc),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "issue failed: {body}");
+    let cred_self = body["credential_hash"].as_str().unwrap().to_owned();
+    assert!(f.risk.graph.same_subject(&cred_self, "owner-u2", EDGE2));
+
+    f.ledger.link_edge(EDGE2, "owner-u2");
+    let cred_ext = "cred_feedface";
+    f.risk
+        .graph
+        .link("subj:external", "credential", cred_ext, "test", 1)
+        .unwrap();
+    assert!(!f.risk.graph.same_subject(cred_ext, "owner-u2", EDGE2));
+    for cred in [cred_self.as_str(), cred_ext] {
+        f.ledger
+            .adjust(&format!("consumer:{cred}"), 10000, "test grant", 1)
+            .unwrap();
+    }
+
+    settle_ingest(&f, "trace-self", &cred_self, EDGE2, 10, 10 * 1024 * 1024).await;
+    let provider_entries = f.ledger.entries("provider:owner-u2", None, None);
+    assert!(!provider_entries.iter().any(|e| e.kind == EntryKind::Credit));
+    let consumer_entries = f
+        .ledger
+        .entries(&format!("consumer:{cred_self}"), None, None);
+    assert!(consumer_entries
+        .iter()
+        .any(|e| e.reason.as_deref() == Some("risk:same_subject")));
+
+    settle_ingest(&f, "trace-ext", cred_ext, EDGE2, 20, 10 * 1024 * 1024).await;
+    let provider_entries = f.ledger.entries("provider:owner-u2", None, None);
+    assert!(provider_entries
+        .iter()
+        .any(|e| e.kind == EntryKind::Credit && e.amount > 0));
+}
+
+#[tokio::test]
+async fn terms_upgrade_blocks_account_writes_until_reaccepted() {
+    let f = fixture();
+    let joined = join_fresh(&f, EDGE3, "owner-u3").await;
+    let dev = joined["device_token"].as_str().unwrap().to_owned();
+    let code = mint_pair_code(&f, &dev).await;
+    let (acc, rfr) = pair(&f, &code).await;
+    let (status, me, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/me",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let account_id = me["account_id"].as_str().unwrap().to_owned();
+
+    f.accounts
+        .update(&mut |snapshot| {
+            let account = snapshot
+                .accounts
+                .iter_mut()
+                .find(|a| a.account_id == account_id)
+                .ok_or("account missing")?;
+            account.terms_version = Some("platform-v0".into());
+            Ok(())
+        })
+        .unwrap();
+
+    let (status, body, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/me",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["must_accept_terms"], true);
+
+    for (method, path, payload) in [
+        ("POST", "/api/v1/account/credentials", Some(json!({}))),
+        ("GET", "/api/v1/account/wallet", None),
+    ] {
+        let (status, body, _) = call(&f.router, method, path, Some(&acc), None, payload).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path} should require terms");
+        assert_eq!(body["error"], "terms_required");
+    }
+
+    let (status, body, set_cookie) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/refresh",
+        None,
+        Some(&rfr),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["must_accept_terms"], true);
+    let acc2 = body["access_token"].as_str().unwrap().to_owned();
+    let refreshed = set_cookie
+        .split(';')
+        .next()
+        .unwrap()
+        .trim_start_matches("meow_rfr=")
+        .to_owned();
+    let rfr2 = format!("meow_rfr={refreshed}");
+    let (status, _, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/me",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/terms/accept",
+        Some(&acc2),
+        None,
+        Some(json!({ "terms_version": CURRENT_PLATFORM_TERMS_VERSION })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["terms_version"], CURRENT_PLATFORM_TERMS_VERSION);
+
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&acc2),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/logout",
+        None,
+        Some(&rfr2),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 }

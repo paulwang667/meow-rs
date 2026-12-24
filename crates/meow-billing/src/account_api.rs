@@ -10,23 +10,28 @@
 //! hints and are never a login factor. Operator RBAC tokens are rejected here
 //! and on the `wallet/*` endpoints.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::account::{
-    generate_access_token, generate_account_id, generate_pairing_code, generate_refresh_token,
-    hash_contact, mask_contact, validate_contact, AccountScope, AppealTicket, Contact, PairingCode,
-    RefreshSession, ACCESS_TOKEN_PREFIX, ACCESS_TOKEN_TTL_MS, CURRENT_PLATFORM_TERMS_VERSION,
-    CURRENT_PRIVACY_VERSION, DEVICE_TOKEN_PREFIX, MAX_ACTIVE_PAIRING_CODES, PAIRING_CODE_PREFIX,
+    generate_access_token, generate_account_id, generate_consumer_credential_hash,
+    generate_pairing_code, generate_refresh_token, hash_contact, mask_contact,
+    validate_consumer_credential_hash, validate_contact, AccountScope, AppealTicket,
+    ConsumerCredential, Contact, PairingCode, RefreshSession, ACCESS_TOKEN_PREFIX,
+    ACCESS_TOKEN_TTL_MS, CURRENT_PLATFORM_TERMS_VERSION, CURRENT_PRIVACY_VERSION,
+    DEVICE_TOKEN_PREFIX, MAX_ACTIVE_PAIRING_CODES, MAX_CONSUMER_CREDENTIALS, PAIRING_CODE_PREFIX,
     PAIRING_CODE_TTL_MS, REFRESH_TOKEN_PREFIX, REFRESH_TOKEN_TTL_MS,
 };
 use crate::api::{now_ms, ApiError, BillingApiState, BillingAuditRecord};
+use crate::model::{EntryKind, EntryState};
 use crate::onboarding::{hash_invite_code, WALLET_TOKEN_PREFIX};
+use crate::risk::utc_day;
 
 const REFRESH_COOKIE: &str = "meow_rfr";
 const MAX_CONTACTS: usize = 3;
@@ -42,6 +47,11 @@ pub fn account_router(state: BillingApiState) -> Router {
         .route("/api/v1/account/refresh", post(post_refresh))
         .route("/api/v1/account/logout", post(post_logout))
         .route("/api/v1/account/me", get(get_me))
+        .route("/api/v1/account/wallet", get(get_wallet))
+        .route(
+            "/api/v1/account/credentials",
+            get(get_credentials).post(post_credential),
+        )
         .route("/api/v1/account/claim", post(post_claim))
         .route("/api/v1/account/terms/accept", post(post_accept_terms))
         .route(
@@ -439,6 +449,11 @@ async fn post_refresh(
     let refresh_token = generate_refresh_token();
     let access_hash = hash_invite_code(&access_token);
     let refresh_hash = hash_invite_code(&refresh_token);
+    let must_accept_terms = state
+        .accounts
+        .snapshot()
+        .find_account(&session.account_id)
+        .is_none_or(|acc| !acc.accepts_current_terms());
     state
         .accounts
         .update(&mut |snapshot| {
@@ -466,6 +481,8 @@ async fn post_refresh(
             "access_token": access_token,
             "token_type": "Bearer",
             "expires_in_ms": ACCESS_TOKEN_TTL_MS,
+            "must_accept_terms": must_accept_terms,
+            "terms_version": CURRENT_PLATFORM_TERMS_VERSION,
         })),
         &refresh_token,
         REFRESH_TOKEN_TTL_MS / 1000,
@@ -547,6 +564,396 @@ async fn get_me(
         created_ts_ms: account.created_ts_ms,
         claimed: account.claimed_from_wallet_hash.is_some(),
     }))
+}
+
+#[derive(Serialize)]
+struct UnifiedProviderView {
+    owner_id: String,
+    today_contributed: i64,
+    total_earned: i64,
+    balance: i64,
+    hold: i64,
+    pending: i64,
+    available: i64,
+    entry_count: usize,
+}
+
+#[derive(Serialize)]
+struct UnifiedConsumerView {
+    credential_hash: String,
+    label: String,
+    source: String,
+    balance: i64,
+    hold: i64,
+    pending: i64,
+    available: i64,
+    entry_count: usize,
+}
+
+#[derive(Serialize)]
+struct UnifiedEntryView {
+    side: &'static str,
+    account_id: String,
+    seq: u64,
+    ts_ms: u64,
+    kind: EntryKind,
+    amount: i64,
+    state: EntryState,
+    edge_id: String,
+    billable_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mature_ts_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct UnifiedWalletView {
+    account_id: String,
+    owner_id: String,
+    subject_id: String,
+    providers: Vec<UnifiedProviderView>,
+    consumers: Vec<UnifiedConsumerView>,
+    total_available: i64,
+    total: usize,
+    limit: usize,
+    entries: Vec<UnifiedEntryView>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WalletQuery {
+    limit: Option<usize>,
+}
+
+/// `GET /api/v1/account/wallet` — a single `subject_id`-scoped wallet view
+/// aggregating contribution (`provider:<owner_id>`) and bound consumption
+/// (`consumer:<credential_hash>`) ledgers. Never mutates the ledger or the
+/// identity graph, and never exposes plaintext credentials or contact hints.
+async fn get_wallet(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+    Query(q): Query<WalletQuery>,
+) -> Result<Json<UnifiedWalletView>, ApiError> {
+    let scope = require_account(&headers, &state, true)?;
+    let snap = state.accounts.snapshot();
+    let account = snap
+        .find_account(&scope.account_id)
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    let mut owners = BTreeSet::new();
+    owners.insert(account.owner_id.clone());
+    let mut credentials: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for link in state.risk.list() {
+        if link.subject_id != scope.subject_id {
+            continue;
+        }
+        match link.kind.as_str() {
+            "owner" => {
+                owners.insert(link.value);
+            }
+            "credential" => {
+                credentials
+                    .entry(link.value)
+                    .or_insert_with(|| ("已绑定凭证".to_owned(), "bound".to_owned()));
+            }
+            _ => {}
+        }
+    }
+    for cred in snap
+        .consumer_credentials
+        .iter()
+        .filter(|cred| cred.account_id == scope.account_id)
+    {
+        credentials.insert(
+            cred.credential_hash.clone(),
+            (cred.label.clone(), cred.source.clone()),
+        );
+    }
+
+    let today = utc_day(now_ms());
+    let mut providers = Vec::new();
+    let mut consumers = Vec::new();
+    let mut merged: Vec<UnifiedEntryView> = Vec::new();
+    let mut total_available: i64 = 0;
+
+    for owner in &owners {
+        let id = format!("provider:{owner}");
+        let snapshot = state.ledger.account(&id).map(|(_, snap)| snap);
+        let entries = state.ledger.entries(&id, None, None);
+        let mut view = UnifiedProviderView {
+            owner_id: owner.clone(),
+            today_contributed: 0,
+            total_earned: 0,
+            balance: 0,
+            hold: 0,
+            pending: 0,
+            available: 0,
+            entry_count: entries.len(),
+        };
+        if let Some(snapshot) = snapshot {
+            view.balance = snapshot.balance;
+            view.hold = snapshot.hold;
+            view.pending = snapshot.pending;
+            view.available = snapshot.available;
+        }
+        for entry in &entries {
+            if entry.kind == EntryKind::Credit {
+                view.total_earned = view.total_earned.saturating_add(entry.amount);
+                if utc_day(entry.ts_ms) == today {
+                    view.today_contributed = view.today_contributed.saturating_add(entry.amount);
+                }
+            }
+            merged.push(UnifiedEntryView {
+                side: "provider",
+                account_id: id.clone(),
+                seq: entry.seq,
+                ts_ms: entry.ts_ms,
+                kind: entry.kind,
+                amount: entry.amount,
+                state: entry.state,
+                edge_id: entry.edge_id.clone(),
+                billable_bytes: entry.billable_bytes,
+                reason: entry.reason.clone(),
+                mature_ts_ms: entry.mature_ts_ms,
+            });
+        }
+        total_available = total_available.saturating_add(view.available);
+        providers.push(view);
+    }
+
+    for (credential_hash, (label, source)) in &credentials {
+        let id = format!("consumer:{credential_hash}");
+        let snapshot = state.ledger.account(&id).map(|(_, snap)| snap);
+        let entries = state.ledger.entries(&id, None, None);
+        let mut view = UnifiedConsumerView {
+            credential_hash: credential_hash.clone(),
+            label: label.clone(),
+            source: source.clone(),
+            balance: 0,
+            hold: 0,
+            pending: 0,
+            available: 0,
+            entry_count: entries.len(),
+        };
+        if let Some(snapshot) = snapshot {
+            view.balance = snapshot.balance;
+            view.hold = snapshot.hold;
+            view.pending = snapshot.pending;
+            view.available = snapshot.available;
+        }
+        for entry in &entries {
+            merged.push(UnifiedEntryView {
+                side: "consumer",
+                account_id: id.clone(),
+                seq: entry.seq,
+                ts_ms: entry.ts_ms,
+                kind: entry.kind,
+                amount: entry.amount,
+                state: entry.state,
+                edge_id: entry.edge_id.clone(),
+                billable_bytes: entry.billable_bytes,
+                reason: entry.reason.clone(),
+                mature_ts_ms: entry.mature_ts_ms,
+            });
+        }
+        total_available = total_available.saturating_add(view.available);
+        consumers.push(view);
+    }
+
+    merged.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms).then_with(|| b.seq.cmp(&a.seq)));
+    let total = merged.len();
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let entries = merged.into_iter().take(limit).collect();
+    Ok(Json(UnifiedWalletView {
+        account_id: account.account_id.clone(),
+        owner_id: account.owner_id.clone(),
+        subject_id: account.subject_id.clone(),
+        providers,
+        consumers,
+        total_available,
+        total,
+        limit,
+        entries,
+    }))
+}
+
+#[derive(Serialize)]
+struct ConsumerCredentialView {
+    credential_hash: String,
+    label: String,
+    source: String,
+    created_ts_ms: u64,
+    subject_linked: bool,
+}
+
+async fn get_credentials(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, true)?;
+    let links = state.risk.list();
+    let credentials: Vec<ConsumerCredentialView> = state
+        .accounts
+        .snapshot()
+        .consumer_credentials
+        .iter()
+        .filter(|cred| cred.account_id == scope.account_id)
+        .map(|cred| ConsumerCredentialView {
+            credential_hash: cred.credential_hash.clone(),
+            label: cred.label.clone(),
+            source: cred.source.clone(),
+            created_ts_ms: cred.created_ts_ms,
+            subject_linked: links.iter().any(|link| {
+                link.kind == "credential"
+                    && link.value == cred.credential_hash
+                    && link.subject_id == scope.subject_id
+            }),
+        })
+        .collect();
+    Ok(Json(json!({ "credentials": credentials })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialRequest {
+    #[serde(default)]
+    credential_hash: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+/// `POST /api/v1/account/credentials` — self-issue a fresh irreversible
+/// `cred_<hex>` identifier or bind an existing one to this account's
+/// `subject_id`. Linking the identity graph is what makes the provider and
+/// consumer sides share a subject, so `same_subject` blocks self-trades.
+/// A credential already owned by another subject is rejected fail-closed.
+async fn post_credential(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+    Json(body): Json<CredentialRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, true)?;
+    let label = match body.label.as_deref().map(str::trim) {
+        Some(label) if !label.is_empty() => {
+            if label.len() > 64 || label.chars().any(char::is_control) {
+                return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_label"));
+            }
+            label.to_owned()
+        }
+        _ => "默认消费凭证".to_owned(),
+    };
+    let (credential_hash, source) = match body.credential_hash.as_deref().map(str::trim) {
+        Some(hash) => {
+            validate_consumer_credential_hash(hash)
+                .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid_credential_hash"))?;
+            (hash.to_owned(), "bound")
+        }
+        None => (generate_consumer_credential_hash(), "self_issued"),
+    };
+    let links = state.risk.list();
+    if let Some(existing) = links
+        .iter()
+        .find(|link| link.kind == "credential" && link.value == credential_hash)
+    {
+        if existing.subject_id != scope.subject_id {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "credential_subject_conflict",
+            ));
+        }
+    }
+    let newly_linked = !links.iter().any(|link| {
+        link.kind == "credential"
+            && link.value == credential_hash
+            && link.subject_id == scope.subject_id
+    });
+    let snap = state.accounts.snapshot();
+    if snap
+        .find_by_consumer_credential(&credential_hash)
+        .is_some_and(|other| other.account_id != scope.account_id)
+    {
+        return Err(ApiError(StatusCode::CONFLICT, "credential_conflict"));
+    }
+    let already_bound = snap
+        .consumer_credentials
+        .iter()
+        .any(|cred| cred.account_id == scope.account_id && cred.credential_hash == credential_hash);
+    if !already_bound
+        && snap
+            .consumer_credentials
+            .iter()
+            .filter(|cred| cred.account_id == scope.account_id)
+            .count()
+            >= MAX_CONSUMER_CREDENTIALS
+    {
+        return Err(ApiError(StatusCode::CONFLICT, "credential_limit_reached"));
+    }
+
+    let ts = now_ms();
+    if newly_linked {
+        if let Err(err) = state.risk.link(
+            &scope.subject_id,
+            "credential",
+            &credential_hash,
+            &account_actor(&scope),
+            ts,
+        ) {
+            return Err(match err {
+                crate::api::RiskControlError::Conflict => {
+                    ApiError(StatusCode::CONFLICT, "credential_subject_conflict")
+                }
+                crate::api::RiskControlError::Invalid(_) => {
+                    ApiError(StatusCode::BAD_REQUEST, "invalid_credential_hash")
+                }
+                _ => ApiError(StatusCode::CONFLICT, "credential_bind_failed"),
+            });
+        }
+    }
+    let updated = state.accounts.update(&mut |snapshot| {
+        if let Some(cred) = snapshot.consumer_credentials.iter_mut().find(|cred| {
+            cred.account_id == scope.account_id && cred.credential_hash == credential_hash
+        }) {
+            cred.label = label.clone();
+            return Ok(());
+        }
+        snapshot.consumer_credentials.push(ConsumerCredential {
+            account_id: scope.account_id.clone(),
+            credential_hash: credential_hash.clone(),
+            label: label.clone(),
+            source: source.to_owned(),
+            created_ts_ms: ts,
+        });
+        Ok(())
+    });
+    if updated.is_err() {
+        if newly_linked {
+            let _ = state
+                .risk
+                .unlink(&scope.subject_id, "credential", &credential_hash);
+        }
+        return Err(ApiError(StatusCode::CONFLICT, "credential_conflict"));
+    }
+    audit(
+        &state,
+        &account_actor(&scope),
+        if source == "self_issued" {
+            "billing.account.credential.issue"
+        } else {
+            "billing.account.credential.bind"
+        },
+        &scope.account_id,
+        "ok",
+        Some(json!({
+            "credential_hash": credential_hash,
+            "source": source,
+            "label": label,
+        })),
+    );
+    Ok(Json(json!({
+        "credential_hash": credential_hash,
+        "label": label,
+        "source": source,
+        "subject_id": scope.subject_id,
+    })))
 }
 
 #[derive(Debug, Deserialize)]

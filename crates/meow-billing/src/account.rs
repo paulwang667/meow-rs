@@ -25,6 +25,9 @@ pub const ACCESS_TOKEN_PREFIX: &str = "acc-";
 pub const DEVICE_TOKEN_PREFIX: &str = "dev-";
 pub const REFRESH_TOKEN_PREFIX: &str = "rfr-";
 pub const PAIRING_CODE_PREFIX: &str = "pair-";
+pub const CONSUMER_CREDENTIAL_PREFIX: &str = "cred_";
+
+pub const MAX_CONSUMER_CREDENTIALS: usize = 10;
 
 pub const CURRENT_PLATFORM_TERMS_VERSION: &str = "platform-v1";
 pub const CURRENT_PRIVACY_VERSION: &str = "privacy-v1";
@@ -62,6 +65,25 @@ pub fn generate_device_token() -> String {
 
 pub fn generate_pairing_code() -> String {
     generate_secret_code(PAIRING_CODE_PREFIX)
+}
+
+/// Generate an irreversible consumer credential identifier for self-service
+/// consumption. It is an opaque `cred_<hex>` digest, never a plaintext secret.
+pub fn generate_consumer_credential_hash() -> String {
+    generate_secret_code(CONSUMER_CREDENTIAL_PREFIX)
+}
+
+/// Only irreversible `cred_<hex>` identifiers may be bound or cross the wire;
+/// a caller accidentally supplying a plaintext credential is rejected.
+pub fn validate_consumer_credential_hash(hash: &str) -> Result<(), &'static str> {
+    let suffix = hash.strip_prefix(CONSUMER_CREDENTIAL_PREFIX).unwrap_or("");
+    if suffix.is_empty()
+        || suffix.len() > 64
+        || !suffix.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return Err("invalid_credential_hash");
+    }
+    Ok(())
 }
 
 /// Validate and canonicalize an optional contact address; returns canonical form.
@@ -230,6 +252,20 @@ pub struct AppealTicket {
     pub resolved_ts_ms: Option<u64>,
 }
 
+/// A consumer-side credential bound to the account's `subject_id` in the
+/// identity graph, so contributions and consumption appear in one wallet view
+/// and `same_subject` protects self-trades without touching the ledger.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsumerCredential {
+    pub account_id: String,
+    pub credential_hash: String,
+    pub label: String,
+    /// `"self_issued"` or `"bound"`.
+    pub source: String,
+    pub created_ts_ms: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountState {
@@ -245,6 +281,8 @@ pub struct AccountState {
     pub pairing_codes: Vec<PairingCode>,
     #[serde(default)]
     pub appeals: Vec<AppealTicket>,
+    #[serde(default)]
+    pub consumer_credentials: Vec<ConsumerCredential>,
 }
 
 fn default_state_version() -> u32 {
@@ -324,6 +362,13 @@ impl AccountState {
                     edge_id: device.edge_id.clone(),
                 })
             })
+    }
+
+    pub fn find_by_consumer_credential(&self, credential_hash: &str) -> Option<&UserAccount> {
+        self.consumer_credentials
+            .iter()
+            .find(|cred| cred.credential_hash == credential_hash)
+            .and_then(|cred| self.find_account(&cred.account_id))
     }
 
     pub fn resolve_refresh(&self, token_hash: &str, ts_ms: u64) -> Option<RefreshSession> {
@@ -408,6 +453,8 @@ impl AccountState {
         self.pairing_codes
             .sort_by(|a, b| a.code_hash.cmp(&b.code_hash));
         self.appeals.sort_by(|a, b| a.ticket_id.cmp(&b.ticket_id));
+        self.consumer_credentials
+            .sort_by(|a, b| a.credential_hash.cmp(&b.credential_hash));
     }
 }
 
@@ -528,6 +575,38 @@ mod tests {
                 .as_deref(),
             Some(wallet_hash.as_str())
         );
+    }
+
+    #[test]
+    fn consumer_credential_hash_validation_and_state_backward_compatibility() {
+        assert!(validate_consumer_credential_hash("cred_12345678").is_ok());
+        assert!(validate_consumer_credential_hash("cred_abcd-ef01").is_ok());
+        assert!(validate_consumer_credential_hash("plain-secret").is_err());
+        assert!(validate_consumer_credential_hash("cred_").is_err());
+        assert!(validate_consumer_credential_hash("cred_not-hex").is_err());
+        assert!(generate_consumer_credential_hash().starts_with("cred_"));
+
+        // Legacy `accounts.json` snapshots without `consumer_credentials` load
+        // cleanly and canonicalize deterministically.
+        let legacy = r#"{"version":1,"accounts":[],"sessions":[],"devices":[],"pairing_codes":[],"appeals":[]}"#;
+        let mut state: AccountState = serde_json::from_str(legacy).unwrap();
+        assert!(state.consumer_credentials.is_empty());
+        state.consumer_credentials.push(ConsumerCredential {
+            account_id: "acct_a".into(),
+            credential_hash: "cred_bbbb".into(),
+            label: "b".into(),
+            source: "bound".into(),
+            created_ts_ms: 2,
+        });
+        state.consumer_credentials.push(ConsumerCredential {
+            account_id: "acct_a".into(),
+            credential_hash: "cred_aaaa".into(),
+            label: "a".into(),
+            source: "self_issued".into(),
+            created_ts_ms: 1,
+        });
+        state.canonicalize();
+        assert_eq!(state.consumer_credentials[0].credential_hash, "cred_aaaa");
     }
 
     #[test]

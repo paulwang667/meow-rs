@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::account::{
-    generate_device_token, AccountScope, AccountStore, DeviceCredential, DeviceScope,
-    ACCESS_TOKEN_PREFIX, DEVICE_TOKEN_PREFIX,
+    generate_device_token, validate_consumer_credential_hash, AccountScope, AccountStore,
+    DeviceCredential, DeviceScope, ACCESS_TOKEN_PREFIX, DEVICE_TOKEN_PREFIX,
 };
 use crate::authenticity::{
     AuthenticityError, AuthenticityPolicy, EdgeAuthenticityStore, EdgeEligibilityView,
@@ -2540,14 +2540,8 @@ fn validate_trace_id(trace_id: &str) -> Result<(), ApiError> {
 /// Only irreversible `cred_<hex>` identifiers may cross the wire; a caller
 /// accidentally sending a plaintext credential is rejected (I7).
 fn validate_credential_hash(hash: &str) -> Result<(), ApiError> {
-    let suffix = hash.strip_prefix("cred_").unwrap_or("");
-    if suffix.is_empty()
-        || suffix.len() > 64
-        || !suffix.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
-    {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_credential_hash"));
-    }
-    Ok(())
+    validate_consumer_credential_hash(hash)
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid_credential_hash"))
 }
 
 /// Machine-readable error codes for gateway clients. Kept distinct from the
