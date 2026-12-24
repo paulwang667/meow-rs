@@ -1,10 +1,10 @@
 # P0 消费闭环配置口径变更说明（同步开发）
 
-Status: 已定稿，P0-2 已实施 — 对应 `docs/specs/consumption-loop-design.md`（Accepted，提交 `38e36441`）
+Status: 已定稿，P0-1 + P0-2 合并任务已实施 — 对应 `docs/specs/consumption-loop-design.md`（Accepted，提交 `38e36441`）
 Date: 2026-12-24
 受众：控制器 / 账本 / 网关 / 门户研发、运维
 
-> **实施进度**：控制器侧 `billing.account.max_consumer_credentials` 与 `billing.consumption.*`（除网关环境变量 `MEOW_BILLING_AUTH_*` 外）、`POST /api/v1/account/transfers` 与 `Ledger::transfer` 已落地；P0-1 授权同步/入站鉴权与 P0-3 连接配置/用量界面待实施。
+> **实施进度**：P0-2（账本划转 + 消费配置注入）与 P0-1（消费凭证授权同步 + 入站鉴权 + 轮换/吊销）已合并落地并联合验收；仅 P0-3 的 `GET /api/v1/account/connection`、`GET /api/v1/account/usage` 与 `/portal` 连接配置/用量界面待实施。
 
 ## 1. 变更摘要
 
@@ -90,20 +90,21 @@ billing:
   }
   ```
 
-### 3.2 远端网关：`crates/meow-iroh/src/remote_billing.rs`（待 P0-1 实施）
+### 3.2 远端网关：`crates/meow-iroh/src/remote_billing.rs`（已实施）
 
-- `RemoteBillingConfig` 由 `from_env()` 通过 `MEOW_BILLING_*` 环境变量装配（第 52–61 行、第 200–240 行），**不是 YAML 配置文件**。
-- 新增两个环境变量与字段（建议沿用现有命名风格）：
-  - `MEOW_BILLING_AUTH_REFRESH_INTERVAL_MS` → `auth_refresh_interval_ms: Duration`（默认 5000 ms，下限 1000 ms）
-  - `MEOW_BILLING_AUTH_FAIL_CLOSED` → `auth_fail_closed: bool`（默认 false）
-- **与既有 `MEOW_BILLING_FAIL_CLOSED` 的关系（实现需明确，避免双开关冲突）**：既有 `fail_closed` 控制「pre-dial 授权不可用时是否拒绝拨号」，新增 `auth_fail_closed` 控制「消费凭证授权同步失败时是否拒绝消费拨号」。建议实现时：若未显式设置 `MEOW_BILLING_AUTH_FAIL_CLOSED`，则回退继承 `fail_closed` 的值；两者均默认 false（保留上一版授权快照 + 告警）。
-- 授权刷新循环 `refresh_authorized_edges`（第 1048 行）旁新增拉取 `GET /api/v1/billing/ingest/consumer-credentials`，按同一间隔由 `auth_refresh_interval_ms` 驱动，原子替换进程内 `ConsumerAuthSnapshot`。
+- `RemoteBillingConfig` 由 `from_env()` 通过 `MEOW_BILLING_*` 环境变量装配，**不是 YAML 配置文件**。
+- 新增两个环境变量与字段：
+  - `MEOW_BILLING_AUTH_REFRESH_INTERVAL_MS` → `auth_refresh_interval: Duration`（默认 5000 ms，下限 1000 ms，低于下限启动报错）
+  - `MEOW_BILLING_AUTH_FAIL_CLOSED` → `auth_fail_closed: bool`（未显式设置时回退继承 `MEOW_BILLING_FAIL_CLOSED`，默认 `false`）
+- **与既有 `MEOW_BILLING_FAIL_CLOSED` 的关系**：既有 `fail_closed` 控制「pre-dial 授权不可用时是否拒绝拨号」，新增 `auth_fail_closed` 控制「消费凭证授权同步失败时是否拒绝消费拨号」；`false` 保留上一版快照并告警，`true` 标记 `consumer_auth_fail_closed()` 拒绝消费拨号。
+- `maintenance_loop` 按 `auth_refresh_interval` 独立节流，调用 `refresh_consumer_credentials` 拉取 `GET /api/v1/billing/ingest/consumer-credentials`，原子替换 `meow_common::consumer_auth` 进程内快照。
 
 ### 3.3 账本与账号库：`crates/meow-billing`
 
 - `Ledger::transfer` 接收 `max_per_tx` / `max_per_day` / `fee_bps` 策略参数（由控制器注入，**不要在 `meow-billing` 内硬编码限额**）。
 - `POST /api/v1/account/credentials` 的 `max_consumer_credentials` 校验同样由控制器注入，常量 `MAX_CONSUMER_CREDENTIALS = 10` 仅作默认值。
-- `BillingIngestState` 注入消费凭证授权快照以支撑 C6 二次校验；该行为不受 `consumption.enabled` 之外的开关影响。
+- `BillingIngestState` 注入 `Arc<dyn AccountStore>` 以支撑 C6 `reserve` 二次校验；当 `credential_hash` 对应 `self_issued` 凭证但不在活跃授权集时返回 409 `credential_revoked`，`bound` 凭证与旧静态用户路径不受影响（C8）。
+- `ControllerAccountStore` 在 `load_from_disk()` 与每次持久化后推送 `ConsumerAuthSnapshot`；`consumption.enabled: false` 时关闭推送并清空进程内快照。
 
 ## 4. 不可配置的口径（安全与产品不变量）
 
@@ -123,7 +124,7 @@ billing:
 
 - **无需数据迁移**：`ConsumerCredential` 新增字段全部 `#[serde(default)]`，旧 `accounts.json` 可直接加载；静态 `authentication:` 用户、旧 `cred_<8hex>` 账本账户与既有 `ledger.wal` 全量兼容（C8）。
 - **未知字段 fail-closed**：控制器 JSON 带 `deny_unknown_fields`，部署时对拼写错误敏感；配置模板须同步更新，建议运维先以默认值试启动。
-- **灰度/回滚**：`consumption.enabled: false` 可一键关闭新划转与消费拨号，不影响贡献侧、账号查询与凭证吊销；前提是网关侧也按该开关拒绝拨号（控制器授权同步下发 `enabled` 状态或由 `reserve` 统一拒绝）。
+- **灰度/回滚**：`consumption.enabled: false` 时控制器清空并停止推送进程内消费授权快照，入站消费鉴权与 `POST /api/v1/account/transfers` 均拒绝，不影响贡献侧、账号查询与凭证吊销；远端网关在下一个授权轮询周期收敛。
 - **密钥复用**：`billing.account.hmac_secret` 同时用于联系方式摘要与 `proxy_pass` 摘要；**更换该密钥会导致既有代理密码与联系方式摘要失效**，需按密钥轮换流程处理，默认不换。
 
 ## 6. 开发实施清单（按依赖顺序）
@@ -131,8 +132,8 @@ billing:
 | 阶段 | 模块 | 主要改动 | 验收 |
 |---|---|---|---|
 | **P0-2 账本划转（已完成）** | `meow-billing` + `meow-controller` | `EntryKind::Transfer`/`TransferFee`、`Ledger::transfer`（单 WAL 帧、按 `xfer:` 幂等）、`POST /api/v1/account/transfers`、消费配置注入与启动校验、`wallet` 合并流水 `counterparty` | `transfer_atomic_conservation_and_idempotency_and_wal_replay`、`transfer_rejects_pending_until_maturity`、`transfer_does_not_consume_source_hold`、`transfer_enforces_limits_and_suspended_accounts`、`transfer_api_requires_same_subject_and_writes_wallet_entries`、`transfer_still_blocks_self_trade_points`、`consumption_switch_and_policy_are_configurable`、`consumption_config_defaults_and_validation` |
-| **P0-1 授权同步与入站鉴权** | `meow-billing` + `meow-controller` + `meow-iroh` + `meow-listener` | `ConsumerCredential` 扩展、`GET /api/v1/billing/ingest/consumer-credentials`、`sync_gateway_authorization`、`ConsumerAuthProvider`、`MEOW_BILLING_AUTH_*`、`reserve` 二次校验 | `consumer_credential_auth_sync_and_revocation`、`gateway_uses_authorized_credential_hash_not_local_digest`；吊销后进程内立即拒绝、远端最迟 1 个同步周期收敛 |
-| **P0-3 配置与用量** | `meow-controller/static/portal.html` + `account_api` | `GET /api/v1/account/connection`、`GET /api/v1/account/usage`、凭证轮换/吊销、`max_consumer_credentials` 接入、一次性密码弹窗与 Clash/Mihomo 片段 | 规格 §10 端到端场景 1–8；前端静态测试与无头浏览器实测；390px 六分区无横向溢出 |
+| **P0-1 授权同步与入站鉴权（已完成，与 P0-2 合并验收）** | `meow-common` + `meow-billing` + `meow-controller` + `meow-iroh` + `meow-listener` | `ConsumerCredential` 双摘要与禁用字段、`GET /api/v1/billing/ingest/consumer-credentials`、控制器持久化后推送、`AuthConfig::authenticate_inbound`、`pool.rs` 权威 `credential_hash` 解析、`MEOW_BILLING_AUTH_*`、`reserve` 二次校验、凭证 `rotate`/`DELETE` | `consumer_credential_auth_sync_and_revocation`（联合验收）、`remote_sink_polls_consumer_credentials_and_installs_auth`、`longest_prefix_resolution_and_constant_time_verification`、`inbound_auth_accepts_static_and_consumer_credentials_with_targeting`；吊销后进程内立即拒绝、远端最迟 1 个同步周期收敛 |
+| **P0-3 配置与用量（待实施）** | `meow-controller/static/portal.html` + `account_api` | `GET /api/v1/account/connection`、`GET /api/v1/account/usage`、一次性密码弹窗与 Clash/Mihomo 片段 | 规格 §10 端到端场景 8；前端静态测试与无头浏览器实测；390px 六分区无横向溢出 |
 
 ## 7. 上线前物理待办
 

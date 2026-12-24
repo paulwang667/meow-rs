@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use meow_common::{BillingError, BillingEvent, BillingSink};
 use parking_lot::{Condvar, Mutex};
@@ -59,9 +59,13 @@ pub const BILLING_RETRY_INTERVAL_SECS_ENV: &str = "MEOW_BILLING_RETRY_INTERVAL_S
 pub const BILLING_WORKERS_ENV: &str = "MEOW_BILLING_WORKERS";
 pub const BILLING_MAX_SPOOL_ENV: &str = "MEOW_BILLING_MAX_SPOOL";
 pub const BILLING_FAIL_CLOSED_ENV: &str = "MEOW_BILLING_FAIL_CLOSED";
+pub const BILLING_AUTH_REFRESH_INTERVAL_MS_ENV: &str = "MEOW_BILLING_AUTH_REFRESH_INTERVAL_MS";
+pub const BILLING_AUTH_FAIL_CLOSED_ENV: &str = "MEOW_BILLING_AUTH_FAIL_CLOSED";
 
 const DEFAULT_TIMEOUT_MS: u64 = 2_000;
 const DEFAULT_RETRY_INTERVAL_SECS: u64 = 5;
+const DEFAULT_AUTH_REFRESH_INTERVAL_MS: u64 = 5_000;
+const MIN_AUTH_REFRESH_INTERVAL_MS: u64 = 1_000;
 const DEFAULT_WORKERS: usize = 4;
 const DEFAULT_MAX_SPOOL: usize = 20_000;
 const DEFAULT_SPOOL_PATH: &str = "billing-spool.json";
@@ -82,6 +86,7 @@ const RESERVE_PATH: &str = "/api/v1/billing/ingest/reserve";
 const FINALIZE_PATH: &str = "/api/v1/billing/ingest/finalize";
 const RELEASE_PATH: &str = "/api/v1/billing/ingest/release";
 const AUTHORIZED_EDGES_PATH: &str = "/api/v1/billing/ingest/edges/authorized";
+const CONSUMER_CREDENTIALS_PATH: &str = "/api/v1/billing/ingest/consumer-credentials";
 
 /// Gateway-side remote settlement configuration. Secrets are carried only in
 /// memory and redacted from `Debug`.
@@ -107,6 +112,12 @@ pub struct RemoteBillingConfig {
     /// Refuse dials when pre-dial authorization is unavailable (default
     /// false: P1 fail-open degradation with an alert).
     pub fail_closed: bool,
+    /// Poll interval for the consumer credential authorization feed
+    /// (`MEOW_BILLING_AUTH_REFRESH_INTERVAL_MS`, default 5000 ms, min 1000 ms).
+    pub auth_refresh_interval: Duration,
+    /// Refuse consumer dials when the authorization refresh fails
+    /// (`MEOW_BILLING_AUTH_FAIL_CLOSED`; falls back to `fail_closed`).
+    pub auth_fail_closed: bool,
 }
 
 impl fmt::Debug for RemoteBillingConfig {
@@ -121,6 +132,8 @@ impl fmt::Debug for RemoteBillingConfig {
             .field("workers", &self.workers)
             .field("max_spool", &self.max_spool)
             .field("fail_closed", &self.fail_closed)
+            .field("auth_refresh_interval", &self.auth_refresh_interval)
+            .field("auth_fail_closed", &self.auth_fail_closed)
             .finish()
     }
 }
@@ -139,6 +152,8 @@ impl RemoteBillingConfig {
             workers: DEFAULT_WORKERS,
             max_spool: DEFAULT_MAX_SPOOL,
             fail_closed: false,
+            auth_refresh_interval: Duration::from_millis(DEFAULT_AUTH_REFRESH_INTERVAL_MS),
+            auth_fail_closed: false,
         }
     }
 
@@ -219,12 +234,27 @@ impl RemoteBillingConfig {
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
             .map_or_else(|| PathBuf::from(DEFAULT_SPOOL_PATH), PathBuf::from);
-        let fail_closed = lookup(BILLING_FAIL_CLOSED_ENV).is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        });
+        let to_bool = |v: Option<String>| {
+            v.is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+        };
+        let fail_closed = to_bool(lookup(BILLING_FAIL_CLOSED_ENV));
+        let auth_refresh_ms = env_parse(
+            &lookup,
+            BILLING_AUTH_REFRESH_INTERVAL_MS_ENV,
+            DEFAULT_AUTH_REFRESH_INTERVAL_MS,
+        )?;
+        if auth_refresh_ms < MIN_AUTH_REFRESH_INTERVAL_MS {
+            return Err(format!(
+                "{BILLING_AUTH_REFRESH_INTERVAL_MS_ENV} must be >= {MIN_AUTH_REFRESH_INTERVAL_MS}"
+            ));
+        }
+        let auth_fail_closed =
+            lookup(BILLING_AUTH_FAIL_CLOSED_ENV).map_or(fail_closed, |v| to_bool(Some(v)));
 
         Ok(Some(Self {
             endpoint: normalize_endpoint(&endpoint),
@@ -236,6 +266,8 @@ impl RemoteBillingConfig {
             workers,
             max_spool,
             fail_closed,
+            auth_refresh_interval: Duration::from_millis(auth_refresh_ms),
+            auth_fail_closed,
         }))
     }
 }
@@ -992,6 +1024,8 @@ struct RemoteCore {
     timeout: Duration,
     ca_cert_pem: Option<Vec<u8>>,
     retry_interval: Duration,
+    auth_refresh_interval: Duration,
+    auth_fail_closed: bool,
     max_spool: usize,
     spool: Mutex<SpoolState>,
     shutdown: Arc<Shutdown>,
@@ -1016,6 +1050,8 @@ impl RemoteCore {
             timeout: config.timeout,
             ca_cert_pem: config.ca_cert_pem,
             retry_interval: config.retry_interval,
+            auth_refresh_interval: config.auth_refresh_interval,
+            auth_fail_closed: config.auth_fail_closed,
             max_spool: config.max_spool,
             spool: Mutex::new(spool),
             shutdown,
@@ -1089,6 +1125,51 @@ impl RemoteCore {
                     tracing::warn!(
                         error = %e,
                         "billing edge authorization feed unavailable; enforcement stays off until first sync"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Poll the controller's consumer credential authorization feed (P0-1).
+    /// On success atomically replaces the process-wide snapshot; on failure
+    /// keeps the last known set by default, or refuses consumer dials when
+    /// `auth_fail_closed` is set. The controller's C6 reserve check still
+    /// rejects revoked credentials even with a stale gateway snapshot.
+    fn refresh_consumer_credentials(&self, client: &Client, synced: &mut bool) {
+        let url = format!("{}{}", self.base, CONSUMER_CREDENTIALS_PATH);
+        let result =
+            client
+                .get(url)
+                .bearer_auth(&self.token)
+                .send()
+                .and_then(reqwest::blocking::Response::error_for_status)
+                .and_then(
+                    reqwest::blocking::Response::json::<
+                        meow_common::consumer_auth::ConsumerAuthSnapshot,
+                    >,
+                );
+        match result {
+            Ok(snapshot) => {
+                let count = snapshot.entries.len();
+                meow_common::consumer_auth::set_consumer_auth(Some(snapshot));
+                if !*synced {
+                    tracing::info!(credentials = count, "billing consumer authorization synced");
+                }
+                *synced = true;
+            }
+            Err(e) => {
+                meow_common::consumer_auth::set_consumer_auth_failed(self.auth_fail_closed);
+                if *synced || self.auth_fail_closed {
+                    tracing::warn!(
+                        error = %e,
+                        fail_closed = self.auth_fail_closed,
+                        "billing consumer authorization refresh failed; keeping last known set"
+                    );
+                } else {
+                    tracing::debug!(
+                        error = %e,
+                        "billing consumer authorization feed unavailable"
                     );
                 }
             }
@@ -1386,9 +1467,13 @@ fn maintenance_loop(core: &RemoteCore, ready: &mpsc::Sender<Result<(), String>>)
         }
     };
     let mut authorization_synced = false;
+    let mut consumer_auth_synced = false;
+    let mut next_auth_refresh = Instant::now();
     if !core.shutdown.is_set() {
         core.flush_pending(&client);
         core.refresh_authorized_edges(&client, &mut authorization_synced);
+        core.refresh_consumer_credentials(&client, &mut consumer_auth_synced);
+        next_auth_refresh = Instant::now() + core.auth_refresh_interval;
     }
     while !core.shutdown.is_set() {
         core.shutdown.wait(core.retry_interval);
@@ -1397,6 +1482,10 @@ fn maintenance_loop(core: &RemoteCore, ready: &mpsc::Sender<Result<(), String>>)
         }
         core.flush_pending(&client);
         core.refresh_authorized_edges(&client, &mut authorization_synced);
+        if Instant::now() >= next_auth_refresh {
+            core.refresh_consumer_credentials(&client, &mut consumer_auth_synced);
+            next_auth_refresh = Instant::now() + core.auth_refresh_interval;
+        }
     }
 }
 

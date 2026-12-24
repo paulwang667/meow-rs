@@ -18,8 +18,8 @@ use meow_billing::api::{
     BillingIngestState, EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView,
 };
 use meow_billing::{
-    consumer_account, provider_account, AccountStatus, EdgeAuthenticityStore, Ledger, MemoryLedger,
-    NetworkDirectory, RiskPolicy, MIB,
+    consumer_account, provider_account, AccountStatus, EdgeAuthenticityStore, Ledger,
+    MemoryAccountStore, MemoryLedger, NetworkDirectory, RiskPolicy, MIB,
 };
 use meow_common::{BillingError, BillingEvent, BillingSink};
 use meow_iroh::observability::{self, AlertKind};
@@ -141,6 +141,7 @@ impl IngestServer {
                 NetworkDirectory::default(),
             ))) as Arc<dyn BillingEdgeAuthenticity>,
             audit: Arc::new(NoopAudit),
+            accounts: Arc::new(MemoryAccountStore::new()),
         };
         let router = billing_ingest_router(ingest)
             .layer(middleware::from_fn_with_state(Arc::clone(&state), gate));

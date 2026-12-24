@@ -2524,6 +2524,9 @@ pub struct BillingIngestState {
     pub ownership: Arc<dyn BillingEdgeOwnership>,
     pub authenticity: Arc<dyn BillingEdgeAuthenticity>,
     pub audit: Arc<dyn BillingAudit>,
+    /// Account store used for the consumer credential authorization feed and
+    /// the C6 reserve-time revocation check.
+    pub accounts: Arc<dyn AccountStore>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2630,6 +2633,23 @@ async fn post_ingest_reserve(
 ) -> Result<Json<Value>, ApiError> {
     validate_trace_id(&body.trace_id)?;
     validate_credential_hash(&body.credential_hash)?;
+    // C6: a revoked/disabled `self_issued` credential is rejected at the
+    // controller even if a remote gateway still holds a stale snapshot.
+    // Legacy `bound` credentials and static `authentication:` users keep the
+    // pre-existing path unchanged (C8).
+    let snap = state.accounts.snapshot();
+    let is_self_issued = snap
+        .consumer_credentials
+        .iter()
+        .any(|cred| cred.source == "self_issued" && cred.credential_hash == body.credential_hash);
+    if is_self_issued
+        && !snap.consumer_auth_snapshot().entries.iter().any(|entry| {
+            entry.credential_hash == body.credential_hash
+                && entry.proxy_user == body.credential_hash
+        })
+    {
+        return Err(ApiError(StatusCode::CONFLICT, "credential_revoked"));
+    }
     let ledger = Arc::clone(&state.ledger);
     let ts_ms = now_ms();
     tokio::task::spawn_blocking(move || {
@@ -2701,6 +2721,20 @@ async fn get_ingest_authorized_edges(State(state): State<BillingIngestState>) ->
     }))
 }
 
+/// `GET /api/v1/billing/ingest/consumer-credentials` — the active consumer
+/// credential authorization set (P0-1). Gateways poll this with the ingest
+/// token and verify inbound proxy passwords against the domain-separated
+/// digest; no plaintext password or keyed HMAC digest ever leaves the
+/// controller.
+async fn get_ingest_consumer_credentials(State(state): State<BillingIngestState>) -> Json<Value> {
+    let snapshot = state.accounts.snapshot().consumer_auth_snapshot();
+    Json(json!({
+        "version": snapshot.version,
+        "issued_ts_ms": snapshot.issued_ts_ms,
+        "credentials": snapshot.entries,
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EgressReportRequest {
@@ -2763,6 +2797,10 @@ pub fn billing_ingest_router(state: BillingIngestState) -> Router {
         .route(
             "/api/v1/billing/ingest/edges/authorized",
             get(get_ingest_authorized_edges),
+        )
+        .route(
+            "/api/v1/billing/ingest/consumer-credentials",
+            get(get_ingest_consumer_credentials),
         )
         .route(
             "/api/v1/billing/ingest/edges/{edge_id}/egress",

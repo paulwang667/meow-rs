@@ -21,15 +21,15 @@ Date: 2026-12-24
 
 **口径决策（2026-12-24）**：访谈提纲 `docs/specs/consumption-loop-decision-interview.md` 所列待拍板项不再阻塞实施——全部采用本规格默认值，并把可调整项收敛为 `billing.consumption.*` 与 `billing.account.max_consumer_credentials` 配置（见 §11）；安全不变量 C1–C8 不可通过配置关闭。
 
-## 2. 现状事实与断点
+## 2. 原始断点与当前状态
 
-| 断点 | 代码事实 |
+| 原始断点 | 当前状态 |
 |---|---|
-| **消费凭证与网关鉴权不通** | `account.rs:72` 签发 `cred_<36hex>` 不可逆标识，仅写入 `accounts.json` 与 `IdentityGraph`；网关入站用户名来自静态 `authentication: ["user:pass"]`（`meow-config/src/auth.rs:21`），`meow-iroh/src/billing.rs:42` 再对用户名做 `SHA-256` 取前 8 位生成 `cred_<8hex>`，`pool.rs:568` 用它作为账本账户 `consumer:<cred_<8hex>>`。两者格式不通，且网关不知道账号库新签发的凭证，撤销也无法生效。 |
-| **贡献积分无法变成消费额度** | `GET /api/v1/account/wallet`（`account_api.rs:763`）只把 `provider:<owner_id>` 与 `consumer:<credential_hash>` 的 `available` 求和；`ledger.rs` 没有双账户划转接口，代码里也从无给 `consumer:*` 入账的路径，其余额恒为 0。`Ledger::adjust`（`ledger.rs:946`）是单账户 admin 调整，不能替代原子划转。 |
-| **消费端无配置与用量入口** | `/portal` 只有合并流水与凭证管理，没有「获取连接配置」「用量查询」「凭证轮换/吊销」；`POST /api/v1/account/credentials` 只返回 `credential_hash/label/source`，没有可填入客户端的用户名与密码，也没有 `DELETE` 或轮换接口。 |
+| **消费凭证与网关鉴权不通** | **P0-1 已实施**：`cred_<36hex>` 签发同时一次性下发 `ps_<32hex>` 代理密码；账号库保存带 HMAC 密钥的 `proxy_pass_digest` 与入站派生 `inbound_digest`；通过 ingest 授权同步与 `meow_common::consumer_auth` 进程内快照把「用户名 → 入站摘要 → 权威 `credential_hash`」推送到网关与入站鉴权。 |
+| **贡献积分无法变成消费额度** | **P0-2 已实施**：`Ledger::transfer` 单 WAL 帧原子划转、`POST /api/v1/account/transfers` 同主体限额划转、`GET /api/v1/account/wallet` 划转双向分录与 `counterparty`。 |
+| **消费端无配置与用量入口** | **部分实施**：`POST /api/v1/account/credentials` 已一次性返回 `proxy_user`/`proxy_pass`，并新增 `POST .../rotate` 与 `DELETE /api/v1/account/credentials/{credential_hash}`；`GET /api/v1/account/connection`、`GET /api/v1/account/usage` 与 `/portal` 连接配置/用量界面属于 P0-3，待实施。 |
 
-授权同步已有现成通道：`meow-controller/src/billing.rs:243` 的 `sync_gateway_authorization` 在进程内推送可调度 edge 集合与域名黑名单，`meow-iroh/src/remote_billing.rs:1072` 由远端网关轮询 `GET /api/v1/billing/ingest/edges/authorized`。本规格扩展该通道同步消费凭证授权集，不另起一套控制面。
+授权同步复用既有 ingest 通道：`meow-controller/src/billing.rs` 的 `sync_gateway_authorization` 在进程内推送可调度 edge 集合与域名黑名单，`meow-iroh/src/remote_billing.rs` 由远端网关轮询 `GET /api/v1/billing/ingest/edges/authorized`；P0-1 扩展同一通道下发 `GET /api/v1/billing/ingest/consumer-credentials`，不另起一套控制面。
 
 ## 3. 设计不变量
 
@@ -38,7 +38,7 @@ Date: 2026-12-24
 | 编号 | 不变量 |
 |---|---|
 | C1 | 账本账户 ID 不变：`provider:<owner_id>`、`consumer:<credential_hash>`；凭证标识只允许 `cred_<hex>`，且代理用户名中的凭证段必须不含 `-`（避免与 `targeting::parse_username` 的分段语法冲突）。 |
-| C2 | 消费凭证的**明文代理密码**只在签发/轮换响应中返回一次；账号库、WAL、审计、日志、Prometheus 只存/展示 `credential_hash` 与带服务端密钥的密码摘要，绝不落明文。 |
+| C2 | 消费凭证的**明文代理密码**只在签发/轮换响应中返回一次；账号库存 `credential_hash`、带 `hmac_secret` 的 `proxy_pass_digest` 与用于网关验密的域分离 `inbound_digest`（256-bit 随机密码的 SHA-256，离线不可枚举）；WAL、审计、日志、Prometheus 只存/展示 `credential_hash`，绝不落明文；ingest 授权同步只下放入站摘要，不下发 HMAC 摘要或 HMAC 密钥。 |
 | C3 | 划转只在**同一 `subject_id`** 内发生，且只划转源账户 `available = balance - hold - pending`；不得动用 `hold` 或 `pending` 积分。 |
 | C4 | 每笔账本变更原子落一个 WAL 帧，满足 `sum(amount) == 0`；有手续费时满足 `debit = credit + fee`，不凭空产生或销毁积分。 |
 | C5 | 划转与消费结算幂等；`reserve`/`finalize` 仍使用同一 `trace_id` 作为幂等键。 |
@@ -79,7 +79,7 @@ Date: 2026-12-24
 |---|---|---|
 | `credential_hash` | `cred_<36 lowercase hex>`，由 `generate_consumer_credential_hash()` 生成，账号库与 `IdentityGraph` 存明文标识（它本身不可逆） | 账本账户 `consumer:<credential_hash>` 后缀、授权映射主键、审计与 Prometheus 标签 |
 | `proxy_user` | 等于 `credential_hash`（纯 hex 无 `-`），客户端可追加 targeting 后缀如 `cred_<36hex>-region-us` | 代理用户名，与既有 `targeting::parse_username` 语法兼容 |
-| `proxy_pass` | `ps_<32 lowercase hex>` 随机 256-bit，仅在签发/轮换时返回一次；账号库存 `HMAC-SHA256(billing.account.hmac_secret, proxy_pass)` | 代理密码，不落明文、不进日志 |
+| `proxy_pass` | `ps_<32 lowercase hex>` 随机 256-bit，仅在签发/轮换时返回一次；账号库存 `HMAC-SHA256(billing.account.hmac_secret, "consumer-proxy-pass\0" \|\| proxy_pass)` 与 `SHA-256("meow-consumer-inbound\0" \|\| proxy_pass)` | 代理密码，不落明文、不进日志 |
 
 `bound` 模式（绑定平台已签发的外部 `cred_<hex>`，见阶段 D）不生成代理密码，仅用于统一视图与自交易风控；只有 `self_issued` 凭证具备可拨号能力。
 
@@ -95,13 +95,17 @@ pub struct ConsumerCredential {
     pub source: String,                // "self_issued" | "bound"
     pub created_ts_ms: u64,
     #[serde(default)]
-    pub proxy_pass_digest: Option<String>, // HMAC-SHA256，仅 self_issued 有值
+    pub proxy_pass_digest: Option<String>, // 带 hmac_secret 的落盘摘要，仅 self_issued 有值
+    #[serde(default)]
+    pub inbound_digest: Option<String>,    // 域分离 SHA-256，供网关验密
     #[serde(default)]
     pub disabled: bool,
     #[serde(default)]
     pub disabled_ts_ms: Option<u64>,
 }
 ```
+
+`AccountState.consumer_auth_version` 在 `prepare_for_persist` 中随凭证集合变化单调递增，作为授权快照 `version`。
 
 ### 5.3 授权同步通道
 
@@ -117,22 +121,22 @@ pub struct ConsumerCredential {
     {
       "credential_hash": "cred_<36hex>",
       "proxy_user": "cred_<36hex>",
-      "proxy_pass_digest": "<hmac-hex>",
+      "inbound_digest": "<domain-separated-sha256-hex>",
       "disabled": false
     }
   ]
 }
 ```
 
-- 只下发密码**摘要**，不下发明文；`version` 为单调递增版本号，供网关判断是否需要重载。
-- 控制器侧扩展 `sync_gateway_authorization(...)`：签名改为接收 `AccountStore` 快照，在进程内调用 `meow_iroh::set_consumer_auth(Some(snapshot))`。所有会改变凭证集合的操作（签发、轮换、吊销、账号注销、运营强制吊销）必须**先持久化 `accounts.json` 成功，再推送授权集**，推送完成才返回 200。
-- 远端网关在 `RemoteBillingSink` 的授权刷新循环中同时拉取该端点，间隔由 `billing.consumption.auth_refresh_interval_ms` 控制（默认 5000 ms），原子替换内存快照；解析失败时按 `billing.consumption.auth_fail_closed` 降级（默认 `false`：保留上一版快照并告警，不清空全部用户；`true`：拒绝消费拨号）。
-- **二次校验（C6）**：为 `BillingIngestState` 注入消费凭证授权快照（或 `AccountStore`），`POST /api/v1/billing/ingest/reserve` 在写账本前校验 `credential_hash` 是否处于活跃授权集；若不存在或已 `disabled`，直接返回 409 `credential_revoked`。因此远端网关即使缓存尚未收敛，也不会产生未授权的冻结或扣费。
+- 只下发密码**入站摘要**，不下发明文、HMAC 摘要或 HMAC 密钥；`version` 为单调递增版本号。
+- 控制器侧 `ControllerAccountStore` 在 `load_from_disk()` 与每次 `update()` 持久化 `accounts.json` 成功后，调用 `meow_common::consumer_auth::set_consumer_auth(Some(snapshot))`。所有会改变凭证集合的操作（签发、轮换、吊销、账号注销）都**先持久化成功，再推送授权集**；`billing.consumption.enabled: false` 时关闭推送并清空进程内快照。
+- 远端网关在 `RemoteBillingSink` 的维护线程中按 `MEOW_BILLING_AUTH_REFRESH_INTERVAL_MS`（默认 5000 ms，下限 1000 ms）拉取该端点，原子替换 `meow_common::consumer_auth` 进程内快照；解析失败时按 `MEOW_BILLING_AUTH_FAIL_CLOSED`（未设置则继承 `MEOW_BILLING_FAIL_CLOSED`，默认 `false`）降级：保留上一版快照并告警，或标记 `fail_closed` 拒绝消费拨号。
+- **二次校验（C6）**：`BillingIngestState` 注入 `Arc<dyn AccountStore>`，`POST /api/v1/billing/ingest/reserve` 在写账本前对 `source == "self_issued"` 的凭证校验 `credential_hash` 是否处于活跃授权集；若已吊销/禁用，直接返回 409 `credential_revoked`。因此远端网关即使缓存尚未收敛，也不会产生未授权的冻结或扣费；`bound` 凭证与静态 `authentication:` 用户维持 C8 兼容路径。
 
 ### 5.4 网关入站鉴权与计费口径
 
-- `meow-listener` 的 Mixed/HTTP/SOCKS5 入站除静态 `authentication:` / `AuthHardening` 外，增加一个可热更新的 `ConsumerAuthProvider`（`Arc<ConsumerAuthSnapshot>`），按 `(proxy_user, proxy_pass_digest)` 常量时间比对；命中后把 `credential_hash` 写入 `Metadata.in_user`（保持现有 `in_user` 载体与 `IN-USER` 规则匹配不变）。
-- `targeting` 解析：网关按 `in_user` 的前缀优先在授权映射中做最长匹配（如 `cred_<36hex>` 命中 `cred_<36hex>-region-us`），取出权威 `credential_hash`；**禁止再对用户名调用 `credential_hash()` 本地二次哈希**。仅当消费授权快照未启用时，才保留旧静态用户 `SHA-256` 前 8 位的 legacy 路径。
+- `AuthConfig::authenticate_inbound`（`meow-common`）由 `meow-listener` 的 HTTP/SOCKS5 入站调用：先校验静态 `authentication:` / `AuthHardening`，再用 `meow_common::consumer_auth::verify_consumer_auth` 按 `(proxy_user, inbound_digest)` 常量时间比对热更新授权集；两者共享来源白名单、失败限流与成功/失败计数。命中后 `Metadata.in_user` 保留原始 `username`（含 `-region-xx` 等 targeting 后缀），保持 `IN-USER` 规则匹配不变。
+- `targeting` 解析：授权集按 `proxy_user` 最长前缀匹配（如 `cred_<36hex>` 命中 `cred_<36hex>-region-us`），`pool.rs` 通过 `resolve_credential_hash` 取出权威 `credential_hash`；**禁止再对用户名调用 `billing::credential_hash()` 本地二次哈希**。仅当消费授权快照未启用时，才保留旧静态用户 `SHA-256` 前 8 位的 legacy 路径（C8）。
 - `pool.rs` 的 `quota_credential` 与 `reserve` 统一使用解析出的 `credential_hash`；`consumer:<credential_hash>` 与 `/api/v1/account/wallet` 中 `consumers[]` 完全一致。
 - 入站鉴权通过 ≠ 有积分：`reserve` 仍按 `available < hold_amount` 拒绝（`BillingError::InsufficientPoints` → 拒绝拨号），`Suspended` / `RiskRejected` 同样拒绝；`AuthHardening` 的失败限流与来源白名单继续生效。
 
@@ -217,19 +221,19 @@ proxies:
 
 | 方法 | 路径 | 作用域 | 状态 |
 |---|---|---|---|
-| `GET` | `/api/v1/billing/ingest/consumer-credentials` | ingest token | 新增 |
-| `POST` | `/api/v1/billing/ingest/reserve` | ingest token | 扩展：活跃凭证授权集二次校验 |
+| `GET` | `/api/v1/billing/ingest/consumer-credentials` | ingest token | 已实现（P0-1） |
+| `POST` | `/api/v1/billing/ingest/reserve` | ingest token | 已实现：活跃凭证授权集二次校验（P0-1） |
 | `POST` | `/api/v1/account/transfers` | `acc-` + 条款 | 已实现（P0-2） |
-| `GET` | `/api/v1/account/connection` | `acc-` + 条款 | 新增 |
-| `GET` | `/api/v1/account/usage` | `acc-` + 条款 | 新增 |
-| `POST` | `/api/v1/account/credentials` | `acc-` + 条款 | 扩展：一次性返回 `proxy_user`/`proxy_pass` |
-| `POST` | `/api/v1/account/credentials/{credential_hash}/rotate` | `acc-` + 条款 | 新增 |
-| `DELETE` | `/api/v1/account/credentials/{credential_hash}` | `acc-` + 条款 | 新增 |
-| `GET` | `/api/v1/account/wallet` | `acc-` + 条款 | 扩展：划转双向分录与 `counterparty`（已实现 P0-2） |
+| `GET` | `/api/v1/account/connection` | `acc-` + 条款 | P0-3 待实施 |
+| `GET` | `/api/v1/account/usage` | `acc-` + 条款 | P0-3 待实施 |
+| `POST` | `/api/v1/account/credentials` | `acc-` + 条款 | 已实现：一次性返回 `proxy_user`/`proxy_pass`（P0-1） |
+| `POST` | `/api/v1/account/credentials/{credential_hash}/rotate` | `acc-` + 条款 | 已实现（P0-1） |
+| `DELETE` | `/api/v1/account/credentials/{credential_hash}` | `acc-` + 条款 | 已实现（P0-1） |
+| `GET` | `/api/v1/account/wallet` | `acc-` + 条款 | 已实现：划转双向分录与 `counterparty`（P0-2） |
 
 ## 9. 安全、隐私与错误码
 
-- 明文 `proxy_pass` 仅出现在签发/轮换 HTTP 响应体；不写 `accounts.json`、WAL、审计 `diff`、日志或 Prometheus。账号库与 ingest 同步只传 `HMAC-SHA256(hmac_secret, proxy_pass)`，比对使用常量时间。
+- 明文 `proxy_pass` 仅出现在签发/轮换 HTTP 响应体；不写 `accounts.json`、WAL、审计 `diff`、日志或 Prometheus。账号库存带 `hmac_secret` 的 `proxy_pass_digest` 与域分离 `inbound_digest`；ingest 同步只传 `inbound_digest`，入站比对使用常量时间。
 - 运营 `/console` 只展示 `credential_hash`、`label`、`source`、启停与创建时间，不展示任何密码或摘要。
 - 账号注销时同步吊销全部消费凭证并推送授权集；审计仅记 `account_id` 与 `credential_hash`。
 
@@ -259,10 +263,11 @@ proxies:
 8. /portal 统一钱包显示划转与消费双向明细、可用余额与按日用量；390px 六分区无横向溢出。
 ```
 
-自动化测试清单（随实施补齐）：
-- `meow-billing`: `transfer_atomic_conservation_and_idempotency`、`transfer_rejects_pending_and_hold`、`transfer_still_blocks_self_trade`、`consumer_credential_auth_sync_and_revocation`；
-- `meow-iroh`: `gateway_uses_authorized_credential_hash_not_local_digest`；
-- `meow-controller`: ingest 授权同步端到端测试；前端静态与无头浏览器实测（签发一次性密码、划转、连接配置、吊销）。
+自动化测试清单（P0-1 + P0-2 已补齐；P0-3 随界面补齐）：
+- `meow-common`: `consumer_auth::tests::longest_prefix_resolution_and_constant_time_verification`、`auth::tests::inbound_auth_accepts_static_and_consumer_credentials_with_targeting`；
+- `meow-billing`: `transfer_atomic_conservation_and_idempotency_and_wal_replay`、`transfer_rejects_pending_until_maturity`、`transfer_does_not_consume_source_hold`、`transfer_still_blocks_self_trade_points`、`consumer_credential_auth_sync_and_revocation`（签发→授权同步→划转→reserve→轮换/吊销联合验收）；
+- `meow-iroh`: `remote_sink_polls_consumer_credentials_and_installs_auth`（远端授权同步与收敛）；
+- `meow-controller` / 前端：P0-3 连接配置与用量页面静态测试与无头浏览器实测。
 
 ## 11. 配置化口径（按默认定稿，可调）
 
@@ -293,8 +298,8 @@ billing:
 | `billing.consumption.max_per_tx` | `10000` | Q1 | 控制器 → `Ledger::transfer` 策略，启动时加载 |
 | `billing.consumption.max_per_day` | `50000` | Q1 | 同上，按 UTC 日累计 |
 | `billing.consumption.fee_bps` | `0` | Q2 | 同上，`fee = amount * fee_bps / 10000` 向下取整 |
-| `billing.consumption.auth_refresh_interval_ms` | `5000` | Q4 | 网关 `RemoteBillingConfig`；启动加载，下限 1000 ms 防止击穿 ingest |
-| `billing.consumption.auth_fail_closed` | `false` | Q5 | 网关 `RemoteBillingConfig`；`false` 保留上一版快照 + 告警，`true` 同步失败即拒绝消费拨号 |
+| `billing.consumption.auth_refresh_interval_ms` | `5000` | Q4 | 网关 `MEOW_BILLING_AUTH_REFRESH_INTERVAL_MS` → `RemoteBillingConfig.auth_refresh_interval`；启动加载，下限 1000 ms 防止击穿 ingest |
+| `billing.consumption.auth_fail_closed` | `false` | Q5 | 网关 `MEOW_BILLING_AUTH_FAIL_CLOSED` → `RemoteBillingConfig.auth_fail_closed`（未设置则继承 `MEOW_BILLING_FAIL_CLOSED`）；`false` 保留上一版快照 + 告警，`true` 同步失败即拒绝消费拨号 |
 | `billing.consumption.portal_endpoint` / `portal_port` | `null` / `443` | Q6 | 控制器注入 `/api/v1/account/connection` 响应，不硬编码客户端配置 |
 
 **启动校验**：`max_per_tx > 0`、`max_per_day >= max_per_tx`、`0 <= fee_bps < 10000`、`auth_refresh_interval_ms >= 1000`。配置变更走现有配置重载或重启流程，不承诺热更新。
@@ -309,7 +314,7 @@ billing:
 
 ## 12. 实施顺序与后续依赖
 
-**实施顺序**：P0-2 账本划转 + 消费配置注入（**已实施**，纯 backend，无外部依赖；配置落点见 `docs/specs/consumption-config-change-note.md`） → P0-1 授权同步 + 入站鉴权（待实施，依赖账号库字段 + ingest 端点） → P0-3 配置/用量接口与 `/portal` 界面（待实施） → 端到端验收（§10 场景 1–8）→ 通过 `billing.consumption.enabled` 灰度放量。
+**实施顺序**：P0-2 账本划转 + 消费配置注入（**已实施**）与 P0-1 授权同步 + 入站鉴权（**已实施**，两者合并为一个交付任务，联合验收场景 1–7）→ P0-3 配置/用量接口与 `/portal` 界面（待实施，完成场景 8）→ 通过 `billing.consumption.enabled` 灰度放量。配置落点见 `docs/specs/consumption-config-change-note.md`。
 
 **上线前仍为物理待办**：生产 FQDN/TLS 证书（`docs/specs/launch-readiness-checklist.md` SEC-04）、`portal_endpoint` 正式域名与端口、条款补充表述的法务复核；不依赖访谈会议排期。
 

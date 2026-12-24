@@ -27,6 +27,7 @@ use meow_billing::{
     ProviderQuality, RateCard, RateTable, RiskPolicy, TransferPolicy,
     CURRENT_PLATFORM_TERMS_VERSION, MAX_CONSUMER_CREDENTIALS,
 };
+use meow_common::consumer_auth::{self, hash_inbound_proxy_pass, verify_consumer_auth};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -415,6 +416,7 @@ fn fixture() -> Fixture {
         ownership: Arc::clone(&ownership) as Arc<dyn BillingEdgeOwnership>,
         authenticity: Arc::clone(&authenticity) as Arc<dyn BillingEdgeAuthenticity>,
         audit: Arc::clone(&audit) as Arc<dyn BillingAudit>,
+        accounts: Arc::clone(&accounts) as Arc<dyn AccountStore>,
     };
     Fixture {
         router: billing_router(state.clone())
@@ -2134,4 +2136,176 @@ async fn consumption_switch_and_policy_are_configurable() {
     );
     assert_eq!(body["fee"], 5);
     assert_eq!(body["consumer_available"], 135);
+}
+
+/// P0-1 + P0-2 joint acceptance: one natural person self-issues a consumer
+/// credential, transfers matured contribution points into it, dials with the
+/// one-time proxy password, then rotates/revokes with immediate effect.
+#[tokio::test]
+async fn consumer_credential_auth_sync_and_revocation() {
+    consumer_auth::set_consumer_auth(None);
+    let f = fixture();
+    let joined = join_fresh(&f, EDGE1, "owner-u1").await;
+    let dev = joined["device_token"].as_str().unwrap();
+    let code = mint_pair_code(&f, dev).await;
+    let (acc, _) = pair(&f, &code).await;
+
+    // 1. Self-issue returns the proxy user and password exactly once.
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&acc),
+        None,
+        Some(json!({ "label": "laptop" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "issue failed: {body}");
+    let cred = body["credential_hash"].as_str().unwrap().to_owned();
+    let pass = body["proxy_pass"].as_str().unwrap().to_owned();
+    assert_eq!(body["proxy_user"], cred);
+    assert!(cred.starts_with("cred_") && !cred.contains('-'));
+    assert!(pass.starts_with("ps_") && pass.len() == 35);
+    let stored = f
+        .accounts
+        .snapshot()
+        .consumer_credentials
+        .into_iter()
+        .find(|c| c.credential_hash == cred)
+        .unwrap();
+    assert_ne!(stored.proxy_pass_digest.as_deref(), Some(pass.as_str()));
+    assert_eq!(
+        stored.inbound_digest.as_deref(),
+        Some(hash_inbound_proxy_pass(&pass).as_str())
+    );
+
+    // 2. Controller pushes the persisted authorization snapshot in-process.
+    consumer_auth::set_consumer_auth(Some(f.accounts.snapshot().consumer_auth_snapshot()));
+    assert_eq!(
+        verify_consumer_auth(&format!("{cred}-region-us"), &pass),
+        Some(cred.clone())
+    );
+    assert!(verify_consumer_auth(&cred, "ps_wrong").is_none());
+
+    // 3. Ingest authorization feed carries only the inbound digest.
+    let (status, feed, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/ingest/consumer-credentials",
+        Some("ingest-token"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(feed["credentials"][0]["credential_hash"], cred);
+    assert_eq!(feed["credentials"][0]["proxy_user"], cred);
+    assert_eq!(
+        feed["credentials"][0]["inbound_digest"],
+        hash_inbound_proxy_pass(&pass)
+    );
+    assert!(!feed.to_string().contains(&pass));
+
+    // 4. P0-2: transfer matured available points into the consumer account.
+    f.ledger
+        .adjust("provider:owner-u1", 1000, "grant", 1)
+        .unwrap();
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/transfers",
+        Some(&acc),
+        None,
+        Some(json!({
+            "credential_hash": cred,
+            "amount": 400,
+            "idempotency_key": "joint-1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "transfer failed: {body}");
+    assert_eq!(body["consumer_available"], 400);
+
+    // 5. Reserve with the authoritative credential hash succeeds.
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/ingest/reserve",
+        Some("ingest-token"),
+        None,
+        Some(json!({
+            "trace_id": "trace-joint-1",
+            "credential_hash": cred,
+            "hold": default_reserve_points()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reserve failed: {body}");
+
+    // 6. Rotation invalidates the old password immediately and keeps balance.
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        &format!("/api/v1/account/credentials/{cred}/rotate"),
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "rotate failed: {body}");
+    let pass2 = body["proxy_pass"].as_str().unwrap().to_owned();
+    assert_ne!(pass, pass2);
+    consumer_auth::set_consumer_auth(Some(f.accounts.snapshot().consumer_auth_snapshot()));
+    assert!(verify_consumer_auth(&cred, &pass).is_none());
+    assert_eq!(verify_consumer_auth(&cred, &pass2), Some(cred.clone()));
+    let (_, snap) = f.ledger.account(&format!("consumer:{cred}")).unwrap();
+    assert_eq!(snap.balance, 400);
+    assert_eq!(snap.hold, default_reserve_points());
+
+    // 7. Revocation removes inbound access, feed entry, and controller reserve.
+    let (status, body, _) = call(
+        &f.router,
+        "DELETE",
+        &format!("/api/v1/account/credentials/{cred}"),
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "revoke failed: {body}");
+    consumer_auth::set_consumer_auth(Some(f.accounts.snapshot().consumer_auth_snapshot()));
+    assert!(verify_consumer_auth(&cred, &pass2).is_none());
+    let (status, feed, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/billing/ingest/consumer-credentials",
+        Some("ingest-token"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(feed["credentials"].as_array().unwrap().is_empty());
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/ingest/reserve",
+        Some("ingest-token"),
+        None,
+        Some(json!({
+            "trace_id": "trace-joint-2",
+            "credential_hash": cred,
+            "hold": default_reserve_points()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "credential_revoked");
+
+    let dumped = format!("{:?}", f.audit.0.lock().unwrap());
+    assert!(dumped.contains("billing.account.credential.issue"));
+    assert!(dumped.contains("billing.account.credential.rotate"));
+    assert!(dumped.contains("billing.account.credential.revoke"));
+    assert!(!dumped.contains(&pass) && !dumped.contains(&pass2));
+    consumer_auth::set_consumer_auth(None);
 }

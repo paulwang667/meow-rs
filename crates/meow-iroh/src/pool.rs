@@ -565,7 +565,25 @@ impl ProxyAdapter for ResidentialPoolGroup {
         // is cancelled while the reservation is in flight, the discarded task
         // output drops the armed guard and releases the hold immediately
         // rather than leaving it for the reservation TTL sweep.
-        let credential_hash = crate::billing::credential_hash(quota_credential);
+        // P0-1: when the controller has installed a consumer authorization
+        // set, resolve the authoritative `credential_hash` from it instead of
+        // re-hashing the proxy username. Unknown/revoked credentials are
+        // refused before any billing reservation or edge dial. Legacy static
+        // users keep the `SHA-256` 8-hex path when no set is installed.
+        let credential_hash =
+            match meow_common::consumer_auth::resolve_credential_hash(quota_credential) {
+                Some(hash) => hash,
+                None if meow_common::consumer_auth::consumer_auth_enabled() => {
+                    return Err(self.reject_billing(
+                        &targeting,
+                        metadata,
+                        quota_credential,
+                        &trace_id,
+                        "billing authorization rejected: credential revoked",
+                    ));
+                }
+                None => crate::billing::credential_hash(quota_credential),
+            };
         let active_sink = crate::observability::billing_sink();
         let mut reservation = match &active_sink {
             Some(sink) => {

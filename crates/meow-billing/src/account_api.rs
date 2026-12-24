@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::account::{
     generate_access_token, generate_account_id, generate_consumer_credential_hash,
-    generate_pairing_code, generate_refresh_token, hash_contact, mask_contact,
+    generate_pairing_code, generate_proxy_pass, generate_refresh_token, hash_contact, mask_contact,
     validate_consumer_credential_hash, validate_contact, AccountScope, AppealTicket,
     ConsumerCredential, Contact, PairingCode, RefreshSession, ACCESS_TOKEN_PREFIX,
     ACCESS_TOKEN_TTL_MS, CURRENT_PLATFORM_TERMS_VERSION, CURRENT_PRIVACY_VERSION,
@@ -53,6 +53,14 @@ pub fn account_router(state: BillingApiState) -> Router {
         .route(
             "/api/v1/account/credentials",
             get(get_credentials).post(post_credential),
+        )
+        .route(
+            "/api/v1/account/credentials/{credential_hash}/rotate",
+            post(post_rotate_credential),
+        )
+        .route(
+            "/api/v1/account/credentials/{credential_hash}",
+            delete(delete_credential),
         )
         .route("/api/v1/account/claim", post(post_claim))
         .route("/api/v1/account/terms/accept", post(post_accept_terms))
@@ -842,7 +850,9 @@ async fn post_transfer(
         .find_account(&scope.account_id)
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
     if !snap.consumer_credentials.iter().any(|cred| {
-        cred.account_id == scope.account_id && cred.credential_hash == body.credential_hash
+        cred.account_id == scope.account_id
+            && cred.credential_hash == body.credential_hash
+            && !cred.disabled
     }) {
         return Err(ApiError(StatusCode::NOT_FOUND, "credential_not_found"));
     }
@@ -931,6 +941,8 @@ struct ConsumerCredentialView {
     source: String,
     created_ts_ms: u64,
     subject_linked: bool,
+    disabled: bool,
+    can_dial: bool,
 }
 
 async fn get_credentials(
@@ -955,6 +967,8 @@ async fn get_credentials(
                     && link.value == cred.credential_hash
                     && link.subject_id == scope.subject_id
             }),
+            disabled: cred.disabled,
+            can_dial: cred.is_active(),
         })
         .collect();
     Ok(Json(json!({ "credentials": credentials })))
@@ -1056,20 +1070,36 @@ async fn post_credential(
             });
         }
     }
+    let mut proxy_pass: Option<String> = None;
     let updated = state.accounts.update(&mut |snapshot| {
         if let Some(cred) = snapshot.consumer_credentials.iter_mut().find(|cred| {
             cred.account_id == scope.account_id && cred.credential_hash == credential_hash
         }) {
+            if (cred.disabled || cred.inbound_digest.is_none()) && source == "self_issued" {
+                let pass = generate_proxy_pass();
+                cred.set_proxy_pass(&state.account_secret, &pass);
+                proxy_pass = Some(pass);
+            }
             cred.label = label.clone();
             return Ok(());
         }
-        snapshot.consumer_credentials.push(ConsumerCredential {
+        let mut cred = ConsumerCredential {
             account_id: scope.account_id.clone(),
             credential_hash: credential_hash.clone(),
             label: label.clone(),
             source: source.to_owned(),
             created_ts_ms: ts,
-        });
+            proxy_pass_digest: None,
+            inbound_digest: None,
+            disabled: false,
+            disabled_ts_ms: None,
+        };
+        if source == "self_issued" {
+            let pass = generate_proxy_pass();
+            cred.set_proxy_pass(&state.account_secret, &pass);
+            proxy_pass = Some(pass);
+        }
+        snapshot.consumer_credentials.push(cred);
         Ok(())
     });
     if updated.is_err() {
@@ -1096,12 +1126,98 @@ async fn post_credential(
             "label": label,
         })),
     );
-    Ok(Json(json!({
+    let mut response = json!({
         "credential_hash": credential_hash,
         "label": label,
         "source": source,
         "subject_id": scope.subject_id,
+    });
+    if let Some(pass) = proxy_pass {
+        response["proxy_user"] = json!(credential_hash);
+        response["proxy_pass"] = json!(pass);
+    }
+    Ok(Json(response))
+}
+
+/// `POST /api/v1/account/credentials/{credential_hash}/rotate` — replace the
+/// proxy password of a self-issued credential. The old password stops working
+/// as soon as the account store persists and the authorization set is pushed;
+/// the new plaintext is returned once and never stored.
+async fn post_rotate_credential(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+    Path(credential_hash): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, true)?;
+    validate_consumer_credential_hash(credential_hash.trim())
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid_credential_hash"))?;
+    let pass = generate_proxy_pass();
+    state
+        .accounts
+        .update(&mut |snapshot| {
+            let cred = snapshot
+                .consumer_credentials
+                .iter_mut()
+                .find(|cred| {
+                    cred.account_id == scope.account_id
+                        && cred.credential_hash == credential_hash
+                        && cred.source == "self_issued"
+                })
+                .ok_or("credential_not_found")?;
+            cred.set_proxy_pass(&state.account_secret, &pass);
+            Ok(())
+        })
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "credential_not_found"))?;
+    audit(
+        &state,
+        &account_actor(&scope),
+        "billing.account.credential.rotate",
+        &credential_hash,
+        "ok",
+        None,
+    );
+    Ok(Json(json!({
+        "credential_hash": credential_hash,
+        "proxy_user": credential_hash,
+        "proxy_pass": pass,
     })))
+}
+
+/// `DELETE /api/v1/account/credentials/{credential_hash}` — revoke a consumer
+/// credential. Ledger history and balances are retained; the authorization
+/// set is pushed immediately so in-process gateways reject the next dial.
+async fn delete_credential(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+    Path(credential_hash): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, true)?;
+    validate_consumer_credential_hash(credential_hash.trim())
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid_credential_hash"))?;
+    let ts = now_ms();
+    state
+        .accounts
+        .update(&mut |snapshot| {
+            let cred = snapshot
+                .consumer_credentials
+                .iter_mut()
+                .find(|cred| {
+                    cred.account_id == scope.account_id && cred.credential_hash == credential_hash
+                })
+                .ok_or("credential_not_found")?;
+            cred.revoke(ts);
+            Ok(())
+        })
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "credential_not_found"))?;
+    audit(
+        &state,
+        &account_actor(&scope),
+        "billing.account.credential.revoke",
+        &credential_hash,
+        "ok",
+        None,
+    );
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1561,6 +1677,11 @@ async fn post_close(
             snapshot
                 .pairing_codes
                 .retain(|c| c.account_id != scope.account_id);
+            for cred in &mut snapshot.consumer_credentials {
+                if cred.account_id == scope.account_id && !cred.disabled {
+                    cred.revoke(ts);
+                }
+            }
             Ok(())
         })
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "account_not_found"))?;

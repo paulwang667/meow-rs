@@ -1043,6 +1043,9 @@ pub struct ControllerAccountStore {
     path: PathBuf,
     inner: std::sync::RwLock<AccountState>,
     persist_lock: Mutex<()>,
+    /// Push the consumer authorization snapshot into this process after each
+    /// successful persist. Disabled when `billing.consumption.enabled` is false.
+    push_consumer_auth: bool,
 }
 
 impl ControllerAccountStore {
@@ -1051,6 +1054,19 @@ impl ControllerAccountStore {
             path,
             inner: std::sync::RwLock::new(AccountState::default()),
             persist_lock: Mutex::new(()),
+            push_consumer_auth: true,
+        }
+    }
+
+    pub fn without_authorization_push(mut self) -> Self {
+        self.push_consumer_auth = false;
+        self
+    }
+
+    fn sync_consumer_auth(&self) {
+        if self.push_consumer_auth {
+            let snapshot = self.read().consumer_auth_snapshot();
+            meow_common::consumer_auth::set_consumer_auth(Some(snapshot));
         }
     }
 
@@ -1079,6 +1095,7 @@ impl ControllerAccountStore {
         }
         snapshot.canonicalize();
         *self.inner.write().unwrap_or_else(PoisonError::into_inner) = snapshot;
+        self.sync_consumer_auth();
         Ok(true)
     }
 
@@ -1130,11 +1147,16 @@ impl AccountStore for ControllerAccountStore {
             .persist_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut next = self.read().clone();
+        let before = self.read().clone();
+        let mut next = before.clone();
         f(&mut next)?;
-        next.canonicalize();
+        next.prepare_for_persist(&before);
         self.persist(&next)?;
+        let auth_snapshot = next.consumer_auth_snapshot();
         *self.inner.write().unwrap_or_else(PoisonError::into_inner) = next;
+        if self.push_consumer_auth {
+            meow_common::consumer_auth::set_consumer_auth(Some(auth_snapshot));
+        }
         Ok(())
     }
 }
@@ -1325,7 +1347,12 @@ pub fn build(
         .map_err(|e| format!("billing invites load failed: {e}"))?;
     let invites_api: Arc<dyn InviteStore> = Arc::clone(&invites) as _;
     // Unified account state (spec account-system-design.md, Phase A).
-    let accounts = Arc::new(ControllerAccountStore::new(cfg.accounts_path()));
+    let mut accounts = ControllerAccountStore::new(cfg.accounts_path());
+    if !cfg.consumption.enabled {
+        accounts = accounts.without_authorization_push();
+        meow_common::consumer_auth::set_consumer_auth(None);
+    }
+    let accounts = Arc::new(accounts);
     accounts
         .load_from_disk()
         .map_err(|e| format!("billing accounts load failed: {e}"))?;
@@ -1384,6 +1411,7 @@ pub fn build(
                 ownership: Arc::clone(&ownership_api),
                 authenticity: Arc::clone(&authenticity_api),
                 audit: Arc::clone(&audit_api),
+                accounts: Arc::clone(&accounts_api),
             }))
         }
         None => None,

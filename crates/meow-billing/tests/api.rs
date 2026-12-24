@@ -748,6 +748,7 @@ async fn ingest_requires_dedicated_token_and_is_idempotent() {
             NetworkDirectory::default(),
         ))),
         audit: Arc::new(TestAudit::default()),
+        accounts: Arc::new(MemoryAccountStore::new()),
     });
 
     // RBAC tokens and missing tokens are rejected: ingest has its own credential.
@@ -1059,6 +1060,7 @@ async fn ingest_authorized_edges_returns_only_active_agreements() {
             NetworkDirectory::default(),
         ))),
         audit: Arc::new(TestAudit::default()),
+        accounts: Arc::new(MemoryAccountStore::new()),
     });
 
     for token in [None, Some("viewer-token"), Some("wrong")] {
@@ -1315,6 +1317,7 @@ async fn ingest_risk_rejections_are_429_and_pending_credit_is_visible() {
         ownership: Arc::new(TestOwnership::default()),
         authenticity: Arc::clone(&authenticity) as Arc<dyn BillingEdgeAuthenticity>,
         audit: Arc::new(TestAudit::default()),
+        accounts: Arc::new(MemoryAccountStore::new()),
     });
     let router = billing_router(api_state).merge(ingest);
 
@@ -1740,6 +1743,7 @@ async fn compliance_controls_report_review_terms_and_audit() {
         ownership: Arc::clone(&f.ownership) as Arc<dyn BillingEdgeOwnership>,
         authenticity: Arc::clone(&f.authenticity) as Arc<dyn BillingEdgeAuthenticity>,
         audit: Arc::clone(&f.audit) as Arc<dyn BillingAudit>,
+        accounts: Arc::new(MemoryAccountStore::new()),
     });
     let router = f.router.clone().merge(ingest);
 
@@ -2279,6 +2283,7 @@ async fn prometheus_exposes_maturity_and_ingest_failure_metrics() {
             NetworkDirectory::default(),
         ))),
         audit: Arc::new(TestAudit::default()),
+        accounts: Arc::new(MemoryAccountStore::new()),
     });
     for token in [None, Some("wrong-token")] {
         let (status, _, _) = call(

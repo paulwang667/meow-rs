@@ -135,7 +135,7 @@ async fn handle_socks5_inner(
         }
     }
     let in_user: Option<String> = if let Some(auth) = auth
-        .filter(|a| !a.credentials.is_empty())
+        .filter(|a| a.requires_auth())
         .filter(|a| !a.should_skip(&src_addr.ip()))
     {
         if !methods.contains(&USER_PASS_AUTH) {
@@ -172,13 +172,11 @@ async fn handle_socks5_inner(
             return Err("invalid SOCKS5 password encoding".into());
         };
 
-        // SEC-02: when hardening is configured, the gate enforces source
-        // allow-list + failure ban + Argon2id/plaintext verification together.
-        let ok = match auth.hardening.as_ref() {
-            Some(h) => h.authenticate(&src_addr.ip(), username, password),
-            None => auth.credentials.verify(username, password),
-        };
-        if !ok {
+        // SEC-02 + P0-1: static credentials and the controller's hot-updated
+        // consumer credential authorization set share the same source
+        // allow-list, failure ban and Argon2id/plaintext verification gate.
+        let ok = auth.authenticate_inbound(&src_addr.ip(), username, password);
+        if ok.is_none() {
             stream.write_all(&[0x01, 0x01]).await?;
             return Err(format!("SOCKS5 auth failed for user {username:?}").into());
         }

@@ -31,6 +31,7 @@ pub mod billing;
 pub mod chain_health;
 pub mod conn;
 pub mod conn_notes;
+pub mod consumer_auth;
 pub mod controller_file;
 pub mod dial;
 pub mod dns_mode;

@@ -150,7 +150,7 @@ async fn handle_http_inner(
     }
     // Auth check: verify Proxy-Authorization before dispatching.
     let in_user: Option<String> = if let Some(auth) = auth
-        .filter(|a| !a.credentials.is_empty())
+        .filter(|a| a.requires_auth())
         .filter(|a| !a.should_skip(&src_addr.ip()))
     {
         match parse_proxy_authorization(&request.headers) {
@@ -166,11 +166,8 @@ async fn handle_http_inner(
                 return Err("proxy authentication required".into());
             }
             Some((username, password)) => {
-                let ok = match auth.hardening.as_ref() {
-                    Some(h) => h.authenticate(&src_addr.ip(), &username, &password),
-                    None => auth.credentials.verify(&username, &password),
-                };
-                if !ok {
+                let ok = auth.authenticate_inbound(&src_addr.ip(), &username, &password);
+                if ok.is_none() {
                     stream
                         .write_all(
                             b"HTTP/1.1 407 Proxy Authentication Required\r\n\

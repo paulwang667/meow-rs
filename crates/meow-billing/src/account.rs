@@ -13,7 +13,11 @@
 //! HMAC digests plus masked display text.
 
 use hmac::{Hmac, Mac};
+use meow_common::consumer_auth::{
+    hash_inbound_proxy_pass, ConsumerAuthEntry, ConsumerAuthSnapshot, PROXY_PASS_PREFIX,
+};
 use parking_lot::Mutex;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
@@ -71,6 +75,23 @@ pub fn generate_pairing_code() -> String {
 /// consumption. It is an opaque `cred_<hex>` digest, never a plaintext secret.
 pub fn generate_consumer_credential_hash() -> String {
     generate_secret_code(CONSUMER_CREDENTIAL_PREFIX)
+}
+
+/// Generate a 256-bit proxy password (`ps_<32 lowercase hex>`), shown to the
+/// user exactly once at issue/rotation time and never persisted in plaintext.
+pub fn generate_proxy_pass() -> String {
+    let mut bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut bytes);
+    format!("{PROXY_PASS_PREFIX}{}", hex::encode(bytes))
+}
+
+/// Keyed at-rest digest of a consumer proxy password. The gateway receives
+/// only the domain-separated inbound digest, never this HMAC or the password.
+pub fn hash_proxy_pass(secret: &[u8], password: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts any key length");
+    mac.update(b"consumer-proxy-pass\0");
+    mac.update(password.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
 }
 
 /// Only irreversible `cred_<hex>` identifiers may be bound or cross the wire;
@@ -255,15 +276,45 @@ pub struct AppealTicket {
 /// A consumer-side credential bound to the account's `subject_id` in the
 /// identity graph, so contributions and consumption appear in one wallet view
 /// and `same_subject` protects self-trades without touching the ledger.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsumerCredential {
     pub account_id: String,
     pub credential_hash: String,
     pub label: String,
-    /// `"self_issued"` or `"bound"`.
+    /// `"self_issued"` or `"bound"`; only `"self_issued"` can dial.
     pub source: String,
     pub created_ts_ms: u64,
+    /// HMAC-SHA256 of the one-time proxy password (at-rest protection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_pass_digest: Option<String>,
+    /// Domain-separated SHA-256 digest sent to gateways for verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound_digest: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_ts_ms: Option<u64>,
+}
+
+impl ConsumerCredential {
+    pub fn is_active(&self) -> bool {
+        !self.disabled && self.source == "self_issued" && self.inbound_digest.is_some()
+    }
+
+    pub fn set_proxy_pass(&mut self, secret: &[u8], password: &str) {
+        self.proxy_pass_digest = Some(hash_proxy_pass(secret, password));
+        self.inbound_digest = Some(hash_inbound_proxy_pass(password));
+        self.disabled = false;
+        self.disabled_ts_ms = None;
+    }
+
+    pub fn revoke(&mut self, ts_ms: u64) {
+        self.disabled = true;
+        self.disabled_ts_ms = Some(ts_ms);
+        self.inbound_digest = None;
+        self.proxy_pass_digest = None;
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -271,6 +322,10 @@ pub struct ConsumerCredential {
 pub struct AccountState {
     #[serde(default = "default_state_version")]
     pub version: u32,
+    /// Monotonic version of the consumer authorization snapshot, bumped when
+    /// `consumer_credentials` changes (issue / rotate / revoke / close).
+    #[serde(default)]
+    pub consumer_auth_version: u64,
     #[serde(default)]
     pub accounts: Vec<UserAccount>,
     #[serde(default)]
@@ -444,6 +499,42 @@ impl AccountState {
         Ok(())
     }
 
+    /// Prepare a canonical snapshot for persistence, bumping the consumer
+    /// authorization version whenever the credential set changed.
+    pub fn prepare_for_persist(&mut self, previous: &Self) {
+        if self.consumer_credentials != previous.consumer_credentials {
+            self.consumer_auth_version = self.consumer_auth_version.saturating_add(1);
+        }
+        self.canonicalize();
+    }
+
+    /// Build the authorization set pushed to in-process gateways and served
+    /// to remote gateways by the ingest endpoint. Only active `self_issued`
+    /// credentials are included; revoked/rotated ones disappear immediately.
+    pub fn consumer_auth_snapshot(&self) -> ConsumerAuthSnapshot {
+        let entries = self
+            .consumer_credentials
+            .iter()
+            .filter(|cred| cred.is_active())
+            .map(|cred| ConsumerAuthEntry {
+                credential_hash: cred.credential_hash.clone(),
+                proxy_user: cred.credential_hash.clone(),
+                inbound_digest: cred.inbound_digest.clone().unwrap_or_default(),
+                disabled: false,
+            })
+            .collect();
+        ConsumerAuthSnapshot {
+            version: self.consumer_auth_version,
+            issued_ts_ms: self
+                .consumer_credentials
+                .iter()
+                .map(|cred| cred.created_ts_ms.max(cred.disabled_ts_ms.unwrap_or(0)))
+                .max()
+                .unwrap_or(0),
+            entries,
+        }
+    }
+
     /// Canonical, deterministic form for persistence.
     pub fn canonicalize(&mut self) {
         self.version = ACCOUNT_STATE_VERSION;
@@ -503,7 +594,7 @@ impl AccountStore for MemoryAccountStore {
         let mut guard = self.state.lock();
         let mut next = guard.clone();
         f(&mut next)?;
-        next.canonicalize();
+        next.prepare_for_persist(&guard);
         *guard = next;
         Ok(())
     }
@@ -599,6 +690,10 @@ mod tests {
             label: "b".into(),
             source: "bound".into(),
             created_ts_ms: 2,
+            proxy_pass_digest: None,
+            inbound_digest: None,
+            disabled: false,
+            disabled_ts_ms: None,
         });
         state.consumer_credentials.push(ConsumerCredential {
             account_id: "acct_a".into(),
@@ -606,6 +701,10 @@ mod tests {
             label: "a".into(),
             source: "self_issued".into(),
             created_ts_ms: 1,
+            proxy_pass_digest: None,
+            inbound_digest: None,
+            disabled: false,
+            disabled_ts_ms: None,
         });
         state.canonicalize();
         assert_eq!(state.consumer_credentials[0].credential_hash, "cred_aaaa");

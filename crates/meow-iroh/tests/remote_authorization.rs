@@ -14,8 +14,8 @@ use meow_billing::api::{
     EdgeOwnershipChange, EdgeOwnershipView,
 };
 use meow_billing::{
-    AuthenticityPolicy, EdgeAuthenticityStore, Ledger, MemoryLedger, NetworkDirectory,
-    CURRENT_TERMS_VERSION,
+    AuthenticityPolicy, EdgeAuthenticityStore, Ledger, MemoryAccountStore, MemoryLedger,
+    NetworkDirectory, CURRENT_TERMS_VERSION,
 };
 use meow_iroh::remote_billing::{RemoteBillingConfig, RemoteBillingSink};
 use meow_iroh::{enforcement_enabled, is_edge_authorized, set_authorized_edges};
@@ -106,6 +106,13 @@ impl BillingEdgeOwnership for MutableOwnership {
 }
 
 async fn start_server(ownership: Arc<MutableOwnership>) -> SocketAddr {
+    start_server_with_accounts(ownership, Arc::new(MemoryAccountStore::new())).await
+}
+
+async fn start_server_with_accounts(
+    ownership: Arc<MutableOwnership>,
+    accounts: Arc<MemoryAccountStore>,
+) -> SocketAddr {
     let ledger = Arc::new(Ledger::with_store(Box::new(MemoryLedger::default())).unwrap());
     let authenticity = EdgeAuthenticityStore::new(
         Arc::new(NetworkDirectory::default()),
@@ -122,6 +129,7 @@ async fn start_server(ownership: Arc<MutableOwnership>) -> SocketAddr {
         ownership,
         authenticity: Arc::new(authenticity) as Arc<dyn BillingEdgeAuthenticity>,
         audit: Arc::new(NoopAudit),
+        accounts,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -176,6 +184,73 @@ async fn remote_sink_polls_authorized_edges_and_drops_revoked_ones() {
     wait_until(|| enforcement_enabled() && !is_edge_authorized(OTHER)).await;
 
     drop(sink);
+    set_authorized_edges(None);
+    meow_iroh::set_blocked_domains(None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_sink_polls_consumer_credentials_and_installs_auth() {
+    use meow_billing::account::ConsumerCredential;
+    use meow_billing::AccountStore;
+    use meow_common::consumer_auth::{self, verify_consumer_auth};
+
+    const CRED: &str = "cred_abcdef0123456789abcdef0123456789abcdef";
+    const PASS: &str = "ps_0123456789abcdef0123456789abcdef";
+
+    consumer_auth::set_consumer_auth(None);
+    set_authorized_edges(None);
+    let ownership = Arc::new(MutableOwnership::default());
+    ownership.set_active(&[EDGE]);
+    let accounts = Arc::new(MemoryAccountStore::new());
+    let addr = start_server_with_accounts(ownership, Arc::clone(&accounts)).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = RemoteBillingConfig::new(
+        format!("http://{addr}"),
+        INGEST_TOKEN,
+        dir.path().join("spool.json"),
+    );
+    cfg.timeout = Duration::from_millis(1_000);
+    cfg.retry_interval = Duration::from_millis(50);
+    cfg.auth_refresh_interval = Duration::from_millis(1_000);
+    let sink = RemoteBillingSink::spawn(cfg).unwrap();
+
+    accounts
+        .update(&mut |state| {
+            let mut cred = ConsumerCredential {
+                account_id: "acct_remote".into(),
+                credential_hash: CRED.into(),
+                label: "remote".into(),
+                source: "self_issued".into(),
+                created_ts_ms: 1,
+                proxy_pass_digest: None,
+                inbound_digest: None,
+                disabled: false,
+                disabled_ts_ms: None,
+            };
+            cred.set_proxy_pass(&[0u8; 32], PASS);
+            state.consumer_credentials.push(cred);
+            Ok(())
+        })
+        .unwrap();
+
+    wait_until(|| {
+        consumer_auth::consumer_auth_enabled()
+            && verify_consumer_auth(&format!("{CRED}-region-us"), PASS).as_deref() == Some(CRED)
+    })
+    .await;
+    assert!(verify_consumer_auth(CRED, "ps_wrong").is_none());
+
+    accounts
+        .update(&mut |state| {
+            state.consumer_credentials[0].revoke(2);
+            Ok(())
+        })
+        .unwrap();
+    wait_until(|| verify_consumer_auth(CRED, PASS).is_none()).await;
+
+    drop(sink);
+    consumer_auth::set_consumer_auth(None);
     set_authorized_edges(None);
     meow_iroh::set_blocked_domains(None);
 }
