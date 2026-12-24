@@ -91,14 +91,19 @@ impl meow_billing::api::BillingAudit for NoopAudit {
 struct GateState {
     up: AtomicBool,
     auth_delay: Duration,
+    finalize_delay: Duration,
 }
 
 async fn gate(State(state): State<Arc<GateState>>, req: Request<Body>, next: Next) -> Response {
     if !state.up.load(Ordering::SeqCst) {
         return (StatusCode::SERVICE_UNAVAILABLE, "controller down").into_response();
     }
-    if req.uri().path().ends_with("/edges/authorized") && !state.auth_delay.is_zero() {
+    let path = req.uri().path();
+    if path.ends_with("/edges/authorized") && !state.auth_delay.is_zero() {
         tokio::time::sleep(state.auth_delay).await;
+    }
+    if path.ends_with("/finalize") && !state.finalize_delay.is_zero() {
+        tokio::time::sleep(state.finalize_delay).await;
     }
     next.run(req).await
 }
@@ -115,9 +120,18 @@ impl IngestServer {
     }
 
     async fn start_with_auth_delay(ledger: Arc<Ledger>, auth_delay: Duration) -> Self {
+        Self::start_with_delays(ledger, auth_delay, Duration::ZERO).await
+    }
+
+    async fn start_with_delays(
+        ledger: Arc<Ledger>,
+        auth_delay: Duration,
+        finalize_delay: Duration,
+    ) -> Self {
         let state = Arc::new(GateState {
             up: AtomicBool::new(true),
             auth_delay,
+            finalize_delay,
         });
         let ingest = BillingIngestState {
             ledger,
@@ -225,7 +239,7 @@ async fn remote_sink_settles_over_http_and_maps_error_codes() {
 
     // Duplicate finalize is an idempotent 200 settled=false on the wire.
     sink.finalize(event("t-remote-1", 2)).unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_until(|| sink.stats().delivered_total == 2).await;
     let (_, consumer) = ledger.account(&consumer_account(CRED)).unwrap();
     assert_eq!(consumer.balance, 980);
     assert_eq!(
@@ -254,6 +268,7 @@ async fn remote_sink_settles_over_http_and_maps_error_codes() {
     })
     .await;
 
+    wait_until(|| sink.stats().delivered_total == 3).await;
     let stats = sink.stats();
     assert_eq!(stats.pending, 0);
     assert_eq!(stats.spooled_total, 0);
@@ -274,29 +289,44 @@ async fn remote_sink_spools_across_outage_and_restart_then_replays() {
     sink.reserve("t-spool-a", CRED, 160).unwrap();
     sink.reserve("t-spool-b", CRED, 160).unwrap();
 
-    // Controller outage: both finalizes are durably spooled and return Ok.
+    // Controller outage: both finalizes are durably spooled by the delivery
+    // workers after the enqueue calls already returned Ok.
     server.set_up(false);
     let before_alerts = observability::observability().alert_snapshot().len();
     sink.finalize(event("t-spool-a", 2)).unwrap();
     sink.finalize(event("t-spool-b", 2)).unwrap();
+    wait_until(|| {
+        let stats = sink.stats();
+        stats.pending == 2 && stats.spooled_total == 2
+    })
+    .await;
     let stats = sink.stats();
     assert_eq!(stats.pending, 2);
     assert_eq!(stats.spooled_total, 2);
     assert_eq!(stats.spool_errors, 0);
-    let spooled: Vec<BillingEvent> =
+    let mut spooled_ids: Vec<String> =
         serde_json::from_str::<Vec<serde_json::Value>>(&std::fs::read_to_string(&spool).unwrap())
             .unwrap()
             .into_iter()
-            .filter_map(|v| serde_json::from_value(v["event"].clone()).ok())
+            .filter_map(|v| serde_json::from_value::<BillingEvent>(v["event"].clone()).ok())
+            .map(|e| e.trace_id)
             .collect();
-    assert_eq!(spooled.len(), 2);
-    assert_eq!(spooled[0].trace_id, "t-spool-a");
+    spooled_ids.sort();
+    assert_eq!(spooled_ids, vec!["t-spool-a", "t-spool-b"]);
+    // Concurrent workers spool in completion order, so the first offline
+    // alert may name either trace.
     wait_until(|| {
         observability::observability()
             .alert_snapshot()
             .iter()
             .skip(before_alerts)
-            .any(|a| matches!(&a.kind, AlertKind::BillingUnavailable { trace_id } if trace_id == "t-spool-a"))
+            .any(|a| {
+                matches!(
+                    &a.kind,
+                    AlertKind::BillingUnavailable { trace_id }
+                        if trace_id == "t-spool-a" || trace_id == "t-spool-b"
+                )
+            })
     })
     .await;
     // Nothing was settled during the outage; holds remain frozen.
@@ -381,17 +411,23 @@ async fn remote_sink_drops_permanent_errors_and_bounds_spool() {
     let stats: RemoteBillingStats = sink.stats();
     assert_eq!(stats.pending, 0);
 
-    // Outage + max_spool=1: first op spools, second fails with Unavailable.
+    // Outage + max_spool=1: the pool spools one settlement and drops the
+    // other, counting it as a spool error and raising an alert.
     server.set_up(false);
+    let before_alerts = observability::observability().alert_snapshot().len();
     sink.finalize(event("t-overflow-1", 2)).unwrap();
-    assert!(matches!(
-        sink.finalize(event("t-overflow-2", 2)),
-        Err(BillingError::Unavailable)
-    ));
+    sink.finalize(event("t-overflow-2", 2)).unwrap();
+    wait_until(|| {
+        let stats = sink.stats();
+        stats.pending == 1 && stats.spooled_total == 1 && stats.spool_errors == 1
+    })
+    .await;
     let stats = sink.stats();
     assert_eq!(stats.pending, 1);
     assert_eq!(stats.spooled_total, 1);
     assert_eq!(stats.spool_errors, 1);
+    // One alert for the controller outage, one for the dropped overflow op.
+    wait_until(|| observability::observability().alert_snapshot().len() >= before_alerts + 2).await;
     drop(sink);
     server.stop();
 }
@@ -425,6 +461,66 @@ async fn slow_authorization_refresh_does_not_block_online_billing() {
             .is_some_and(|(_, s)| s.balance == 980 && s.hold == 0)
     })
     .await;
+    drop(sink);
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivery_workers_run_in_parallel_and_reserve_stays_responsive() {
+    let ledger = test_ledger();
+    // Every finalize takes 500 ms on the controller: four of them can only
+    // finish in ~500 ms when the pool delivers them concurrently (a serial
+    // worker needs >= 2 s), and a reserve issued meanwhile must not wait.
+    let server = IngestServer::start_with_delays(
+        Arc::clone(&ledger),
+        Duration::ZERO,
+        Duration::from_millis(500),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = remote_config(server.addr, dir.path().join("spool.json"));
+    cfg.timeout = Duration::from_secs(3);
+    cfg.workers = 4;
+    let sink = RemoteBillingSink::spawn(cfg).unwrap();
+
+    for i in 1..=4 {
+        sink.reserve(&format!("t-par-{i}"), CRED, 160).unwrap();
+    }
+    let started = Instant::now();
+    for i in 1..=4 {
+        sink.finalize(event(&format!("t-par-{i}"), 2)).unwrap();
+    }
+    let enqueue_elapsed = started.elapsed();
+    assert!(
+        enqueue_elapsed < Duration::from_millis(200),
+        "finalize must enqueue and return immediately, took {enqueue_elapsed:?}"
+    );
+
+    // Reserve uses its own priority worker and must stay fast while all four
+    // delivery workers are blocked on slow finalize responses.
+    let reserve_started = Instant::now();
+    sink.reserve("t-par-extra", CRED, 160).unwrap();
+    let reserve_elapsed = reserve_started.elapsed();
+    assert!(
+        reserve_elapsed < Duration::from_millis(300),
+        "reserve waited behind slow finalizes: {reserve_elapsed:?}"
+    );
+    sink.release("t-par-extra").unwrap();
+
+    wait_until(|| {
+        sink.stats().delivered_total == 5
+            && sink.stats().pending == 0
+            && ledger
+                .account(&consumer_account(CRED))
+                .is_some_and(|(_, s)| s.balance == 920 && s.hold == 0)
+    })
+    .await;
+    let settle_elapsed = started.elapsed();
+    assert!(
+        settle_elapsed < Duration::from_millis(1_500),
+        "four 500 ms finalizes were serialized: {settle_elapsed:?}"
+    );
+    assert_eq!(sink.stats().spooled_total, 0);
     drop(sink);
     server.stop();
 }
