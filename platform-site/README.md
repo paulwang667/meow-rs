@@ -75,7 +75,10 @@ GitHub Pages 不支持路径改写，若临时托管在 Pages 上，邀请链接
 
 - 邀请 bootstrap 里的 `tos_url` 配成 `https://<平台域名>/terms.html`，客户端「打开平台条款网页」与明细页条款链接即可直达本页。
 - controller 签发的邀请链接形如 `https://<平台域名>/join/inv-<36 hex>`；静态站点按上面的 `/join/*` 改写后即可落地到 `join.html`。
-- 域名确定后，在各页 `<head>` 补 `canonical` 与 `og:url` / `og:image` 绝对地址（当前刻意未硬编码域名）。
+- 正式域名确定后，在各页 `<head>` 补 `canonical` 与 `og:url` / `og:image` 绝对地址（当前刻意未硬编码域名）。
+- 以 `deploy/controller/production.json.example` 为模板填写正式域名的 TLS 证书、`billing.consumption.portal_endpoint`（客户端连接入口）与 `billing.experience.self_invite_gateway_id`（64-hex 网关 edge id），并替换所有 `*.example` 与占位符；未替换的自助邀请网关 id 会在启动校验阶段被拒绝（fail-closed）。
+- 正式发布包请使用 `scripts/release/sign-release.sh` 签名，并将 `download.html#verify` 中的公钥指纹与 `meow_common::release_manifest::PINNED_RELEASE_PUBLIC_KEY_HEX` 保持一致（详见 `docs/runbooks/release-signing.md`）。
+- `terms.html` 第 10 节的运营主体、统一社会信用代码/备案、客服与投诉邮箱目前为占位，正式上线前必须替换并完成法务复核。
 
 ## 文案与合规口径
 
@@ -97,6 +100,6 @@ GitHub Pages 不支持路径改写，若临时托管在 Pages 上，邀请链接
 
 ## 现状与待补
 
-- 安装包尚未公开发布：`download.html` 三个平台卡片均为「按邀请发放 / 准备中」，未放置任何虚构下载按钮。安装包与签名完成后，把卡片替换为真实下载链接并附校验和。
+- 安装包尚未公开发布：`download.html` 三个平台卡片均为「按邀请发放 / 准备中」，未放置任何虚构下载按钮。安装包与签名完成后，把卡片替换为真实下载链接并附 `release-manifest.json`、`release-manifest.sig` 与校验步骤（`download.html#verify` 已就绪）。
 - 本页条款为当前版本（`residential-edge-v1` / `residential-use-v1`）的通俗说明；法律审阅（OBS-06）定稿后同步更新正文与日期。
 - 用户门户（注册、钱包明细、邀请管理、申诉）与运营后台不在本静态站点范围内。

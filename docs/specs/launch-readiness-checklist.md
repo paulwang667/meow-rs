@@ -110,3 +110,19 @@ Status: 汇总清单，2026-12-22
 4. **可选商业化**（不影响代理转发上线）：BILL-01 启用 `billing.enabled` 并配置 WAL/owner/grants/`ingest_token` → 站内侧灰度对账 → P2-1 跨进程 ingest（已完成）→ P2-2 归属与授权（已完成）→ P2-3 风控（已完成）→ P2-4 定价（已完成）→ P2-5 IP 校验（已完成）→ P2-6 运营化（已完成）
 
 内部灰度可在第 1 步完成后启动；对外商业化需第 0、1、2 步全部完成（含 UP-01~04 物理真机执行与生产证书/secret 填写）；第 3 步是发布闸门。
+
+## 八、平台化生产闭环（P0 / P1 / P2）
+
+以下为「喵节点」平台化后的消费闭环与生产配套状态；设计见 `docs/specs/consumption-loop-design.md`，运维见 `docs/runbooks/billing.md`、`docs/runbooks/release-signing.md`、`docs/runbooks/backup-restore.md`。
+
+- [x] **P0 消费闭环**：P0-1 消费凭证接入网关鉴权（双摘要、ingest 授权同步、入站验密、权威 `credential_hash`、轮换/吊销与 C6 二次校验）、P0-2 账本原子划转、P0-3 连接配置与按日用量接口及 `/portal` 界面（`ced9812c` 前的 `277db8d1`、`ced9812c`）。
+- [x] **P1 运营与体验闭环**：站内通知与订阅偏好、用户侧 UTC 日对账与争议窗口、版本化条款/积分规则/公告发布与过渡期、自助邀请限额与防刷，以及 `/portal` 九分区与 `/console` 条款与公告分区（`ced9812c`）。
+- [x] **P2-1 三平台打包与更新签名校验**（`448f1717`）：`scripts/release/sign-release.sh`、`verify-release.sh`、`meow_common::release_manifest`（客户端内置公钥）、`release.yml` 强制签名门禁、`platform-site/download.html#verify` 用户校验指引。
+- [x] **P2-2 备份与恢复演练**（`68db9815`）：`scripts/release/backup-state.sh`、`restore-state.sh`、`drill-backup-restore.sh`，覆盖 `ledger.wal` 与 0600 JSON 状态、AES-256-CBC + HMAC 加密、原子恢复与回滚副本、篡改与权限拒绝。
+- [x] **P2-3 正式域名与公示配置模板**：`deploy/controller/production.json.example`（含 `portal_endpoint`、`self_invite_gateway_id` 占位与启动 fail-closed 校验）、`platform-site/terms.html` 第 10 节运营主体/投诉渠道公示位、`platform-site/README.md` 正式域名反代与衔接说明。
+- [ ] **生产物理放行项（需人工执行，不依赖访谈）**：
+  1. 以真实 FQDN 运行 `deploy/controller/issue-material.sh --server-name <生产 FQDN>` 签发 TLS/mTLS 材料并分发 0600 secret；
+  2. 替换 `production.json.example` 中的 `*.example`、消费网关 `self_invite_gateway_id` 为真实 64-hex edge id，设置 `MEOW_RELEASE_SIGNING_KEY` 与 `MEOW_BACKUP_PASSPHRASE`；
+  3. 在官网各页补 `canonical`/`og:url` 绝对地址，替换 `terms.html` 第 10 节运营主体、统一社会信用代码/备案、客服与投诉邮箱并完成法务复核；
+  4. 执行一次真实环境备份恢复演练与首个带签名 Release 发布；
+  5. 完成 UP-01~04 真机与长稳验证（见 §一）。

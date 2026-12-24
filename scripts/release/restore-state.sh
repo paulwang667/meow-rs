@@ -143,7 +143,7 @@ if "$VERIFY_ONLY"; then
 fi
 
 APPLY_TO="$(cd "$APPLY_TO" && pwd)" || { echo "apply-to directory does not exist" >&2; exit 2; }
-ROLLBACK="$APPLY_TO/.rollback-$(date -u +%Y%m%dT%H%M%SZ)"
+ROLLBACK="$APPLY_TO/.rollback-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 mkdir -m 700 "$ROLLBACK"
 
 for name in $(python3 -c 'import json,sys; print(" ".join(f["name"] for f in json.load(open(sys.argv[1]))["files"]))' "$STAGE/backup-manifest.json"); do

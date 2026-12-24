@@ -1,0 +1,90 @@
+{
+  "listen": "127.0.0.1:9091",
+  "https": {
+    "enabled": true,
+    "cert": "/etc/meow-controller/tls/server.pem",
+    "key": "/etc/meow-controller/tls/server.key",
+    "min_tls_version": "tls13"
+  },
+  "agent_mtls": {
+    "enabled": true,
+    "listen": "0.0.0.0:9092",
+    "ca_cert": "/etc/meow-controller/tls/ca.pem",
+    "cert": "/etc/meow-controller/tls/server.pem",
+    "key": "/etc/meow-controller/tls/server.key",
+    "server_name": "cp.miaonode.example"
+  },
+  "tokens": [
+    {
+      "id": "admin-1",
+      "name": "Ops admin",
+      "role": "admin",
+      "token": { "env": "MEOW_CP_ADMIN_TOKEN" }
+    },
+    {
+      "id": "viewer-1",
+      "name": "Read-only dashboard",
+      "role": "viewer",
+      "token": { "file": "/etc/meow-controller/secrets/viewer.token" }
+    }
+  ],
+  "kernel_endpoints": [
+    {
+      "instance_id": "edge-1",
+      "base_url": "http://127.0.0.1:9090",
+      "secret": { "file": "/etc/meow-controller/secrets/edge-1.token" },
+      "timeout_ms": 10000
+    }
+  ],
+  "heartbeat_ttl_ms": 30000,
+  "drift_interval_secs": 60,
+  "health_sweep_interval_secs": 15,
+  "maintenance_window": { "start_hour": 0, "end_hour": 24 },
+  "billing": {
+    "enabled": true,
+    "wal_dir": "/var/lib/meow-controller/billing",
+    "queue_capacity": 8192,
+    "sweep_interval_secs": 60,
+    "reconcile_interval_secs": 300,
+    "report_interval_secs": 3600,
+    "ingest_token": { "env": "MEOW_CP_BILLING_INGEST_TOKEN" },
+    "authenticity": {
+      "require_verification": true,
+      "terms_version": "residential-use-v1",
+      "blocked_domains": [],
+      "network_table_file": "/etc/meow-controller/networks.json"
+    },
+    "risk": {
+      "per_edge_daily_credit_cap": 1000000,
+      "per_account_daily_reserve_cap": 1000000,
+      "max_tunnel_billable_bytes": 17179869184,
+      "max_concurrent_tunnels": 64,
+      "velocity_window_ms": 60000,
+      "max_settlements_per_window": 30,
+      "circular_window_ms": 600000,
+      "burst_bytes_threshold": 1073741824,
+      "trust_freeze_ms": 86400000
+    },
+    "account": {
+      "hmac_secret": { "env": "MEOW_CP_BILLING_HMAC_SECRET" },
+      "max_consumer_credentials": 10
+    },
+    "consumption": {
+      "enabled": true,
+      "max_per_tx": 10000,
+      "max_per_day": 50000,
+      "fee_bps": 0,
+      "portal_endpoint": "proxy.miaonode.example",
+      "portal_port": 443
+    },
+    "experience": {
+      "dispute_window_days": 7,
+      "self_invite_daily_limit": 3,
+      "self_invite_total_limit": 20,
+      "self_invite_min_account_age_ms": 86400000,
+      "self_invite_gateway_id": "REPLACE_WITH_64_HEX_GATEWAY_EDGE_ID"
+    },
+    "edge_owners": [],
+    "grants": []
+  }
+}

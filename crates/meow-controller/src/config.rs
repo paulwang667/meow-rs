@@ -867,4 +867,47 @@ mod tests {
             serde_json::from_str(r#"{"enabled": true, "consumption": {"unknown": 1}}"#);
         assert!(unknown.is_err());
     }
+
+    #[test]
+    fn production_example_config_deserializes_and_validates_after_placeholder_replacement() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/controller/production.json.example");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let secrets = std::env::temp_dir().join(format!(
+            "meow-controller-prod-example-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&secrets).unwrap();
+        let viewer = secrets.join("viewer.token");
+        let edge = secrets.join("edge-1.token");
+        std::fs::write(&viewer, "test-viewer-token").unwrap();
+        std::fs::write(&edge, "test-edge-token").unwrap();
+        let raw = raw
+            .replace(
+                "/etc/meow-controller/secrets/viewer.token",
+                viewer.to_str().unwrap(),
+            )
+            .replace(
+                "/etc/meow-controller/secrets/edge-1.token",
+                edge.to_str().unwrap(),
+            );
+        let cfg: ControllerConfig = serde_json::from_str(&raw).unwrap();
+        let billing = cfg.billing.as_ref().unwrap();
+        assert!(billing.enabled);
+        assert_eq!(
+            billing.consumption.portal_endpoint.as_deref(),
+            Some("proxy.miaonode.example")
+        );
+        assert_eq!(billing.consumption.portal_port, 443);
+        assert_eq!(billing.experience.dispute_window_days, 7);
+        std::env::set_var("MEOW_CP_ADMIN_TOKEN", "test-admin-token");
+        std::env::set_var("MEOW_CP_BILLING_INGEST_TOKEN", "test-ingest-token");
+        std::env::set_var("MEOW_CP_BILLING_HMAC_SECRET", "test-hmac-secret");
+        // The example intentionally ships a non-hex placeholder so fail-closed
+        // startup validation rejects an unreplaced deployment.
+        assert!(cfg.validate().is_err());
+        let filled = raw.replace("REPLACE_WITH_64_HEX_GATEWAY_EDGE_ID", &"a".repeat(64));
+        let cfg: ControllerConfig = serde_json::from_str(&filled).unwrap();
+        cfg.validate().unwrap();
+    }
 }
