@@ -402,6 +402,16 @@ upgrade threshold, half-close linger releasing the only admission permit and
 admitting a new stream) plus `edge::tests` unit tests for `TCP_NODELAY` and
 the scratch upgrade.
 
+### Multi-connection benchmark (P1-4 input)
+
+The decision benchmark for carrying an edge's streams over 1 vs 2 QUIC
+connections (200 concurrent 512 KiB echo streams on loopback) — scripts,
+commands and the full result tables — is in
+[`docs/benchmarks/p1-4-edge-multi-connection.md`](../../docs/benchmarks/p1-4-edge-multi-connection.md).
+Summary: two connections gave +20–25% loopback throughput at +7–10% CPU per
+byte and +12–16% peak RSS while CPU stayed below 4 of 8 cores. If P1-4 is
+implemented, it should be opt-in (`connections: 1` default).
+
 ## Remote billing (P2-1)
 
 Gateways deployed apart from the controller settle through the controller's
