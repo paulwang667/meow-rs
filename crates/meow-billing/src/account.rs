@@ -337,6 +337,8 @@ impl AccountState {
                     && session.is_active(ts_ms)
                     && ts_ms < session.access_expires_ts_ms
             })
+            // `is_active` also enforces that a revoked session's access token
+            // cannot be used until its 15-minute expiry.
             .and_then(|session| {
                 let account = self.find_account(&session.account_id)?;
                 Some(AccountScope {
@@ -682,6 +684,14 @@ mod tests {
             "owner-a"
         );
         assert!(state.resolve_access(&access_hash, 1000).is_none());
+        // Revoking a session invalidates its access token immediately.
+        store
+            .update(&mut |state| {
+                state.sessions[0].revoked_ts_ms = Some(500);
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.snapshot().resolve_access(&access_hash, 501).is_none());
         assert_eq!(
             state
                 .resolve_refresh(&refresh_hash, 500)

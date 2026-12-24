@@ -1689,3 +1689,175 @@ async fn terms_upgrade_blocks_account_writes_until_reaccepted() {
     .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn login_sessions_list_and_single_session_revocation() {
+    let f = fixture();
+    let joined = join_fresh(&f, EDGE1, "owner-sessions").await;
+    let dev = joined["device_token"].as_str().unwrap();
+    let account_id = joined["account_id"].as_str().unwrap().to_owned();
+
+    let (acc_a, rfr_a) = pair(&f, &mint_pair_code(&f, dev).await).await;
+    let (acc_b, rfr_b) = pair(&f, &mint_pair_code(&f, dev).await).await;
+
+    let (status, body, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/sessions",
+        Some(&acc_a),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sessions = body["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions.iter().filter(|s| s["current"] == true).count(), 1);
+    assert_eq!(sessions.iter().filter(|s| s["revoked"] == true).count(), 0);
+    let serialized = body.to_string();
+    assert!(!serialized.contains("refresh_token_hash"));
+    assert!(!serialized.contains("access_token_hash"));
+    assert!(!serialized.contains("rfr-"));
+    let session_a = sessions.iter().find(|s| s["current"] == true).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (status, body_b, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/sessions",
+        Some(&acc_b),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let session_b = body_b["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["current"] == true)
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(session_a, session_b);
+
+    // Revoke only session B from session A.
+    let (status, revoked, _) = call(
+        &f.router,
+        "DELETE",
+        &format!("/api/v1/account/sessions/{session_b}"),
+        Some(&acc_a),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revoked["ok"], true);
+    assert_eq!(revoked["current"], false);
+    assert!(f.audit.0.lock().unwrap().iter().any(|r| {
+        r.action == "billing.account.session.revoke"
+            && r.target == session_b
+            && r.actor == format!("account:{account_id}")
+    }));
+
+    // Session B is immediately dead for both access and refresh; A is intact.
+    let (status, _, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/me",
+        Some(&acc_b),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/refresh",
+        None,
+        Some(&rfr_b),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/me",
+        Some(&acc_a),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Repeated revocation and cross-account revocation fail closed.
+    let (status, body, _) = call(
+        &f.router,
+        "DELETE",
+        &format!("/api/v1/account/sessions/{session_b}"),
+        Some(&acc_a),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "session_not_found");
+
+    let other = join_fresh(&f, EDGE2, "owner-other").await;
+    let (acc_other, _) = pair(
+        &f,
+        &mint_pair_code(&f, other["device_token"].as_str().unwrap()).await,
+    )
+    .await;
+    let (status, body, _) = call(
+        &f.router,
+        "DELETE",
+        &format!("/api/v1/account/sessions/{session_a}"),
+        Some(&acc_other),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "session_not_found");
+
+    // Revoking the current session clears the refresh cookie and kills access.
+    let (status, revoked, set_cookie) = call(
+        &f.router,
+        "DELETE",
+        &format!("/api/v1/account/sessions/{session_a}"),
+        Some(&acc_a),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revoked["current"], true);
+    assert!(set_cookie.contains("meow_rfr=;"));
+    assert!(set_cookie.contains("Max-Age=0"));
+    let (status, _, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/me",
+        Some(&acc_a),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/refresh",
+        None,
+        Some(&rfr_a),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}

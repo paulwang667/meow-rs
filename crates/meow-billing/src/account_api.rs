@@ -64,6 +64,11 @@ pub fn account_router(state: BillingApiState) -> Router {
         )
         .route("/api/v1/account/devices", get(get_devices))
         .route("/api/v1/account/devices/{device_id}", delete(delete_device))
+        .route("/api/v1/account/sessions", get(get_sessions))
+        .route(
+            "/api/v1/account/sessions/{session_id}",
+            delete(delete_session),
+        )
         .route(
             "/api/v1/account/appeals",
             get(get_appeals).post(post_appeal),
@@ -1228,6 +1233,87 @@ async fn delete_device(
         None,
     );
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Serialize)]
+struct SessionView {
+    session_id: String,
+    created_ts_ms: u64,
+    access_expires_ts_ms: u64,
+    refresh_expires_ts_ms: u64,
+    revoked: bool,
+    current: bool,
+}
+
+/// `GET /api/v1/account/sessions` — list refresh sessions belonging to the
+/// signed-in account, newest first. Never exposes token hashes.
+async fn get_sessions(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let scope = require_account(&headers, &state, true)?;
+    let snap = state.accounts.snapshot();
+    let mut sessions: Vec<SessionView> = snap
+        .sessions
+        .iter()
+        .filter(|s| s.account_id == scope.account_id)
+        .map(|s| SessionView {
+            session_id: s.session_id.clone(),
+            created_ts_ms: s.created_ts_ms,
+            access_expires_ts_ms: s.access_expires_ts_ms,
+            refresh_expires_ts_ms: s.refresh_expires_ts_ms,
+            revoked: s.revoked_ts_ms.is_some(),
+            current: s.session_id == scope.session_id,
+        })
+        .collect();
+    sessions.sort_by(|a, b| {
+        b.created_ts_ms
+            .cmp(&a.created_ts_ms)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    Ok(Json(json!({ "sessions": sessions })))
+}
+
+/// `DELETE /api/v1/account/sessions/{session_id}` — revoke one login session
+/// without touching other devices or the ledger. Revoking the current session
+/// immediately invalidates its access token and clears the refresh cookie.
+async fn delete_session(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let scope = require_account(&headers, &state, true)?;
+    let ts = now_ms();
+    state
+        .accounts
+        .update(&mut |snapshot| {
+            let session = snapshot
+                .sessions
+                .iter_mut()
+                .find(|s| s.session_id == session_id && s.account_id == scope.account_id)
+                .ok_or("session not found")?;
+            if session.revoked_ts_ms.is_some() {
+                return Err("session already revoked".into());
+            }
+            session.revoked_ts_ms = Some(ts);
+            Ok(())
+        })
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "session_not_found"))?;
+    audit(
+        &state,
+        &account_actor(&scope),
+        "billing.account.session.revoke",
+        &session_id,
+        "ok",
+        None,
+    );
+    let current = session_id == scope.session_id;
+    let body = Json(json!({ "ok": true, "current": current }));
+    if current {
+        Ok(with_refresh_cookie(body, "", 0))
+    } else {
+        Ok(body.into_response())
+    }
 }
 
 #[derive(Debug, Deserialize)]
