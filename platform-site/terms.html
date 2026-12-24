@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>条款与隐私 — 喵节点</title>
+<meta name="description" content="喵节点贡献者协议与平台使用条款的通俗说明：共享内容、隐私边界、积分规则、资格审核、暂停与撤销授权。当前版本：residential-edge-v1 / residential-use-v1。">
+<meta name="theme-color" content="#0e8a54">
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<script>
+(function () {
+  var d = document.documentElement;
+  try {
+    var t = localStorage.getItem("mj-theme");
+    if (t !== "light" && t !== "dark") {
+      t = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    }
+    d.setAttribute("data-theme", t);
+  } catch (e) {}
+})();
+</script>
+</head>
+<body>
+<a class="skip-link" href="#main">跳到主要内容</a>
+
+<header class="site-header">
+  <div class="container nav">
+    <a class="brand" href="index.html" aria-label="喵节点首页">
+      <svg class="mark" viewBox="0 0 64 64" aria-hidden="true">
+        <defs>
+          <linearGradient id="mg-nav-t" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#1fb26b"/><stop offset="1" stop-color="#0a6a40"/>
+          </linearGradient>
+        </defs>
+        <rect width="64" height="64" rx="16" fill="url(#mg-nav-t)"/>
+        <path d="M21 32 43 19M21 32l22 13" stroke="#fff" stroke-width="4.6" stroke-linecap="round" fill="none"/>
+        <circle cx="43" cy="19" r="5.8" fill="#fff"/><circle cx="21" cy="32" r="5.8" fill="#fff"/><circle cx="43" cy="45" r="5.8" fill="#fff"/>
+      </svg>
+      <span>喵节点</span>
+      <span class="brand-divider" aria-hidden="true"></span>
+      <span class="brand-tag">闲置算力贡献</span>
+    </a>
+    <nav class="nav-links" aria-label="主导航">
+      <a href="index.html#how">如何贡献</a>
+      <a href="index.html#privacy">安全边界</a>
+      <a href="index.html#points">积分规则</a>
+      <a href="index.html#roadmap">路线图</a>
+      <a href="index.html#faq">常见问题</a>
+      <a href="download.html">下载</a>
+    </nav>
+    <div class="nav-actions">
+      <button class="icon-btn" type="button" data-theme-toggle aria-label="切换到深色模式">
+        <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.65 17.65l1.42 1.42M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.65 6.35l1.42-1.42"/></svg>
+        <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+      </button>
+      <a class="btn btn-ghost btn-sm" href="join.html">已有邀请码</a>
+      <a class="btn btn-primary btn-sm" href="download.html">下载客户端</a>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+  <section class="page-hero">
+    <div class="container">
+      <div class="eyebrow">条款与隐私</div>
+      <h1>先把规则讲明白</h1>
+      <p class="lede">这一页是喵节点当前生效条款的通俗说明，帮你在入网前弄清楚：你共享什么、我们不会做什么、积分怎么算，以及你随时可以怎么退出。</p>
+      <div class="toc" aria-label="本页目录">
+        <a href="#service">服务说明</a>
+        <a href="#share">你共享什么</a>
+        <a href="#privacy">隐私与边界</a>
+        <a href="#points">积分规则</a>
+        <a href="#eligibility">资格与规范</a>
+        <a href="#control">暂停与退出</a>
+        <a href="#audit">数据与审计</a>
+        <a href="#versions">版本与变更</a>
+      </div>
+      <div class="banner accent">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M9 13h6M9 17h6"/></svg>
+        <div>当前版本：贡献者协议 <strong>residential-edge-v1</strong> · 平台使用条款 <strong>residential-use-v1</strong> · 更新日期 2026-12-24。<br>正式入网时，客户端会展示并记录你同意的版本；条款版本升级后需重新确认。</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="page-body">
+    <div class="container">
+      <div class="prose">
+        <section id="service">
+          <h2><span class="no">01</span>服务说明</h2>
+          <p>喵节点是一个<strong>闲置算力贡献平台</strong>。当前开放的是「闲置网络贡献」：在你明确同意后，平台把你家庭宽带的闲置上行接入网络，帮其他用户中转公网流量，并按你的实际贡献向你发放站内积分。</p>
+          <p>未来平台计划接入 <strong>AI 算力贡献</strong>，届时会沿用同一账户与积分体系，并在开放前另行说明玩法与规则。当前阶段平台不收集、也不要求你提供任何算力设备。</p>
+        </section>
+
+        <section id="share">
+          <h2><span class="no">02</span>你共享什么</h2>
+          <ul>
+            <li><strong>共享内容：</strong>仅在你同意后，用家庭宽带帮其他用户中转公网流量，按实际转发情况获得站内积分。</li>
+            <li><strong>不共享的：</strong>你的局域网设备、本机文件、浏览记录与上网内容，都不在共享范围内。</li>
+            <li><strong>不修改系统：</strong>客户端以当前用户身份运行，不占用管理员权限，不修改系统代理、路由或防火墙设置，也不需要端口转发。</li>
+            <li><strong>用量口径：</strong>贡献按实际成功中转的流量与会话结算，而非按安装或在线时长计分。</li>
+          </ul>
+        </section>
+
+        <section id="privacy">
+          <h2><span class="no">03</span>隐私与边界</h2>
+          <ul>
+            <li><strong>不访问局域网：</strong>不扫描、不接触你局域网内的路由器、摄像头、电脑等其他设备。</li>
+            <li><strong>不读取浏览记录：</strong>不采集、不保存你本机的浏览历史或上网内容；只转发经授权的公网目标流量。</li>
+            <li><strong>只转发公网目标：</strong>平台通过目标域名规则与风控限制违规与滥用目标，不对局域网地址提供服务。</li>
+            <li><strong>脱敏处理：</strong>出口 IP 以网段掩码形式（IPv4 /24、IPv6 /64）保存；审计日志不包含原始 IP、明文邀请码或浏览内容。</li>
+            <li><strong>本机数据：</strong>入网配置与密钥仅保存在你的电脑上，文件权限限制为仅当前用户可读写。</li>
+          </ul>
+        </section>
+
+        <section id="points">
+          <h2><span class="no">04</span>积分规则</h2>
+          <ul>
+            <li><strong>三个口径：</strong>客户端展示「可用积分 / 明日可用（冻结中）/ 今日贡献」，其中可用 + 冻结中 = 账户余额。</li>
+            <li><strong>约一天解冻：</strong>新赚积分默认进入冻结期，约 24 小时后转为可用，用于防刷与对账。</li>
+            <li><strong>仅站内闭环：</strong>积分用于在平台内访问他人的节点，<strong>不提现、不交易、不兑换现金</strong>。</li>
+            <li><strong>自交易不计分：</strong>自己的节点不产生积分；同一自然人（包括经设备、出口 IP、凭证等关联识别出的同一主体）消费自己的节点，只释放预扣，不计入贡献。</li>
+            <li><strong>异常不计分：</strong>重复出口、异常流量或命中风控的会话会被暂扣或释放预扣，不产生可消费积分。</li>
+          </ul>
+        </section>
+
+        <section id="eligibility">
+          <h2><span class="no">05</span>资格与使用规范</h2>
+          <ul>
+            <li><strong>住宅网络资格：</strong>出口网络经离线分类，仅普通住宅 / 宽带出口可参与贡献；数据中心 / 机房 ASN、代理或 VPN 出口、无法归类的网络不参与。</li>
+            <li><strong>一出口一节点：</strong>同一出口 IP 不能重复挂接多台设备，避免重复出口刷分。</li>
+            <li><strong>合法合规使用：</strong>不得利用本服务从事违法活动、网络攻击、欺诈或侵害他人权益的行为；不得绕过风控、伪造出口或批量刷单。</li>
+            <li><strong>违规处理：</strong>违反上述规范的，平台可暂停或撤销相关 edge 的贡献资格、不计发或追回异常积分，并保留追究责任的权利。</li>
+            <li><strong>邀请码：</strong>邀请码是入网与授权入口，一次使用、限时、可撤销；仅可由本人使用，不得公开传播或转售。</li>
+          </ul>
+        </section>
+
+        <section id="control">
+          <h2><span class="no">06</span>暂停、退出与撤销</h2>
+          <ul>
+            <li><strong>随时暂停：</strong>你可以随时在客户端暂停贡献，暂停后不再转发任何流量。</li>
+            <li><strong>退出并撤销授权：</strong>在客户端点击「退出并撤销授权」并二次确认后，后台服务会停止并卸载、本机配置与密钥被清除，平台侧授权随即失效。</li>
+            <li><strong>撤销后的影响：</strong>撤销后不再产生新的贡献或积分；已结算积分按平台规则继续有效（法律法规另有规定的除外）。</li>
+            <li><strong>邀请码撤销：</strong>平台可因风控或违规撤销邀请码，撤销后相关授权立即失效。</li>
+          </ul>
+        </section>
+
+        <section id="audit">
+          <h2><span class="no">07</span>数据与审计</h2>
+          <ul>
+            <li><strong>我们记录什么：</strong>为完成结算、防刷与合规审计，平台记录脱敏后的出口网络信息、转发量与积分流水、你接受的协议与条款版本、授权与邀请状态。</li>
+            <li><strong>最小化原则：</strong>审计记录不保存明文邀请码、原始出口 IP 或你的浏览内容；运维与客服视图同样脱敏。</li>
+            <li><strong>用途限制：</strong>上述数据仅用于对账结算、风控反作弊、合规审查与服务改进，不作为其他目的使用。</li>
+          </ul>
+        </section>
+
+        <section id="versions">
+          <h2><span class="no">08</span>版本与变更</h2>
+          <ul>
+            <li><strong>版本化：</strong>每次同意都会记录当时生效的贡献者协议版本与平台条款版本，便于日后追溯。</li>
+            <li><strong>升级需重新确认：</strong>当条款版本更新时，你需要在客户端重新阅读并确认后才能继续贡献；不确认则不会继续参与。</li>
+            <li><strong>平台补充条款：</strong>客户端会同时展示你的平台补充条款与条款网页链接，具体以入网时记录的版本为准。</li>
+            <li><strong>说明性质：</strong>本页是当前版本条款的通俗说明；若与正式协议文本存在差异，以你在入网同意时展示并记录的版本为准。</li>
+          </ul>
+        </section>
+
+        <section id="contact">
+          <h2><span class="no">09</span>疑问与联系</h2>
+          <p>如对条款、资格审核或积分有疑问，可在入网前通过向你发放邀请码的渠道联系平台；已入网用户请以客户端内的提示与公告为准。平台公告与条款更新会在本页与客户端同步体现。</p>
+        </section>
+      </div>
+
+      <section class="section-tight">
+        <div class="cta-band reveal" style="margin-top:32px">
+          <div>
+            <h2>看明白了？</h2>
+            <p>已收到邀请可以直接去入网；想先了解安装方式，也可以看看下载与安装页。</p>
+          </div>
+          <div class="btn-row">
+            <a class="btn btn-primary btn-lg" href="join.html">打开入网指引</a>
+            <a class="btn btn-secondary btn-lg" href="download.html">下载与安装</a>
+          </div>
+        </div>
+      </section>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    <div class="footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="index.html" aria-label="喵节点首页">
+          <svg class="mark" viewBox="0 0 64 64" aria-hidden="true">
+            <defs>
+              <linearGradient id="mg-foot-t" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#1fb26b"/><stop offset="1" stop-color="#0a6a40"/>
+              </linearGradient>
+            </defs>
+            <rect width="64" height="64" rx="16" fill="url(#mg-foot-t)"/>
+            <path d="M21 32 43 19M21 32l22 13" stroke="#fff" stroke-width="4.6" stroke-linecap="round" fill="none"/>
+            <circle cx="43" cy="19" r="5.8" fill="#fff"/><circle cx="21" cy="32" r="5.8" fill="#fff"/><circle cx="43" cy="45" r="5.8" fill="#fff"/>
+          </svg>
+          <span>喵节点</span>
+        </a>
+        <p>闲置算力贡献平台。先从闲置网络开始，未来接入 AI 算力贡献。</p>
+      </div>
+      <div class="footer-col">
+        <h4>平台</h4>
+        <ul>
+          <li><a href="index.html#how">如何贡献</a></li>
+          <li><a href="index.html#privacy">安全边界</a></li>
+          <li><a href="index.html#points">积分规则</a></li>
+          <li><a href="index.html#roadmap">路线图</a></li>
+        </ul>
+      </div>
+      <div class="footer-col">
+        <h4>开始使用</h4>
+        <ul>
+          <li><a href="download.html">下载与安装</a></li>
+          <li><a href="join.html">邀请入网</a></li>
+          <li><a href="index.html#faq">常见问题</a></li>
+        </ul>
+      </div>
+      <div class="footer-col">
+        <h4>条款</h4>
+        <ul>
+          <li><a href="terms.html">条款与隐私</a></li>
+          <li><a href="terms.html#versions">版本与变更</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>© <span data-year>2026</span> 喵节点</span>
+      <span class="foot-privacy">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+        不访问局域网 · 不记录浏览内容 · 积分仅站内闭环
+      </span>
+    </div>
+  </div>
+</footer>
+
+<script src="site.js"></script>
+</body>
+</html>

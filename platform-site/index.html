@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>喵节点 — 把闲置算力，变成站内积分</title>
+<meta name="description" content="喵节点是闲置算力贡献平台：把家里的闲置网络共享出来帮他人中转公网流量，按贡献获得站内积分；未来将接入 AI 算力贡献。不访问局域网、不记录浏览内容，随时可停。">
+<meta name="theme-color" content="#0e8a54">
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="stylesheet" href="styles.css">
+<script>
+(function () {
+  var d = document.documentElement;
+  try {
+    var t = localStorage.getItem("mj-theme");
+    if (t !== "light" && t !== "dark") {
+      t = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    }
+    d.setAttribute("data-theme", t);
+  } catch (e) {}
+})();
+</script>
+</head>
+<body>
+<a class="skip-link" href="#main">跳到主要内容</a>
+
+<header class="site-header">
+  <div class="container nav">
+    <a class="brand" href="index.html" aria-label="喵节点首页">
+      <svg class="mark" viewBox="0 0 64 64" aria-hidden="true">
+        <defs>
+          <linearGradient id="mg-nav-a" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#1fb26b"/><stop offset="1" stop-color="#0a6a40"/>
+          </linearGradient>
+        </defs>
+        <rect width="64" height="64" rx="16" fill="url(#mg-nav-a)"/>
+        <path d="M21 32 43 19M21 32l22 13" stroke="#fff" stroke-width="4.6" stroke-linecap="round" fill="none"/>
+        <circle cx="43" cy="19" r="5.8" fill="#fff"/><circle cx="21" cy="32" r="5.8" fill="#fff"/><circle cx="43" cy="45" r="5.8" fill="#fff"/>
+      </svg>
+      <span>喵节点</span>
+      <span class="brand-divider" aria-hidden="true"></span>
+      <span class="brand-tag">闲置算力贡献</span>
+    </a>
+    <nav class="nav-links" aria-label="主导航">
+      <a href="#how">如何贡献</a>
+      <a href="#privacy">安全边界</a>
+      <a href="#points">积分规则</a>
+      <a href="#roadmap">路线图</a>
+      <a href="#faq">常见问题</a>
+      <a href="download.html">下载</a>
+    </nav>
+    <div class="nav-actions">
+      <button class="icon-btn" type="button" data-theme-toggle aria-label="切换到深色模式">
+        <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.65 17.65l1.42 1.42M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.65 6.35l1.42-1.42"/></svg>
+        <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+      </button>
+      <a class="btn btn-ghost btn-sm" href="join.html">已有邀请码</a>
+      <a class="btn btn-primary btn-sm" href="download.html">下载客户端</a>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero">
+    <div class="container hero-grid">
+      <div>
+        <div class="hero-pill"><span class="dot" aria-hidden="true"></span>闲置算力贡献平台 · 邀请内测中</div>
+        <h1 class="display">把闲置算力，<br><span class="accent-text">变成站内积分</span></h1>
+        <p class="lede">
+          喵节点让你把家里的闲置网络共享出来，帮他人中转公网流量，按实际贡献获得站内积分。
+          未来，闲置 AI 算力也会以同样方式接入。
+        </p>
+        <div class="btn-row">
+          <a class="btn btn-primary btn-lg" href="join.html">
+            已有邀请码，去入网
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+          </a>
+          <a class="btn btn-secondary btn-lg" href="#how">了解如何贡献</a>
+        </div>
+        <div class="hero-note">
+          <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>不访问局域网</span>
+          <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>不记录浏览内容</span>
+          <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="11" width="12" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>无需管理员权限</span>
+        </div>
+      </div>
+
+      <div class="app-mock" role="img" aria-label="喵节点客户端界面示意：运行中，可用积分 12,480，明日可用 2,160，今日贡献 1,350">
+        <div class="app-mock-bar">
+          <svg class="mark" viewBox="0 0 64 64" aria-hidden="true">
+            <defs>
+              <linearGradient id="mg-mock" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#1fb26b"/><stop offset="1" stop-color="#0a6a40"/>
+              </linearGradient>
+            </defs>
+            <rect width="64" height="64" rx="16" fill="url(#mg-mock)"/>
+            <path d="M21 32 43 19M21 32l22 13" stroke="#fff" stroke-width="4.6" stroke-linecap="round" fill="none"/>
+            <circle cx="43" cy="19" r="5.8" fill="#fff"/><circle cx="21" cy="32" r="5.8" fill="#fff"/><circle cx="43" cy="45" r="5.8" fill="#fff"/>
+          </svg>
+          <span class="app-mock-name">喵节点<small>闲置算力贡献</small></span>
+          <span class="app-mock-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+        </div>
+        <div class="app-mock-body">
+          <div class="mock-status">
+            <span class="mock-status-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1" fill="currentColor"/></svg>
+            </span>
+            <div>
+              <strong>运行中 · 正在贡献</strong>
+              <small>关闭窗口不影响后台继续运行</small>
+            </div>
+            <span class="mock-live"><i></i>已连接</span>
+          </div>
+          <div class="mock-metrics">
+            <div class="mock-metric primary">
+              <span>可用积分</span>
+              <b>12,480</b>
+              <small>随时可使用</small>
+            </div>
+            <div class="mock-metric">
+              <span>明日可用（冻结中）</span>
+              <b>2,160</b>
+              <small>约 24 小时解冻</small>
+            </div>
+            <div class="mock-metric">
+              <span>今日贡献</span>
+              <b>1,350</b>
+              <small>按实际转发计</small>
+            </div>
+          </div>
+          <div class="mock-foot">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+            不访问你的局域网，不读取浏览记录；积分仅站内闭环，不提现、不交易，随时可停。
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="trust-strip">
+    <div class="container trust-grid">
+      <div class="trust-item">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        不访问你的局域网
+      </div>
+      <div class="trust-item">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.53 13.53 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><path d="m2 2 20 20"/></svg>
+        不记录浏览内容
+      </div>
+      <div class="trust-item">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
+        无需管理员权限
+      </div>
+      <div class="trust-item">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+        随时暂停或退出
+      </div>
+    </div>
+  </div>
+
+  <section class="section" id="how">
+    <div class="container">
+      <div class="section-head reveal">
+        <div class="eyebrow">如何贡献</div>
+        <h2 class="title">三步开始，之后全自动运行</h2>
+        <p class="lede">不需要命令行、不需要记 EndpointId、不需要配置路由器。填入邀请码，看一页说明，点一次同意。</p>
+      </div>
+      <div class="steps reveal">
+        <div class="step">
+          <span class="step-num">01</span>
+          <span class="step-kicker">安装</span>
+          <h3 class="subtitle">下载并打开喵节点客户端</h3>
+          <p>支持 macOS、Windows 与 Linux。安装无需管理员权限，不需要端口转发，也不改动你的系统网络设置。</p>
+        </div>
+        <div class="step">
+          <span class="step-num">02</span>
+          <span class="step-kicker">入网</span>
+          <h3 class="subtitle">粘贴邀请码，同意并开启</h3>
+          <p>把邀请码或邀请链接粘进客户端，查看本次将记录的协议与条款版本，点一次「同意并开启」即可完成入网，无需注册账号。</p>
+        </div>
+        <div class="step">
+          <span class="step-num">03</span>
+          <span class="step-kicker">贡献</span>
+          <h3 class="subtitle">后台安静运行，按贡献得积分</h3>
+          <p>关闭窗口也会继续在后台运行。随时可以暂停、查看积分与流量明细，或一键「退出并撤销授权」清除本机配置。</p>
+        </div>
+      </div>
+      <div class="callout reveal">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+        <div><strong>双重身份：</strong>你既可以贡献积分，也可以用积分访问别人的节点。自己的节点不产生积分，平台会自动识别并拦截自交易。</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section-tight">
+    <div class="container">
+      <div class="section-head reveal">
+        <div class="eyebrow">贡献什么</div>
+        <h2 class="title">从闲置网络开始，走向 AI 算力</h2>
+        <p class="lede">算力不止一种形态。喵节点先把家庭宽带的闲置上行利用起来，再用同一账户与积分体系承接未来的 AI 算力贡献。</p>
+      </div>
+      <div class="tracks reveal">
+        <article class="track">
+          <div class="track-head">
+            <span class="track-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1" fill="currentColor"/></svg>
+            </span>
+            <h3>闲置网络贡献</h3>
+            <span class="badge" style="margin-left:auto">现已内测</span>
+          </div>
+          <p>在你同意后，用家庭宽带帮其他用户中转公网流量，按实际转发贡献获得站内积分。</p>
+          <ul>
+            <li>只转发公网目标，不访问你的局域网设备</li>
+            <li>只使用闲置带宽，可随时暂停或退出</li>
+            <li>住宅网络资格审核：数据中心、代理 / VPN 出口不参与</li>
+            <li>同一出口不能重复挂接多台设备</li>
+          </ul>
+        </article>
+        <article class="track future">
+          <div class="track-head">
+            <span class="track-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>
+            </span>
+            <h3>AI 算力贡献</h3>
+            <span class="badge badge-muted" style="margin-left:auto">规划中</span>
+          </div>
+          <p>把闲置的 GPU / CPU 算力接入同一平台，用算力贡献换取站内积分。目前尚未开放，具体形态与规则仍在设计中。</p>
+          <ul>
+            <li>未来将支持闲置 AI 算力接入</li>
+            <li>沿用同一账户、积分与隐私边界</li>
+            <li>当前阶段不要求你提供任何算力设备</li>
+            <li>开放时间与参与方式以正式公告为准</li>
+          </ul>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="privacy">
+    <div class="container split">
+      <div class="section-head reveal">
+        <div class="eyebrow">安全与边界</div>
+        <h2 class="title">把边界说清楚，<br>再谈贡献</h2>
+        <p class="lede">共享网络的前提是可信。喵节点只做被明确授权的事，并且让你保留随时退出的控制权。</p>
+        <div class="callout" style="margin-top:24px">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+          <div>客户端页脚常驻同一句承诺：<strong>不访问你的局域网，不记录浏览内容；积分仅站内闭环，不提现、不交易，随时可停。</strong></div>
+        </div>
+      </div>
+      <div class="boundary-grid reveal">
+        <div class="boundary">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path d="m3 3 18 18"/></svg>
+          <h3>不读取浏览记录</h3>
+          <p>不采集、不保存你本机的浏览历史或上网内容；只转发经授权的公网目标流量。</p>
+        </div>
+        <div class="boundary">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20M8 12h8"/></svg>
+          <h3>不访问你的局域网</h3>
+          <p>不扫描、不接触局域网内的路由器、摄像头、电脑等其他设备。</p>
+        </div>
+        <div class="boundary">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>
+          <h3>免管理员权限</h3>
+          <p>以当前用户身份安装与运行，不修改系统代理、路由或防火墙规则。</p>
+        </div>
+        <div class="boundary">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20Z"/></svg>
+          <h3>只转发公网目标</h3>
+          <p>仅中转公网流量，平台通过目标域名规则与风控限制滥用和违规目标。</p>
+        </div>
+        <div class="boundary">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h18M3 12h18M3 17h18"/><path d="M7 3v18M17 3v18" opacity=".35"/></svg>
+          <h3>住宅网络资格审核</h3>
+          <p>出口网络经离线分类，仅普通住宅 / 宽带出口可参与贡献；机房、代理与 VPN 出口不参与。</p>
+        </div>
+        <div class="boundary">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V4h16v3M9 20h6M12 4v16"/></svg>
+          <h3>脱敏审计</h3>
+          <p>出口 IP 以网段掩码形式记录，审计日志不保存原始 IP、邀请码或浏览内容，用于对账与合规追踪。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="points">
+    <div class="container">
+      <div class="section-head reveal">
+        <div class="eyebrow">积分规则</div>
+        <h2 class="title">贡献多少，看得见；<br>积分怎么用，说得清</h2>
+        <p class="lede">客户端只给你看三个关键数字，口径透明，不做黑盒。</p>
+      </div>
+      <div class="points-wrap reveal">
+        <div class="points-cards">
+          <div class="point-card primary">
+            <div>
+              <h3>可用积分</h3>
+              <p>当前可以使用的积分</p>
+            </div>
+            <span class="num">12,480</span>
+          </div>
+          <div class="point-card">
+            <div>
+              <h3>明日可用（冻结中）</h3>
+              <p>新赚积分约 24 小时解冻后可用</p>
+            </div>
+            <span class="num">2,160</span>
+          </div>
+          <div class="point-card">
+            <div>
+              <h3>今日贡献</h3>
+              <p>按当天实际转发量计入</p>
+            </div>
+            <span class="num">1,350</span>
+          </div>
+        </div>
+        <ul class="points-rules">
+          <li>
+            <span class="rule-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg></span>
+            <div><strong>约一天解冻</strong><span>新赚积分默认进入冻结期，约 24 小时后转为可用，用于防刷与对账。</span></div>
+          </li>
+          <li>
+            <span class="rule-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg></span>
+            <div><strong>仅站内闭环</strong><span>积分用于平台内消费他人节点，不提现、不交易、不兑换现金。</span></div>
+          </li>
+          <li>
+            <span class="rule-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4M3 11V9a4 4 0 0 1 4-4h14M7 22l-4-4 4-4M21 13v2a4 4 0 0 1-4 4H3"/></svg></span>
+            <div><strong>自交易不计分</strong><span>自己的节点不产生积分；同一主体（含设备、出口 IP、凭证关联）的自我消费不计入贡献。</span></div>
+          </li>
+          <li>
+            <span class="rule-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg></span>
+            <div><strong>异常不计分</strong><span>重复出口、异常流量或命中风控的会话会被暂扣或释放预扣，不产生可消费积分。</span></div>
+          </li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="roadmap">
+    <div class="container">
+      <div class="section-head reveal">
+        <div class="eyebrow">路线图</div>
+        <h2 class="title">从闲置网络，到 AI 算力</h2>
+        <p class="lede">同一账户、同一积分体系，逐步接入更多可共享的算力形态。</p>
+      </div>
+      <div class="roadmap reveal">
+        <div class="phase now">
+          <div class="phase-top">
+            <span class="phase-when">NOW</span>
+            <span class="badge">邀请内测</span>
+          </div>
+          <h3>闲置网络贡献</h3>
+          <p>共享家庭宽带的闲置上行，为他人中转公网流量；桌面客户端三步入网，后台常驻，按贡献获得积分。</p>
+        </div>
+        <div class="phase future">
+          <div class="phase-top">
+            <span class="phase-when">NEXT</span>
+            <span class="badge badge-muted">规划中</span>
+          </div>
+          <h3>AI 算力贡献</h3>
+          <p>计划把闲置的 GPU / CPU 算力接入同一账户与积分体系。目前尚未开放，不收集、也不要求你提供算力设备。</p>
+        </div>
+        <div class="phase future">
+          <div class="phase-top">
+            <span class="phase-when">LATER</span>
+            <span class="badge badge-muted">探索中</span>
+          </div>
+          <h3>更多算力类型</h3>
+          <p>探索更多可共享的闲置计算与网络资源；具体规则、时间表与参与方式以正式公告为准。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section-tight" id="faq">
+    <div class="container">
+      <div class="section-head reveal">
+        <div class="eyebrow">常见问题</div>
+        <h2 class="title">你可能想先问清楚的事</h2>
+      </div>
+      <div class="faq reveal">
+        <details>
+          <summary>需要 24 小时开着电脑吗？</summary>
+          <p>不需要刻意值守。只要电脑开机、联网且贡献开关打开，后台服务就会自动运行；关闭客户端窗口不影响贡献。离开电脑时可以随时点「暂停贡献」，或直接退出并撤销授权。</p>
+        </details>
+        <details>
+          <summary>会占用很多带宽，影响我正常上网吗？</summary>
+          <p>贡献使用的是你家里的闲置上行带宽，按实际转发量计算积分；不修改系统网络设置。如果影响使用，随时可以在客户端暂停，暂停立即生效。</p>
+        </details>
+        <details>
+          <summary>会看到我的浏览记录或局域网里的设备吗？</summary>
+          <p>不会。喵节点不读取、不记录你的浏览内容，也不访问局域网中的其他设备；只转发经授权的公网目标流量。出口 IP 以掩码形式保存，审计日志不含原始 IP 与浏览内容。</p>
+        </details>
+        <details>
+          <summary>积分能提现、转账或交易吗？</summary>
+          <p>不能。积分仅在站内闭环使用，用来访问平台内其他人的节点；不提现、不交易、不兑换现金。新赚积分约 24 小时解冻后可用。</p>
+        </details>
+        <details>
+          <summary>我家的网络能参与吗？</summary>
+          <p>面向普通家庭宽带住宅出口。数据中心 / 机房 ASN、代理或 VPN 出口不参与；同一出口 IP 也不能重复挂接多台设备。入网后平台会自动做出口网络分类，不符合条件时会给出人话提示。</p>
+        </details>
+        <details>
+          <summary>怎么退出？退出后会怎样？</summary>
+          <p>在客户端点「退出并撤销授权」并二次确认即可：后台服务停止并卸载、本机配置与密钥被清除，平台侧授权随即失效，之后不再产生任何贡献或积分。</p>
+        </details>
+        <details>
+          <summary>没有邀请码怎么办？</summary>
+          <p>目前处于邀请内测阶段，需要邀请码或邀请链接才能入网；没有邀请码暂时无法加入。待开放注册后会在此页面公布。</p>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <section class="section-tight">
+    <div class="container">
+      <div class="cta-band reveal">
+        <div>
+          <h2>准备好把闲置网络<br>变成积分了吗？</h2>
+          <p>已有邀请码可以直接去入网；还没有的话，可以先了解各平台安装方式与条款。</p>
+        </div>
+        <div class="btn-row">
+          <a class="btn btn-primary btn-lg" href="join.html">已有邀请码，去入网</a>
+          <a class="btn btn-secondary btn-lg" href="download.html">下载与安装</a>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    <div class="footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="index.html" aria-label="喵节点首页">
+          <svg class="mark" viewBox="0 0 64 64" aria-hidden="true">
+            <defs>
+              <linearGradient id="mg-foot" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#1fb26b"/><stop offset="1" stop-color="#0a6a40"/>
+              </linearGradient>
+            </defs>
+            <rect width="64" height="64" rx="16" fill="url(#mg-foot)"/>
+            <path d="M21 32 43 19M21 32l22 13" stroke="#fff" stroke-width="4.6" stroke-linecap="round" fill="none"/>
+            <circle cx="43" cy="19" r="5.8" fill="#fff"/><circle cx="21" cy="32" r="5.8" fill="#fff"/><circle cx="43" cy="45" r="5.8" fill="#fff"/>
+          </svg>
+          <span>喵节点</span>
+        </a>
+        <p>闲置算力贡献平台。先从闲置网络开始，未来接入 AI 算力贡献。</p>
+      </div>
+      <div class="footer-col">
+        <h4>平台</h4>
+        <ul>
+          <li><a href="index.html#how">如何贡献</a></li>
+          <li><a href="index.html#privacy">安全边界</a></li>
+          <li><a href="index.html#points">积分规则</a></li>
+          <li><a href="index.html#roadmap">路线图</a></li>
+        </ul>
+      </div>
+      <div class="footer-col">
+        <h4>开始使用</h4>
+        <ul>
+          <li><a href="download.html">下载与安装</a></li>
+          <li><a href="join.html">邀请入网</a></li>
+          <li><a href="index.html#faq">常见问题</a></li>
+        </ul>
+      </div>
+      <div class="footer-col">
+        <h4>条款</h4>
+        <ul>
+          <li><a href="terms.html">条款与隐私</a></li>
+          <li><a href="terms.html#versions">版本与变更</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>© <span data-year>2026</span> 喵节点</span>
+      <span class="foot-privacy">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+        不访问局域网 · 不记录浏览内容 · 积分仅站内闭环
+      </span>
+    </div>
+  </div>
+</footer>
+
+<script src="site.js"></script>
+</body>
+</html>
