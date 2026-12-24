@@ -1,13 +1,19 @@
 //! Double-entry points ledger state machine (spec §6).
 //!
 //! The ledger owns its append-only store, replays it on open, and derives all
-//! balances from entries. Every operation is serialized under one mutex so a
-//! settlement batch is written as a single atomic WAL frame.
+//! balances from entries. Operations are serialized under one mutex for
+//! validation and in-memory state, but WAL durability is handled by a single
+//! writer thread that groups concurrent commits into one `append` (one frame
+//! chunk and one fsync) and only acknowledges callers after the write exists.
+//! A failed WAL write poisons the ledger (fail-stop): every later mutating
+//! operation returns `Storage` until the process restarts and replays the WAL.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use parking_lot::Mutex;
 
@@ -102,7 +108,6 @@ struct PendingLot {
 
 struct State {
     seq: u64,
-    store: Box<dyn LedgerStore>,
     accounts: HashMap<String, Account>,
     snapshots: HashMap<String, AccountSnapshot>,
     entries: Vec<LedgerEntry>,
@@ -135,13 +140,33 @@ struct State {
     counters: LedgerCounters,
 }
 
+/// Oneshot acknowledgment returned by the WAL writer for one commit.
+type CommitWaiter = Receiver<Result<(), BillingError>>;
+
+struct CommitRequest {
+    entries: Vec<LedgerEntry>,
+    reply: SyncSender<Result<(), BillingError>>,
+}
+
 /// Thread-safe in-platform points ledger. Construct with [`Ledger::open`] for
 /// durable WAL storage or [`Ledger::with_store`] for an injected store.
 pub struct Ledger {
     state: Mutex<State>,
+    commit_tx: Mutex<Option<mpsc::Sender<CommitRequest>>>,
+    writer: Mutex<Option<JoinHandle<()>>>,
+    write_fault: Arc<AtomicBool>,
     ingest_requests: AtomicU64,
     ingest_failures: AtomicU64,
     ingest_auth_failures: AtomicU64,
+}
+
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        drop(self.commit_tx.get_mut().take());
+        if let Some(handle) = self.writer.get_mut().take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Ledger {
@@ -198,7 +223,6 @@ impl Ledger {
         let entries = store.replay()?;
         let mut state = State {
             seq: 0,
-            store,
             accounts: HashMap::new(),
             snapshots: HashMap::new(),
             entries: Vec::with_capacity(entries.len()),
@@ -232,11 +256,54 @@ impl Ledger {
         state.counters.matured_lots = state.matured_lots;
         state.counters.matured_points = state.matured_points;
         ensure_account(&mut state, PLATFORM_ACCOUNT, OwnerType::Platform, 0);
+        let (commit_tx, commit_rx) = mpsc::channel();
+        let write_fault = Arc::new(AtomicBool::new(false));
+        let writer_fault = Arc::clone(&write_fault);
+        let writer = std::thread::Builder::new()
+            .name("meow-ledger-wal".into())
+            .spawn(move || run_writer(store, commit_rx, writer_fault))
+            .map_err(|e| BillingError::Storage(format!("failed to spawn WAL writer: {e}")))?;
         Ok(Self {
             state: Mutex::new(state),
+            commit_tx: Mutex::new(Some(commit_tx)),
+            writer: Mutex::new(Some(writer)),
+            write_fault,
             ingest_requests: AtomicU64::new(0),
             ingest_failures: AtomicU64::new(0),
             ingest_auth_failures: AtomicU64::new(0),
+        })
+    }
+
+    fn ensure_writable(&self) -> Result<(), BillingError> {
+        if self.write_fault.load(Ordering::Acquire) {
+            return Err(BillingError::Storage("ledger write failed".into()));
+        }
+        Ok(())
+    }
+
+    /// Enqueue one batch of entries for durability. Must be called while the
+    /// state lock is held so FIFO enqueue order matches `seq` order.
+    fn submit(&self, entries: &[LedgerEntry]) -> Result<CommitWaiter, BillingError> {
+        self.ensure_writable()?;
+        let (reply, waiter) = mpsc::sync_channel(1);
+        let guard = self.commit_tx.lock();
+        let Some(tx) = guard.as_ref() else {
+            return Err(BillingError::Storage("ledger writer stopped".into()));
+        };
+        tx.send(CommitRequest {
+            entries: entries.to_vec(),
+            reply,
+        })
+        .map_err(|_| BillingError::Storage("ledger writer stopped".into()))?;
+        Ok(waiter)
+    }
+
+    /// Block until the writer has durably appended the submitted batch.
+    fn await_commit(waiter: &CommitWaiter) -> Result<(), BillingError> {
+        waiter.recv().unwrap_or_else(|_| {
+            Err(BillingError::Storage(
+                "ledger writer stopped before commit".into(),
+            ))
         })
     }
 
@@ -358,6 +425,7 @@ impl Ledger {
         ts_ms: u64,
     ) -> Result<(), BillingError> {
         let mut state = self.state.lock();
+        self.ensure_writable()?;
         if state.settled.contains_key(event_id) {
             return Err(BillingError::Duplicate(event_id.into()));
         }
@@ -412,6 +480,7 @@ impl Ledger {
         if snap.available < hold_amount {
             return Err(BillingError::InsufficientPoints);
         }
+        let start_seq = state.seq;
         let entry = make_entry(
             &mut state,
             event_id,
@@ -424,8 +493,16 @@ impl Ledger {
             0,
             None,
         );
-        state.store.append(std::slice::from_ref(&entry))?;
+        let waiter = match self.submit(std::slice::from_ref(&entry)) {
+            Ok(waiter) => waiter,
+            Err(e) => {
+                state.seq = start_seq;
+                return Err(e);
+            }
+        };
         apply_entry(&mut state, &entry);
+        drop(state);
+        Self::await_commit(&waiter)?;
         Ok(())
     }
 
@@ -443,7 +520,22 @@ impl Ledger {
     /// spread. Returns `Ok(None)` for a duplicate event (I2) or when a risk
     /// guard releases the hold without settlement (P2-3).
     pub fn finalize(&self, event: &BillingEvent) -> Result<Option<Settlement>, BillingError> {
-        let mut state = self.state.lock();
+        let (waiter, settlement) = {
+            let mut state = self.state.lock();
+            self.finalize_locked(&mut state, event)?
+        };
+        if let Some(waiter) = waiter {
+            Self::await_commit(&waiter)?;
+        }
+        Ok(settlement)
+    }
+
+    fn finalize_locked(
+        &self,
+        state: &mut State,
+        event: &BillingEvent,
+    ) -> Result<(Option<CommitWaiter>, Option<Settlement>), BillingError> {
+        self.ensure_writable()?;
         let actual_bytes = event.bytes_out.saturating_add(event.bytes_in);
         if event.billable_bytes != actual_bytes {
             return Err(BillingError::Invariant(
@@ -451,7 +543,7 @@ impl Ledger {
             ));
         }
         if state.settled.contains_key(event.trace_id.as_str()) {
-            return Ok(None);
+            return Ok((None, None));
         }
         let reservation = state
             .reservations
@@ -469,7 +561,7 @@ impl Ledger {
         // P2-2: attribute the provider by ownership at the moment the tunnel
         // started, not at settlement time. A later owner change or revocation
         // therefore never re-attributes an in-flight or already settled event.
-        let owner = owner_at(&state, &event.edge_id, event.start_ts_ms);
+        let owner = owner_at(state, &event.edge_id, event.start_ts_ms);
         let provider = owner.as_deref().map(provider_account);
         // P1/P2-3 guard: unattributed, unauthorized (no span at start),
         // same-subject (identity graph or `credential == owner`), or
@@ -479,7 +571,7 @@ impl Ledger {
                 .graph
                 .same_subject(&event.credential_hash, owner_id, &event.edge_id)
         });
-        let edge_eligible = edge_eligible_in(&state, &event.edge_id, event.start_ts_ms);
+        let edge_eligible = edge_eligible_in(state, &event.edge_id, event.start_ts_ms);
         let eligible = is_billable(event) && owner.is_some() && !same_subject && edge_eligible;
         if !eligible {
             let reason = if owner.is_some() && is_billable(event) {
@@ -493,24 +585,26 @@ impl Ledger {
             } else {
                 None
             };
-            return self.release_for_risk(
-                &mut state,
+            let waiter = self.release_for_risk(
+                state,
                 event,
                 &reservation.consumer_account,
                 reservation.hold_amount,
                 reason,
-            );
+            )?;
+            return Ok((Some(waiter), None));
         }
         let owner = owner.expect("eligible implies a bound provider");
         let provider = provider.expect("eligible implies a bound provider");
-        if let Some(reason) = risk_release_reason(&state, event, &owner) {
-            return self.release_for_risk(
-                &mut state,
+        if let Some(reason) = risk_release_reason(state, event, &owner) {
+            let waiter = self.release_for_risk(
+                state,
                 event,
                 &reservation.consumer_account,
                 reservation.hold_amount,
                 Some(reason.to_owned()),
-            );
+            )?;
+            return Ok((Some(waiter), None));
         }
         let quote = state.rates.quote(event);
         let debit = quote.debit;
@@ -543,23 +637,24 @@ impl Ledger {
                 .copied()
                 .unwrap_or(0);
             if reserved.saturating_add(top_up) > state.policy.per_account_daily_reserve_cap {
-                return self.release_for_risk(
-                    &mut state,
+                let waiter = self.release_for_risk(
+                    state,
                     event,
                     &reservation.consumer_account,
                     hold,
                     Some("risk:daily_reserve_cap".to_owned()),
-                );
+                )?;
+                return Ok((Some(waiter), None));
             }
         }
         let pending_credit =
-            provider_credit_pending(&state, &provider, &event.edge_id, event.end_ts_ms);
+            provider_credit_pending(state, &provider, &event.edge_id, event.end_ts_ms);
         let start_seq = state.seq;
         let mut batch = Vec::with_capacity(5);
         let mut entries = Vec::with_capacity(5);
         if top_up > 0 {
             let mut entry = make_entry(
-                &mut state,
+                state,
                 &event.trace_id,
                 &reservation.consumer_account,
                 EntryKind::Reservation,
@@ -575,7 +670,7 @@ impl Ledger {
             entries.push(entry);
         }
         let mut capture = make_entry(
-            &mut state,
+            state,
             &event.trace_id,
             &reservation.consumer_account,
             EntryKind::Capture,
@@ -592,7 +687,7 @@ impl Ledger {
         entries.push(capture);
         if unused > 0 {
             let mut release = make_entry(
-                &mut state,
+                state,
                 &event.trace_id,
                 &reservation.consumer_account,
                 EntryKind::Release,
@@ -608,7 +703,7 @@ impl Ledger {
             entries.push(release);
         }
         let mut provider_credit = make_entry(
-            &mut state,
+            state,
             &event.trace_id,
             &provider,
             EntryKind::Credit,
@@ -626,7 +721,7 @@ impl Ledger {
                 Some(event.end_ts_ms.saturating_add(state.policy.trust_freeze_ms));
         }
         let mut platform_fee = make_entry(
-            &mut state,
+            state,
             &event.trace_id,
             PLATFORM_ACCOUNT,
             EntryKind::PlatformFee,
@@ -643,34 +738,41 @@ impl Ledger {
         entries.push(provider_credit);
         entries.push(platform_fee);
 
-        if let Err(e) = state.store.append(&batch) {
-            state.seq = start_seq;
-            return Err(e);
-        }
-        state.seq = start_seq + batch.len() as u64;
+        let waiter = match self.submit(&batch) {
+            Ok(waiter) => waiter,
+            Err(e) => {
+                state.seq = start_seq;
+                return Err(e);
+            }
+        };
         state.counters.seq = state.seq;
         for entry in &entries {
-            apply_entry(&mut state, entry);
+            apply_entry(state, entry);
         }
         state
             .settled
             .insert(event.trace_id.clone(), event.billable_bytes);
         state.counters.settled_events = state.settled.len() as u64;
-        Ok(Some(Settlement {
-            debit,
-            credit,
-            fee,
-            consumer_account: reservation.consumer_account,
-            provider_account: provider,
-            billable_bytes: event.billable_bytes,
-            rate_id: quote.rate_id.clone(),
-            rate_version: quote.rate_version,
-            rated_bytes: quote.rated_bytes,
-            consumer_coeff_bps: quote.consumer_coeff_bps,
-            provider_coeff_bps: quote.provider_coeff_bps,
-        }))
+        Ok((
+            Some(waiter),
+            Some(Settlement {
+                debit,
+                credit,
+                fee,
+                consumer_account: reservation.consumer_account,
+                provider_account: provider,
+                billable_bytes: event.billable_bytes,
+                rate_id: quote.rate_id.clone(),
+                rate_version: quote.rate_version,
+                rated_bytes: quote.rated_bytes,
+                consumer_coeff_bps: quote.consumer_coeff_bps,
+                provider_coeff_bps: quote.provider_coeff_bps,
+            }),
+        ))
     }
 
+    /// Queue a hold release that mints nothing (risk, compliance, or
+    /// non-billable outcome). The caller waits for durability after unlocking.
     fn release_for_risk(
         &self,
         state: &mut State,
@@ -678,7 +780,7 @@ impl Ledger {
         consumer_account: &str,
         hold_amount: i64,
         reason: Option<String>,
-    ) -> Result<Option<Settlement>, BillingError> {
+    ) -> Result<CommitWaiter, BillingError> {
         if let Some(code) = reason.as_deref() {
             if code.starts_with("risk:") {
                 tracing::warn!(
@@ -694,6 +796,7 @@ impl Ledger {
                 );
             }
         }
+        let start_seq = state.seq;
         let release = make_entry(
             state,
             &event.trace_id,
@@ -706,20 +809,28 @@ impl Ledger {
             0,
             reason,
         );
-        state.store.append(std::slice::from_ref(&release))?;
+        let waiter = match self.submit(std::slice::from_ref(&release)) {
+            Ok(waiter) => waiter,
+            Err(e) => {
+                state.seq = start_seq;
+                return Err(e);
+            }
+        };
         apply_entry(state, &release);
-        Ok(None)
+        Ok(waiter)
     }
 
     /// Release an open reservation; returns `false` if none or already settled.
     pub fn release(&self, event_id: &str, ts_ms: u64) -> Result<bool, BillingError> {
         let mut state = self.state.lock();
+        self.ensure_writable()?;
         let Some(reservation) = state.reservations.get(event_id).cloned() else {
             return Ok(false);
         };
         if reservation.captured {
             return Ok(false);
         }
+        let start_seq = state.seq;
         let entry = make_entry(
             &mut state,
             event_id,
@@ -732,8 +843,16 @@ impl Ledger {
             0,
             None,
         );
-        state.store.append(std::slice::from_ref(&entry))?;
+        let waiter = match self.submit(std::slice::from_ref(&entry)) {
+            Ok(waiter) => waiter,
+            Err(e) => {
+                state.seq = start_seq;
+                return Err(e);
+            }
+        };
         apply_entry(&mut state, &entry);
+        drop(state);
+        Self::await_commit(&waiter)?;
         Ok(true)
     }
 
@@ -761,6 +880,7 @@ impl Ledger {
     /// Appends one immutable `Mature` entry per credit lot.
     pub fn mature_pending(&self, now_ms: u64) -> Result<MatureReport, BillingError> {
         let mut state = self.state.lock();
+        self.ensure_writable()?;
         let due: Vec<u64> = state
             .pending_lots
             .iter()
@@ -803,15 +923,19 @@ impl Ledger {
             state.seq = start_seq;
             return Ok(report);
         }
-        if let Err(e) = state.store.append(&batch) {
-            state.seq = start_seq;
-            return Err(e);
-        }
-        state.seq = start_seq + batch.len() as u64;
+        let waiter = match self.submit(&batch) {
+            Ok(waiter) => waiter,
+            Err(e) => {
+                state.seq = start_seq;
+                return Err(e);
+            }
+        };
         state.counters.seq = state.seq;
         for entry in &batch {
             apply_entry(&mut state, entry);
         }
+        drop(state);
+        Self::await_commit(&waiter)?;
         Ok(report)
     }
 
@@ -831,12 +955,14 @@ impl Ledger {
             ));
         }
         let mut state = self.state.lock();
+        self.ensure_writable()?;
         ensure_account(&mut state, account_id, owner_type_of(account_id), ts_ms);
         let snap = state.snapshots[account_id];
         let floor = snap.hold.max(0);
         if amount < 0 && snap.balance.saturating_add(amount) < floor {
             return Err(BillingError::InsufficientPoints);
         }
+        let start_seq = state.seq;
         let event_id = format!("rev:{}", state.seq);
         let entry = make_entry(
             &mut state,
@@ -850,8 +976,16 @@ impl Ledger {
             0,
             Some(reason.to_owned()),
         );
-        state.store.append(std::slice::from_ref(&entry))?;
+        let waiter = match self.submit(std::slice::from_ref(&entry)) {
+            Ok(waiter) => waiter,
+            Err(e) => {
+                state.seq = start_seq;
+                return Err(e);
+            }
+        };
         apply_entry(&mut state, &entry);
+        drop(state);
+        Self::await_commit(&waiter)?;
         Ok(())
     }
 
@@ -985,6 +1119,91 @@ impl Ledger {
             }
         }
         diff
+    }
+}
+
+/// WAL writer thread. Drains every commit already queued, packs whole
+/// operations into JSON frames no larger than [`crate::wal::MAX_FRAME_BYTES`]
+/// (an operation's entries are never split across frames), calls
+/// [`LedgerStore::append`] once per chunk and only then acknowledges the
+/// waiting callers. The first append failure poisons the ledger; queued
+/// waiters see their reply channels closed and map that to `Storage`.
+#[allow(clippy::needless_pass_by_value)]
+fn run_writer(
+    mut store: Box<dyn LedgerStore>,
+    rx: Receiver<CommitRequest>,
+    fault: Arc<AtomicBool>,
+) {
+    while let Ok(first) = rx.recv() {
+        let mut requests = vec![first];
+        while let Ok(next) = rx.try_recv() {
+            requests.push(next);
+        }
+        let mut chunk: Vec<LedgerEntry> = Vec::new();
+        let mut waiters: Vec<SyncSender<Result<(), BillingError>>> = Vec::new();
+        let mut chunk_bytes = 2usize;
+        for request in requests {
+            let body = match serde_json::to_vec(&request.entries) {
+                Ok(body) => body,
+                Err(e) => {
+                    // The caller already applied these entries in memory, so a
+                    // rejected commit must poison the ledger (fail-stop).
+                    fault.store(true, Ordering::Release);
+                    let _ = request.reply.send(Err(BillingError::Storage(format!(
+                        "WAL serialization failed: {e}"
+                    ))));
+                    return;
+                }
+            };
+            let inner = body.len().saturating_sub(2);
+            if inner + 2 > crate::wal::MAX_FRAME_BYTES {
+                fault.store(true, Ordering::Release);
+                let _ = request.reply.send(Err(BillingError::Storage(
+                    "WAL frame exceeds size limit".into(),
+                )));
+                return;
+            }
+            let extra = if chunk.is_empty() { inner } else { inner + 1 };
+            if !chunk.is_empty() && chunk_bytes + extra > crate::wal::MAX_FRAME_BYTES {
+                if append_chunk(store.as_mut(), &chunk, &mut waiters, &fault).is_err() {
+                    return;
+                }
+                chunk.clear();
+                chunk_bytes = 2;
+            }
+            chunk.extend(request.entries);
+            chunk_bytes += extra;
+            waiters.push(request.reply);
+        }
+        if !chunk.is_empty() && append_chunk(store.as_mut(), &chunk, &mut waiters, &fault).is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn append_chunk(
+    store: &mut dyn LedgerStore,
+    chunk: &[LedgerEntry],
+    waiters: &mut Vec<SyncSender<Result<(), BillingError>>>,
+    fault: &AtomicBool,
+) -> Result<(), ()> {
+    match store.append(chunk) {
+        Ok(()) => {
+            for waiter in waiters.drain(..) {
+                let _ = waiter.send(Ok(()));
+            }
+            Ok(())
+        }
+        Err(err) => {
+            fault.store(true, Ordering::Release);
+            let message = format!("{err}");
+            tracing::error!(error = %message, "ledger WAL append failed; failing pending commits");
+            for waiter in waiters.drain(..) {
+                let _ = waiter.send(Err(BillingError::Storage(message.clone())));
+            }
+            Err(())
+        }
     }
 }
 
