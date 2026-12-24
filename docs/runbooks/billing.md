@@ -19,7 +19,8 @@
 | `reconcile_interval_secs` | `300` | 周期对账：audit vs ledger 差异告警（P2-6） |
 | `report_interval_secs` | `3600` | 日结报表任务检查周期；每个 UTC 日只发布一次（P2-6） |
 | `ingest_token` | 必填才能启用 ingest | 专用网关 ingest Bearer token（`SecretRef`，与 RBAC 分离） |
-| `ownership_file` / `identities_file` / `rates_file` / `authenticity_file` / `invites_file` | `wal_dir/*.json` | 归属、身份图谱、费率表、合规状态、一次性邀请码持久化（0600；P3） |
+| `ownership_file` / `identities_file` / `rates_file` / `authenticity_file` / `invites_file` / `accounts_file` | `wal_dir/*.json` | 归属、身份图谱、费率表、合规状态、一次性邀请码、账号与凭证持久化（0600；P3 / 阶段 A） |
+| `account.hmac_secret` | 未配置（进程内零键） | 联系方式 HMAC-SHA256 摘要密钥（`SecretRef`）；生产部署应配置以保证重启后联系方式可比对 |
 | `authenticity` | `require_verification: true` | 离线网络表 `network_table_file`、条款版本、目标域名黑名单 |
 | `risk` | 默认整数限额 | 信任冻结期 `trust_freeze_ms`（默认 24h）、日计分/预扣上限等 |
 
@@ -139,11 +140,11 @@ spool 文件为追加日志（JSONL，目录 0700、文件 0600）：每条 fina
 
 ### 贡献者门户（`/portal`）
 
-> **状态（2026-12-24 决策）：已冻结，不再追加功能。** 首版与桌面 GUI 的数据重叠度较高（汇总指标、设备信息、撤销授权在两端都有），且门户依赖的 `wlt-` 令牌只存在本机 `~/.meow/edge.json`，换机/重装后拿不到令牌，无法承担跨机查账。等账号体系（邮箱/手机号登录，令牌降级为设备凭证）落地后再一并重启：届时门户收窄为 GUI 看不到的能力（积分流水明细、合规资格与原因、同 owner 多设备列表），并去掉与 GUI 重复的概览指标与撤销入口。在此之前只做缺陷修复，不新增区块或接口。统一账号体系方案见 `docs/specs/account-system-design.md`（Proposed，尚未实施）。
+> **状态（2026-12-24 决策）：已冻结，不再追加功能。** 首版与桌面 GUI 的数据重叠度较高（汇总指标、设备信息、撤销授权在两端都有），且门户依赖的 `wlt-` 令牌只存在本机 `~/.meow/edge.json`，换机/重装后拿不到令牌，无法承担跨机查账。等账号体系（入网自动建账号 + 设备凭证 + 一键配对码，普通用户不使用 OTP）落地后再一并重启：届时门户收窄为 GUI 看不到的能力（跨机配对、积分流水明细、合规资格与原因、同 owner 多设备列表），并去掉与 GUI 重复的概览指标与撤销入口。在此之前只做缺陷修复，不新增区块或接口。统一账号体系方案见 `docs/specs/account-system-design.md`；阶段 A 后端基座已实施，门户解冻属阶段 B。
 
 `meow-controller` 同样内置单文件静态页（`crates/meow-controller/static/portal.html`，`src/portal.rs` 打包并在 `/portal`、`/portal/` 提供），面向边缘贡献者本人；外壳不携带数据、不鉴权。用户输入加入时下发的只读钱包令牌（`wlt-…`，见阶段 2 GUI 说明）后，令牌仅存 `sessionStorage`，经 `Authorization: Bearer` 调用 **wallet 作用域**接口，不接受运营 RBAC 令牌，也不展示运营数据：
 
-- **wallet 作用域接口**（挂在无 RBAC 中间件的 `billing_join_router`，只认 `wlt-` 令牌；对应邀请被撤销即 401）：
+- **wallet 作用域接口**（挂在无 RBAC 中间件的 `billing_join_router`，阶段 A 起可按前缀接受 `wlt-` / `dev-` / `acc-`；`wlt-` 对应邀请被撤销即 401，`dev-` 仅能撤销本设备 `edge_id`，运营 RBAC 令牌仍 401）：
   - 既有 `GET /api/v1/billing/wallet/summary`、`POST /api/v1/billing/wallet/revoke`；
   - 新增只读 `GET /api/v1/billing/wallet/edges`：只列令牌 owner 名下的边缘（`active`、协议版本、接入/撤销时间）与脱敏后的合规资格（状态、原因、网络类型、ASN、`/24` 或 `/64` 网段）；不返回 `accepted_by`、`revoked_by`、`revoke_reason`、人工覆盖等运营字段；
   - 新增只读 `GET /api/v1/billing/wallet/entries?limit=`（默认 50、上限 200）：按时间倒序返回 `provider:<owner>` 账户的流水视图（`seq/ts_ms/kind/amount/state/edge_id/billable_bytes/reason/mature_ts_ms`），不含 `trace_id`、`credential_hash`、`rate_id`。
@@ -151,8 +152,18 @@ spool 文件为追加日志（JSONL，目录 0700、文件 0600）：每条 fina
 - **交互**：`wlt-` 前缀本地校验（可在客户端加入完成页找到令牌）；401 清空令牌回登录页；无令牌时用公开 `GET /api/v1/billing/join/terms` 探测，404 表示计费模块未启用并在登录页提示；自动刷新每 15 秒一次。
 - **测试**：`crates/meow-controller/tests/portal_ui_test.cjs`（脚本语法、三分区、令牌只走 Bearer + `sessionStorage`、无外链/内联事件、只出现 wallet 接口路径）；`portal::tests::portal_shell_is_served_unauthenticated`；`meow-billing` 的 `wallet_edges_and_entries_are_owner_scoped_and_redacted` 覆盖无令牌/运营令牌 401、owner 过滤、出口脱敏、运营字段不泄露、limit 夹取及自撤销后的状态。
 
+### 统一账号体系后端（阶段 A，已实施）
+
+设计见 `docs/specs/account-system-design.md`。**普通用户不使用 OTP、邮箱验证码、密码或注册流程**：`POST /api/v1/billing/join` 自动建立/关联自然人账号并下发 `dev-` 设备凭证；已授权设备签发一次性 `pair-` 配对码，新设备/浏览器用配对码换取 `acc-` 访问令牌 + `HttpOnly` 刷新 Cookie。联系方式仅作可选通知/申诉线索，不作为登录因子。
+
+- 持久化：`billing.accounts_file`（默认 `wal_dir/accounts.json`，0700/0600 原子重写 + fsync，损坏或版本不符启动 fail-closed）。令牌与配对码仅存 SHA-256 摘要，联系方式仅存带 `billing.account.hmac_secret` 的 HMAC-SHA256 摘要 + 掩码。
+- 凭证分派：`wallet/summary|edges|entries|revoke` 按前缀接受 `wlt-`（遗留）、`dev-`（仅可撤销本设备 `edge_id`）、`acc-`（可撤销本人 owner 名下任意 edge）；运营 RBAC 令牌仍 401。
+- 公开账号接口：`GET /api/v1/account/terms`、`POST /api/v1/account/pair`、`POST /api/v1/account/pairing-codes`（持 `dev-`/`wlt-`/`acc-`）、`POST /api/v1/account/refresh`、`POST /api/v1/account/logout`。配对码 10 min 有效、一次性、单账号最多 5 个活跃，只返回一次明文。
+- 账号接口（持 `acc-`）：`GET /api/v1/account/me`、`POST /api/v1/account/claim`、`POST /api/v1/account/terms/accept`、`GET/POST /api/v1/account/contacts`、`DELETE /api/v1/account/contacts/{contact_id}`、`GET /api/v1/account/devices`、`DELETE /api/v1/account/devices/{device_id}`、`GET/POST /api/v1/account/appeals`、`POST /api/v1/account/close`。注销会撤销全部会话/设备/配对码并清除联系方式，账本与审计保留不透明记录。
+- 运维注意：生产部署应配置 `billing.account.hmac_secret`；无需配置 SMTP/短信或 OTP webhook。审计动作 `billing.account.pairing_code.issue`、`billing.account.pair`、`billing.account.claim`、`billing.account.device.revoke`、`billing.account.appeal.create`、`billing.account.close` 均不含明文凭证或联系方式。
+
 ### 阶段 2 GUI 与本地控制（fenestra）
 
 - 启动 `meow-edge-gui`（纯 Rust fenestra 原生窗口，无 WebView，默认 860×700、最小 680×480），首次打开输入或点「粘贴」填入邀请码/完整邀请链接（链接会自动回填并折叠服务平台地址，裸码缺平台地址时会展开输入框；输入框有内容时出现内嵌清空图标，格式错误会描红对应输入框并就近说明）→ 阅读说明与实时条款版本 → 点一次「同意并开启」；入网写出 `~/.meow/edge.json` 后自动安装/刷新当前用户级后台服务（macOS LaunchAgent `io.github.meow-rs.edge` / Linux `systemd --user` 的 `meow-edge.service` / Windows `meow-edge` 登录计划任务，均无需管理员权限），服务未就绪或未运行时主界面给出状态并用「启动服务」重试；已有 `~/.meow/edge.json` 时直接进入主窗口（「运行概览」标题 + 运行状态/贡献开关卡片 + 39px 等宽数字的「可用积分 / 明日可用（冻结中）/ 今日贡献」主指标卡）并注明「可用 + 冻结中 = 账户余额；累计获得」，附「查看明细」（明细含积分与流量口径、协议/条款版本、平台补充条款与条款网页链接）；「退出并撤销授权」需在确认弹窗二次确认，成功后停止并卸载后台服务、清除本机配置。深浅色切换与窗口偏好持久化到 `~/.meow/gui-prefs.json`（0600），主界面/明细页顶栏显示「更新于 x 秒前」（首次刷新完成前为「正在更新…」，不再提供手动刷新按钮），主指标卡以强调色微染底区分主次，卡片为发丝边框配双层微阴影（主卡另带极轻强调色光晕、深色卡片顶部细高光），主/危险/描边按钮带 1px 接触微阴影；操作按钮与品牌/主题/页脚等统一使用 16px 线性图标，顶栏品牌锁定为强调色渐变标 + 「喵节点 | 闲置网络贡献」分隔排版，原生窗口/任务栏图标由 `brand::app_icon` 程序化生成；隐私提示固定页脚，错误/成功提示就近内联并具 live 语义。首次拉取钱包与状态返回前，主界面指标卡/说明行、明细页数值与同意页条款版本均以骨架占位（保持与真实内容相同的行高，避免数据到达时跳动；加载状态通过 live 标签「正在读取积分… / 正在获取当前条款版本…」播报）；页面切换以 200ms 淡入 + 4px 上移入场，同一页面内刷新不重放，系统开启「减弱动态效果」时立即到位。零积分或未开始贡献时卡片提示说明缺少什么（「还没有可用积分 / 暂无冻结积分 / 今天还没有贡献」），说明行改为「还没有积分入账…」引导；钱包读取失败时卡片提示「暂时读取不到」且错误横幅带「重试读取积分」，后台服务未运行/已停止/启动失败以「图标块 + 标题 + 说明 + 启动服务」状态面板呈现，同意页条款获取失败可就地「重新获取」，明细页服务未运行时页首同样给出状态面板与「启动服务」、出口与转发量显示「未运行」；入网页输入框下常驻说明两种邀请形式，运行状态行在暂停/连接中时就地说明如何继续。系统托盘（macOS/Windows）常驻菜单同步服务状态并提供「打开主界面 / 隐藏到托盘（驱动 `App::main_visible`）/ 暂停贡献·继续贡献 / 退出控制台」，左键单击恢复窗口、右键菜单，退出控制台不影响后台服务；顶栏与页脚为磨砂玻璃窗框（`Material::popover()` + 18px backdrop blur），内容从两栏下方滚动；「粘贴」通过 arboard 读取系统剪贴板，不再依赖 `pbpaste`/PowerShell/`xclip` 等外部工具。键盘可全程操作：启动即聚焦邀请码输入框（直接键入、Enter 进入同意页，清空或返回入网页后焦点回到输入框），顶栏位于页面控件之后进入 Tab 顺序，同意/主界面/明细页初始焦点在页面标题，切屏后滚动位置归零；退出确认弹窗为 `Overlay::modal()` 焦点陷阱（Tab 顺序「再想想」→「确认退出并撤销授权」→本地化「关闭」图标按钮，Esc 关闭），取消/Esc/完成撤销后焦点交还「退出并撤销授权」触发按钮。
 - 本地控制不监听端口：`~/.meow/edge-status.json`（0600）由 edge 每秒刷新，`~/.meow/edge-command.json`（0600）承载 `pause`/`resume`/`stop`；可用 `meow iroh-edge-control status|pause|resume|stop` 检查或操作；关闭 GUI 窗口不影响后台服务。
-- join 响应中的 `wallet_token`（`wlt-...`，仅存 SHA-256，重连轮换）写入 `~/.meow/edge.json`，仅供 GUI 调用 `GET /api/v1/billing/wallet/summary`（只读本人 provider 账户汇总）与 `POST /api/v1/billing/wallet/revoke`（自助撤销本人 edge 授权，不能操作他人 edge）；同一令牌也可用于贡献者门户的 `GET /api/v1/billing/wallet/edges` 与 `wallet/entries`。撤销邀请码会立即使其 `wallet_token` 失效。
+- join 响应中的 `wallet_token`（`wlt-...`，仅存 SHA-256，重连轮换）与阶段 A 新增的 `device_token`（`dev-...`）、`account_id` 写入 `~/.meow/edge.json`；令牌仅供 GUI 调用 `GET /api/v1/billing/wallet/summary`（只读本人 provider 账户汇总）与 `POST /api/v1/billing/wallet/revoke`（自助撤销本人 edge 授权，不能操作他人 edge）；同一令牌也可用于贡献者门户的 `GET /api/v1/billing/wallet/edges` 与 `wallet/entries`，并可签发 `pair-` 配对码。撤销邀请码会立即使其 `wallet_token` 失效。
