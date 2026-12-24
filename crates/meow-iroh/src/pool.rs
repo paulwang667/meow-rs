@@ -10,8 +10,14 @@
 //! 2. filters members by online health + matching geo tags (**fail-closed**),
 //! 3. looks up a sticky binding for `(credential, session)` and reuses it if
 //!    that edge is still a live candidate,
-//! 4. otherwise picks an edge (round-robin over the candidate set),
+//! 4. otherwise picks an edge (P1-2: lowest active-stream load wins, ties
+//!    resolved by a round-robin cursor; edges in a soft busy cooldown sort
+//!    last),
 //! 5. binds the session to the pick and dials through it.
+//!
+//! `REPLY_BUSY` is treated as a healthy-but-full edge: it never trips the
+//! circuit breaker, only sets a short soft cooldown, and a non-sticky dial
+//! moves on to the next candidate without consuming the `retry_max` budget.
 //!
 //! The group itself is a `ProxyAdapter`/`Proxy` so the rest of the kernel —
 //! rule engine, selector/url-test parents, REST API, dashboard — treats it
@@ -35,6 +41,11 @@ use meow_common::{
     DEFAULT_RESERVE_POINTS,
 };
 use smol_str::SmolStr;
+
+/// P1-2: soft deprioritization window after an edge replies `REPLY_BUSY`.
+/// Long enough to steer new dials elsewhere, short enough that a transient
+/// admission spike does not strand flows on a full edge.
+const BUSY_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// Configuration of a `residential-pool` group.
 #[derive(Debug, Clone)]
@@ -234,8 +245,8 @@ impl ResidentialPoolGroup {
         Ok(out)
     }
 
-    /// Pick one edge for a flow. Sticky wins over round-robin when the bound
-    /// edge is still a live candidate; a stale/dead binding is replaced.
+    /// Pick one edge for a flow. Sticky wins over load-aware selection when the
+    /// bound edge is still a live candidate; a stale/dead binding is replaced.
     fn pick(&self, targeting: &Targeting, candidates: &[Arc<IrohAdapter>]) -> Arc<IrohAdapter> {
         if let Some(key) = targeting.sticky_key() {
             if let Some(bound) = self.sticky.get(&key) {
@@ -250,13 +261,46 @@ impl ResidentialPoolGroup {
             }
         }
 
-        let n = candidates.len();
-        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % n;
-        let chosen = &candidates[start];
+        let ordered = self.ordered_candidates(candidates);
+        let chosen = ordered
+            .first()
+            .expect("candidates are non-empty (checked by candidates())");
         if let Some(key) = targeting.sticky_key() {
             self.sticky.bind(key, chosen.endpoint_id());
         }
         Arc::clone(chosen)
+    }
+
+    /// P1-2: order candidates for one pick/dial.
+    ///
+    /// Primary keys are soft-busy (edges that recently replied `REPLY_BUSY`
+    /// sort last) and live active-stream load (lowest load first). Equal-load
+    /// edges are ordered by a fresh round-robin rotation so a uniformly idle
+    /// pool keeps the historical alternating behavior.
+    fn ordered_candidates(&self, candidates: &[Arc<IrohAdapter>]) -> Vec<Arc<IrohAdapter>> {
+        let n = candidates.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if n == 1 {
+            return vec![Arc::clone(&candidates[0])];
+        }
+        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % n;
+        let mut keyed: Vec<(u8, usize, usize, usize)> = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let busy = u8::from(self.breaker.is_busy(&m.endpoint_id()));
+                let active = m.active_streams();
+                let distance = (i + n - start) % n;
+                (busy, active, distance, i)
+            })
+            .collect();
+        keyed.sort_unstable();
+        keyed
+            .into_iter()
+            .map(|(_, _, _, i)| Arc::clone(&candidates[i]))
+            .collect()
     }
 
     /// Parse targeting from metadata: the authenticated username is the
@@ -588,6 +632,7 @@ impl ProxyAdapter for ResidentialPoolGroup {
                     return match member.dial_tcp(metadata).await {
                         Ok(conn) => {
                             self.breaker.record_success(&bound);
+                            self.breaker.clear_busy(&bound);
                             self.health().set_alive(true);
                             let flow = self.audit(
                                 &targeting,
@@ -610,7 +655,22 @@ impl ProxyAdapter for ResidentialPoolGroup {
                             ))
                         }
                         Err(e) => {
-                            self.breaker.record_failure(&bound);
+                            if e.is_edge_busy() {
+                                // P1-2: a busy edge is healthy; never count
+                                // it as a breaker failure. Keep the session's
+                                // exit pinned for this request (a retry can
+                                // reuse the same edge without a wrong-geo
+                                // switch); availability-first still clears
+                                // the binding below like any other failure.
+                                tracing::debug!(
+                                    edge = %bound.fmt_short(),
+                                    "residential-pool: sticky edge busy"
+                                );
+                                self.breaker.record_success(&bound);
+                                self.breaker.record_busy(&bound, BUSY_COOLDOWN);
+                            } else {
+                                self.breaker.record_failure(&bound);
+                            }
                             let outcome = if self.config.sticky_strict {
                                 crate::observability::DialOutcome::StickyFailClosed
                             } else {
@@ -678,12 +738,19 @@ impl ProxyAdapter for ResidentialPoolGroup {
             }
         };
         let n = candidates.len();
+        let ordered = self.ordered_candidates(&candidates);
+        // `retry_max` bounds regular dial-failure attempts. A `REPLY_BUSY`
+        // refusal is not a failure: it never consumes this budget, so even
+        // `retry_max = 1` moves past a full edge to the next candidate (each
+        // candidate is still tried at most once).
         let attempts = self.config.retry_max.clamp(1, n);
-        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % n;
+        let mut regular_attempts = 0usize;
         let mut last_err: Option<MeowError> = None;
 
-        for i in 0..attempts {
-            let member = &candidates[(start + i) % n];
+        for member in &ordered {
+            if regular_attempts >= attempts {
+                break;
+            }
             let id = member.endpoint_id();
             // Claim the single half-open probe slot when the circuit is
             // half-open; skip the edge if another probe is in flight.
@@ -693,6 +760,7 @@ impl ProxyAdapter for ResidentialPoolGroup {
             match member.dial_tcp(metadata).await {
                 Ok(conn) => {
                     self.breaker.record_success(&id);
+                    self.breaker.clear_busy(&id);
                     self.health().set_alive(true);
                     let flow = self.audit(
                         &targeting,
@@ -714,15 +782,28 @@ impl ProxyAdapter for ResidentialPoolGroup {
                         &mut reservation,
                     ));
                 }
+                Err(e) if e.is_edge_busy() => {
+                    tracing::debug!(
+                        edge = %id.fmt_short(),
+                        err = %e,
+                        "residential-pool: edge busy, trying next candidate"
+                    );
+                    // Healthy but full: recover any half-open probe slot,
+                    // deprioritize briefly, and do NOT record a failure.
+                    self.breaker.record_success(&id);
+                    self.breaker.record_busy(&id, BUSY_COOLDOWN);
+                    last_err = Some(e);
+                }
                 Err(e) => {
                     tracing::debug!(
                         edge = %id.fmt_short(),
-                        attempt = i + 1,
+                        attempt = regular_attempts + 1,
                         attempts,
                         err = %e,
                         "residential-pool: dial failed, retrying"
                     );
                     self.breaker.record_failure(&id);
+                    regular_attempts += 1;
                     last_err = Some(e);
                 }
             }
@@ -1019,5 +1100,57 @@ mod tests {
         assert!(g.candidates(&t).is_err());
 
         crate::authorization::set_authorized_edges(None);
+    }
+
+    #[test]
+    fn pick_prefers_edge_with_fewer_active_streams() {
+        let _guard = test_guard();
+        let a = adapter("a", 1, Some("us"), None);
+        let b = adapter("b", 2, Some("us"), None);
+        let a_id = a.endpoint_id();
+        let g =
+            ResidentialPoolGroup::new(PoolConfig::default(), vec![Arc::clone(&a), Arc::clone(&b)]);
+        let t = targeting::parse_username("acme");
+        let c = g.candidates(&t).unwrap();
+
+        // Hold two live streams on `a`; idle `b` must win even though the
+        // rotation cursor would otherwise offer `a` first.
+        let held = vec![
+            crate::observability::ActiveStreamGuard::acquire(a_id),
+            crate::observability::ActiveStreamGuard::acquire(a_id),
+        ];
+        assert_eq!(a.active_streams(), 2);
+        for _ in 0..3 {
+            assert_eq!(g.pick(&t, &c).name(), "b");
+        }
+
+        // Once the streams close, the count drops and equal-load rotation
+        // resumes (over two picks both edges appear).
+        drop(held);
+        assert_eq!(a.active_streams(), 0);
+        let picks: Vec<String> = (0..2).map(|_| g.pick(&t, &c).name().to_string()).collect();
+        assert_ne!(picks[0], picks[1], "round robin resumes: {picks:?}");
+    }
+
+    #[test]
+    fn pick_deprioritizes_busy_edge() {
+        let _guard = test_guard();
+        let a = adapter("a", 1, Some("us"), None);
+        let b = adapter("b", 2, Some("us"), None);
+        let a_id = a.endpoint_id();
+        let g = ResidentialPoolGroup::new(PoolConfig::default(), vec![a, b]);
+        let t = targeting::parse_username("acme");
+        let c = g.candidates(&t).unwrap();
+
+        g.breaker.record_busy(&a_id, Duration::from_secs(60));
+        for _ in 0..4 {
+            assert_eq!(g.pick(&t, &c).name(), "b");
+        }
+        // The busy edge stays a candidate (it is healthy, just full) and
+        // becomes usable again once the soft cooldown is cleared.
+        assert_eq!(c.len(), 2);
+        g.breaker().clear_busy(&a_id);
+        let picks: Vec<String> = (0..2).map(|_| g.pick(&t, &c).name().to_string()).collect();
+        assert_ne!(picks[0], picks[1], "rotation resumes: {picks:?}");
     }
 }

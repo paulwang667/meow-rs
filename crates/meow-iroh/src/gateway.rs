@@ -59,6 +59,8 @@ pub struct EdgeInfo {
     /// Edge's self-observed public IP (empty if its probe failed).
     pub egress_ip: String,
     pub connected_at: Instant,
+    /// P1-2: live tunneled streams currently open through this edge.
+    pub active_streams: usize,
 }
 
 /// One registered edge connection plus its reported metadata.
@@ -487,6 +489,8 @@ impl IrohGateway {
                     endpoint_id: *e.key(),
                     egress_ip: e.value().egress_ip.clone(),
                     connected_at: e.value().connected_at,
+                    active_streams: crate::observability::observability()
+                        .edge_active_streams(e.key()),
                 })
                 .collect()
         })
@@ -540,6 +544,9 @@ impl IrohGateway {
         let reply = wire::read_reply(&mut recv)
             .await
             .map_err(gateway_wire_err)?;
+        if reply.code == wire::REPLY_BUSY {
+            crate::observability::observability().record_edge_busy(*id);
+        }
         wire::ensure_ok(&reply).map_err(gateway_wire_err)?;
 
         debug!(
@@ -549,7 +556,11 @@ impl IrohGateway {
             "iroh: tunnel established"
         );
 
-        Ok(crate::conn::IrohStreamConn::new(send, recv, remote_label))
+        // P1-2: count this live stream against the edge until the returned
+        // conn is dropped (close, error, reset or task cancellation).
+        let active_guard = crate::observability::ActiveStreamGuard::acquire(*id);
+        Ok(crate::conn::IrohStreamConn::new(send, recv, remote_label)
+            .with_active_guard(active_guard))
     }
 
     /// Shut down the endpoint gracefully (no-op if never bound).
@@ -562,6 +573,9 @@ impl IrohGateway {
 
 #[allow(clippy::needless_pass_by_value)] // used as map_err(fn) callback — must take by value
 fn gateway_wire_err(e: WireError) -> MeowError {
+    if matches!(&e, WireError::Refused { code, .. } if *code == wire::REPLY_BUSY) {
+        return MeowError::EdgeBusy(format!("iroh protocol: {e}"));
+    }
     MeowError::Proxy(format!("iroh protocol: {e}"))
 }
 

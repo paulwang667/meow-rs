@@ -284,6 +284,10 @@ async fn edge_rejects_overflow_stream_with_busy_and_recovers() {
     match err {
         Ok(_) => panic!("third stream must be refused while admission is full"),
         Err(e) => {
+            assert!(
+                e.is_edge_busy(),
+                "REPLY_BUSY must map to an EdgeBusy error, got: {e}"
+            );
             let msg = e.to_string();
             assert!(
                 msg.contains("code=4"),

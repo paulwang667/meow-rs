@@ -29,6 +29,8 @@ pub struct EdgeState {
     pub egress_ip: String,
     /// Whole seconds since this connection was registered.
     pub connected_secs: u64,
+    /// P1-2: live tunneled streams currently open through this edge.
+    pub active_streams: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -69,6 +71,7 @@ pub async fn get_edges(State(_state): State<Arc<AppState>>) -> Json<EdgeRegistry
             endpoint_id: edge.endpoint_id.to_string(),
             egress_ip: edge.egress_ip,
             connected_secs: now.saturating_duration_since(edge.connected_at).as_secs(),
+            active_streams: edge.active_streams,
         })
         .collect();
     edges.sort_by(|a, b| a.endpoint_id.cmp(&b.endpoint_id));

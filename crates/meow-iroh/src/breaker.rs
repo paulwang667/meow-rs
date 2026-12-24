@@ -96,6 +96,9 @@ impl Default for BreakerConfig {
 #[derive(Debug, Clone)]
 pub struct EdgeBreaker {
     circuits: Arc<DashMap<EndpointId, Circuit>>,
+    /// P1-2: soft busy cooldowns (`REPLY_BUSY`). Kept separate from
+    /// `circuits` so a full edge never counts as a failure or opens a circuit.
+    busy_until: Arc<DashMap<EndpointId, Instant>>,
     config: BreakerConfig,
 }
 
@@ -103,6 +106,7 @@ impl EdgeBreaker {
     pub fn new(config: BreakerConfig) -> Self {
         Self {
             circuits: Arc::new(DashMap::new()),
+            busy_until: Arc::new(DashMap::new()),
             config,
         }
     }
@@ -195,6 +199,26 @@ impl EdgeBreaker {
                 });
             }
         }
+    }
+
+    /// P1-2: mark `id` as temporarily busy after a `REPLY_BUSY` refusal. This
+    /// is a soft preference signal for candidate ordering only: it never
+    /// increments failures and never opens the circuit (the edge is healthy,
+    /// only at its stream admission cap).
+    pub fn record_busy(&self, id: &EndpointId, cooldown: Duration) {
+        self.busy_until.insert(*id, Instant::now() + cooldown);
+    }
+
+    /// Whether `id` is still inside its soft busy cooldown.
+    pub fn is_busy(&self, id: &EndpointId) -> bool {
+        self.busy_until
+            .get(id)
+            .is_some_and(|until| Instant::now() < *until)
+    }
+
+    /// Clear a soft busy cooldown once the edge successfully carries a dial.
+    pub fn clear_busy(&self, id: &EndpointId) {
+        self.busy_until.remove(id);
     }
 
     /// Snapshot of all circuits that have state, for diagnostics / REST.
@@ -322,5 +346,26 @@ mod tests {
         b.record_failure(&a);
         assert!(b.is_open(&a));
         assert!(!b.is_open(&c), "one edge's failure must not affect another");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_is_a_soft_signal_not_a_circuit_failure() {
+        let b = EdgeBreaker::new(BreakerConfig {
+            failure_threshold: 1,
+            cooldown: Duration::from_secs(10),
+        });
+        let e = id(6);
+        b.record_busy(&e, Duration::from_secs(2));
+        assert!(b.is_busy(&e));
+        assert!(!b.is_open(&e), "busy must not open the circuit");
+        assert!(
+            b.snapshot().is_empty(),
+            "busy must not create circuit/failure state"
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(!b.is_busy(&e), "busy cooldown expires");
+        b.record_busy(&e, Duration::from_secs(5));
+        b.clear_busy(&e);
+        assert!(!b.is_busy(&e), "clear_busy removes the cooldown");
     }
 }

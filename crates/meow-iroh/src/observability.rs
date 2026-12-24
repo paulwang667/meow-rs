@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use crate::sticky::StickyStore;
@@ -334,8 +334,13 @@ pub struct Observability {
     audit: parking_lot::Mutex<Vec<AuditEvent>>,
     meters: DashMap<String, Arc<MeterCounters>>,
     egress: DashMap<EndpointId, EgressObservation>,
-    /// OBS-04: recent link-type samples per edge for relay-ratio alerting.
+    /// OBS-03: recent link-type samples per edge for relay-ratio alerting.
     link_windows: DashMap<EndpointId, LinkWindow>,
+    /// P1-2: live tunnel streams per edge (gateway-side load signal used by
+    /// pool selection and `/api/iroh/edges`).
+    active_streams: DashMap<EndpointId, Arc<AtomicUsize>>,
+    /// P1-2: `REPLY_BUSY` refusals observed per edge.
+    edge_busy_replies: DashMap<EndpointId, AtomicU64>,
     /// Minimum samples + relay ratio threshold for the alert.
     relay_policy: parking_lot::RwLock<RelayPolicy>,
     /// OBS-03: weak refs to sticky stores of live pools. On exit drift the
@@ -358,6 +363,8 @@ impl Default for Observability {
             meters: DashMap::new(),
             egress: DashMap::new(),
             link_windows: DashMap::new(),
+            active_streams: DashMap::new(),
+            edge_busy_replies: DashMap::new(),
             relay_policy: parking_lot::RwLock::new(RelayPolicy::default()),
             sticky_stores: parking_lot::Mutex::new(Vec::new()),
             alerts,
@@ -655,6 +662,61 @@ impl Observability {
         out
     }
 
+    /// P1-2: fetch (creating if needed) the active-stream counter for `edge`.
+    /// The shared `Arc` is owned by an [`ActiveStreamGuard`] for each live
+    /// tunnel so the count returns to zero when the tunnel closes.
+    pub fn edge_stream_counter(&self, edge: EndpointId) -> Arc<AtomicUsize> {
+        let entry = self
+            .active_streams
+            .entry(edge)
+            .or_insert_with(|| Arc::new(AtomicUsize::new(0)));
+        Arc::clone(entry.value())
+    }
+
+    /// P1-2: live tunnel streams currently open through `edge`.
+    pub fn edge_active_streams(&self, edge: &EndpointId) -> usize {
+        self.active_streams
+            .get(edge)
+            .map_or(0, |counter| counter.load(Ordering::Acquire))
+    }
+
+    /// Snapshot of every edge's active stream count, sorted by edge id.
+    pub fn active_stream_snapshot(&self) -> Vec<(EndpointId, usize)> {
+        let mut out: Vec<_> = self
+            .active_streams
+            .iter()
+            .map(|e| (*e.key(), e.value().load(Ordering::Acquire)))
+            .collect();
+        out.sort_by_key(|(id, _)| format!("{id:?}"));
+        out
+    }
+
+    /// P1-2: record a `REPLY_BUSY` refusal from `edge` (admission full).
+    pub fn record_edge_busy(&self, edge: EndpointId) {
+        self.edge_busy_replies
+            .entry(edge)
+            .or_default()
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// P1-2: total `REPLY_BUSY` refusals observed from `edge`.
+    pub fn edge_busy_replies(&self, edge: &EndpointId) -> u64 {
+        self.edge_busy_replies
+            .get(edge)
+            .map_or(0, |count| count.load(Ordering::Relaxed))
+    }
+
+    /// Snapshot of per-edge busy refusals, sorted by edge id.
+    pub fn edge_busy_snapshot(&self) -> Vec<(EndpointId, u64)> {
+        let mut out: Vec<_> = self
+            .edge_busy_replies
+            .iter()
+            .map(|e| (*e.key(), e.value().load(Ordering::Relaxed)))
+            .collect();
+        out.sort_by_key(|(id, _)| format!("{id:?}"));
+        out
+    }
+
     /// Snapshot of egress observations, sorted by edge id.
     pub fn egress_snapshot(&self) -> Vec<(EndpointId, EgressObservation)> {
         let mut out: Vec<_> = self
@@ -812,6 +874,32 @@ impl Observability {
             );
         }
 
+        // P1-2: per-edge live stream load and REPLY_BUSY refusals.
+        let _ = writeln!(
+            out,
+            "# HELP meow_edge_active_streams Live tunneled streams per edge (gateway side)."
+        );
+        let _ = writeln!(out, "# TYPE meow_edge_active_streams gauge");
+        for (edge, active) in self.active_stream_snapshot() {
+            let _ = writeln!(
+                out,
+                "meow_edge_active_streams{{edge=\"{}\"}} {active}",
+                edge.fmt_short()
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP meow_edge_busy_replies_total Streams refused with REPLY_BUSY per edge."
+        );
+        let _ = writeln!(out, "# TYPE meow_edge_busy_replies_total counter");
+        for (edge, count) in self.edge_busy_snapshot() {
+            let _ = writeln!(
+                out,
+                "meow_edge_busy_replies_total{{edge=\"{}\"}} {count}",
+                edge.fmt_short()
+            );
+        }
+
         // P2-6: remote ingest backlog and failure counters from the gateway's
         // spooling sink (all zeros when remote billing is not installed).
         let ingest = crate::remote_billing::global_stats().unwrap_or_default();
@@ -872,6 +960,41 @@ static OBSERVABILITY: OnceLock<Arc<Observability>> = OnceLock::new();
 /// Process-global observability recorder. Always available (no config needed).
 pub fn observability() -> &'static Arc<Observability> {
     OBSERVABILITY.get_or_init(|| Arc::new(Observability::default()))
+}
+
+/// P1-2: RAII guard for one live edge tunnel. Acquiring it increments the
+/// edge's active-stream counter; dropping it — normal close, stream reset,
+/// copy error or task cancellation — decrements the counter exactly once.
+#[derive(Debug)]
+pub struct ActiveStreamGuard {
+    edge: EndpointId,
+    counter: Arc<AtomicUsize>,
+}
+
+impl ActiveStreamGuard {
+    /// Increment `edge`'s active-stream counter and return its guard.
+    pub fn acquire(edge: EndpointId) -> Self {
+        let counter = observability().edge_stream_counter(edge);
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { edge, counter }
+    }
+
+    /// Edge this guard was acquired for.
+    pub fn edge(&self) -> EndpointId {
+        self.edge
+    }
+
+    /// Current value of the shared per-edge counter.
+    pub fn count(&self) -> usize {
+        self.counter.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        let prev = self.counter.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "edge active stream counter underflow");
+    }
 }
 
 // ─── Injected billing sink ─────────────────────────────────────────────────

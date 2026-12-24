@@ -28,6 +28,10 @@ pub struct IrohStreamConn {
     /// OBS-01: optional per-request flow shared with the audit record so its
     /// REST view can report live byte totals without back-filling the ring.
     pub(crate) flow: Option<Arc<TrafficFlow>>,
+    /// P1-2: keeps the edge's active-stream counter in sync with this tunnel.
+    /// Dropping the conn releases the guard (even when wrapped in a
+    /// `BillingConn` or reset by an error/cancellation).
+    pub(crate) _active_guard: Option<crate::observability::ActiveStreamGuard>,
 }
 
 impl IrohStreamConn {
@@ -38,7 +42,14 @@ impl IrohStreamConn {
             remote,
             meter: None,
             flow: None,
+            _active_guard: None,
         }
+    }
+
+    /// Attach a per-edge active-stream guard (P1-2).
+    pub fn with_active_guard(mut self, guard: crate::observability::ActiveStreamGuard) -> Self {
+        self._active_guard = Some(guard);
+        self
     }
 
     pub fn with_meter(mut self, meter: Arc<crate::observability::MeterCounters>) -> Self {

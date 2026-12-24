@@ -72,6 +72,12 @@ pub enum MeowError {
     Dns(String),
     #[error("Proxy error: {0}")]
     Proxy(String),
+    /// The remote edge refused a tunnel because its stream admission is full
+    /// (`REPLY_BUSY`). The edge is reachable and healthy: callers may retry
+    /// another candidate or briefly deprioritize it, but must not count this
+    /// as a dial failure or open the edge's circuit.
+    #[error("Edge busy: {0}")]
+    EdgeBusy(String),
     #[error("Not supported: {0}")]
     NotSupported(String),
     #[error("proxy authentication failed")]
@@ -138,6 +144,18 @@ impl MeowError {
         match self {
             Self::Io(e) => is_local_resource_io_error(e),
             Self::RelayHopFailed { source, .. } => source.is_local_resource_error(),
+            _ => false,
+        }
+    }
+
+    /// True when the failure is a remote edge admission refusal (`REPLY_BUSY`)
+    /// at any [`RelayHopFailed`] depth. Such an edge is healthy, only full.
+    ///
+    /// [`RelayHopFailed`]: MeowError::RelayHopFailed
+    pub fn is_edge_busy(&self) -> bool {
+        match self {
+            Self::EdgeBusy(_) => true,
+            Self::RelayHopFailed { source, .. } => source.is_edge_busy(),
             _ => false,
         }
     }

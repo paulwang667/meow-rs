@@ -111,6 +111,13 @@ impl IrohAdapter {
     pub fn tags(&self) -> &EdgeTags {
         &self.config.tags
     }
+
+    /// P1-2: live tunneled streams currently open through this edge. The count
+    /// is maintained by the RAII guard attached to every `.dial` result, so it
+    /// returns to zero when conns close, error or are cancelled.
+    pub fn active_streams(&self) -> usize {
+        crate::observability::observability().edge_active_streams(&self.config.endpoint_id)
+    }
 }
 
 /// Extract a wire `Target` and port from flow metadata. Prefers the domain
