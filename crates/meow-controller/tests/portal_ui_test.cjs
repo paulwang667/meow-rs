@@ -57,12 +57,14 @@ test('calls only user-scoped account and wallet endpoints with encoded segments'
     'accountPath("me")',
     'accountPath("terms")',
     'accountPath("devices")',
+    'accountPath("sessions")',
     'accountPath("appeals")',
     'accountPath("contacts")',
     'accountPath("claim")',
     'accountPath("close")',
     'accountPath("contacts") + "/" + encodeURIComponent(contactId)',
     'accountPath("devices") + "/" + encodeURIComponent(deviceId)',
+    'accountPath("sessions") + "/" + encodeURIComponent(sessionId)',
   ]) {
     assert.ok(script.includes(call), `missing ${call}`);
   }
@@ -82,6 +84,18 @@ test('unified subject wallet and self-service consumer credentials are wired', (
   assert.match(script, /e\.side === "consumer"/);
   assert.match(script, /form\.id === "credential-form"/);
   assert.match(script, /"credential_subject_conflict":/);
+});
+
+test('login session list and single-session revocation are wired', () => {
+  assert.match(script, /sessions: null,/);
+  assert.match(script, /sessions: accountPath\("sessions"\)/);
+  assert.match(script, /key === "sessions"\) state\.sessions = payload/);
+  assert.match(script, /"session_not_found": "登录会话不存在或已吊销"/);
+  assert.match(script, /data-action="revoke-session"/);
+  assert.match(script, /function revokeSession\(sessionId\)/);
+  assert.match(script, /if \(action === "revoke-session"\)/);
+  assert.match(script, /s\.current \? badge\("info", "当前会话"\)/);
+  assert.match(script, /key === "sessions"\) && err\.status === 404/);
 });
 
 test('tabs support keyboard navigation and dialogs trap focus', () => {

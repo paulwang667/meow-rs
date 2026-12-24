@@ -1693,6 +1693,7 @@ th.right {
     "owner_claim_conflict": "归属冲突，请提交申诉由运营核验",
     "invalid_wallet_token": "旧钱包令牌无效或已轮换",
     "device_not_found": "设备凭证不存在或已撤销",
+    "session_not_found": "登录会话不存在或已吊销",
     "invalid_appeal": "申诉内容无效",
     "appeal_limit_reached": "申诉工单数量已达上限",
     "invalid_credential_hash": "消费凭证标识格式无效（须以 cred_ 开头）",
@@ -1721,6 +1722,7 @@ th.right {
     me: null,
     terms: null,
     devices: null,
+    sessions: null,
     appeals: null,
     pairCode: null,
     lastFocused: null
@@ -2060,6 +2062,7 @@ th.right {
       me: accountPath("me"),
       terms: accountPath("terms"),
       devices: accountPath("devices"),
+      sessions: accountPath("sessions"),
       appeals: accountPath("appeals")
     };
   }
@@ -2085,10 +2088,11 @@ th.right {
           else if (key === "me") state.me = payload;
           else if (key === "terms") state.terms = payload;
           else if (key === "devices") state.devices = payload;
+          else if (key === "sessions") state.sessions = payload;
           else state.appeals = payload;
           return null;
         }).catch(function (err) {
-          if ((key === "unified" || key === "credentials") && err.status === 404) {
+          if ((key === "unified" || key === "credentials" || key === "sessions") && err.status === 404) {
             state[key] = null;
             return null;
           }
@@ -2134,6 +2138,7 @@ th.right {
     state.credentials = null;
     state.me = null;
     state.devices = null;
+    state.sessions = null;
     state.appeals = null;
     state.pairCode = null;
     state.termsBlocked = false;
@@ -2451,9 +2456,29 @@ th.right {
       '<div class="form-actions full" style="margin-top:0"><button type="submit" class="btn primary"' + (state.termsBlocked ? " disabled" : "") + '>自助签发 / 绑定</button></div></form>' +
       '<div id="credential-error" class="form-error"></div>';
 
-    sessionCard.innerHTML = "<h3>会话与账号操作</h3>" +
-      "<p class=\"hint\">当前浏览器已配对，访问令牌仅存本标签页会话，刷新令牌由 HttpOnly Cookie 保存。退出配对只结束当前会话，不会解绑设备。</p>" +
-      '<div class="form-actions">' +
+    var sessions = safeArray(state.sessions && state.sessions.sessions);
+    var sessionRows = !state.sessions
+      ? '<tr><td colspan="5"><div class="empty small">当前后端未提供会话列表；仍可退出当前配对</div></td></tr>'
+      : sessions.length
+        ? sessions.map(function (s) {
+            var status = s.revoked
+              ? badge("neutral", "已吊销")
+              : badge("ok", "有效") + (s.current ? badge("info", "当前会话") : "");
+            return "<tr>" +
+              '<td><span class="mono" title="' + esc(s.session_id) + '">' + esc(shortId(s.session_id)) + "</span></td>" +
+              "<td>" + status + "</td>" +
+              '<td class="nowrap">' + esc(fmtTime(s.created_ts_ms)) + "</td>" +
+              '<td class="nowrap">' + esc(fmtTime(s.refresh_expires_ts_ms)) + "</td>" +
+              "<td>" + (s.current || s.revoked
+                ? '<span class="muted">\u2014</span>'
+                : '<button type="button" class="btn ghost sm" data-action="revoke-session" data-id="' + esc(s.session_id) + '">吊销会话</button>') + "</td>" +
+              "</tr>";
+          }).join("")
+        : '<tr><td colspan="5"><div class="empty small">暂无登录会话</div></td></tr>';
+    sessionCard.innerHTML = "<div class=\"card-head\"><h3>登录会话</h3><span class=\"hint\">" + (state.sessions ? sessions.length + " 条" : "\u2014") + "</span></div>" +
+      "<p class=\"hint\">每个通过配对码登录的浏览器/设备各持一条独立会话，访问令牌仅存本标签页会话、刷新令牌由 HttpOnly Cookie 保存。吊销某条会话后其访问令牌与刷新 Cookie 立即失效，不影响其他设备与已结算积分。</p>" +
+      '<div class="table-wrap"><table><thead><tr><th>会话</th><th>状态</th><th>创建时间</th><th>刷新到期</th><th>操作</th></tr></thead><tbody>' + sessionRows + "</tbody></table></div>" +
+      '<div class="form-actions" style="margin-top:14px">' +
       '<button type="button" class="btn" data-action="logout">退出当前配对</button>' +
       '<button type="button" class="btn" data-action="claim"' + (state.termsBlocked ? " disabled" : "") + '>认领存量 owner</button>' +
       '<button type="button" class="btn danger" data-action="close">注销账号</button>' +
@@ -2596,6 +2621,26 @@ th.right {
     });
   }
 
+  function revokeSession(sessionId) {
+    return formDialog({
+      title: "吊销这条登录会话？",
+      danger: true,
+      body: "吊销后对应浏览器/设备的访问令牌与刷新 Cookie 立即失效，需要重新配对；其他登录会话与设备凭证不受影响。",
+      okLabel: "吊销会话"
+    }).then(function (values) {
+      if (!values) return false;
+      return accountApi(accountPath("sessions") + "/" + encodeURIComponent(sessionId), { method: "DELETE" })
+        .then(function () {
+          toast("登录会话已吊销", "success");
+          return refreshAll().then(function () { return true; });
+        }).catch(function (err) {
+          if (err instanceof AuthError) { onUnauthorized(); return false; }
+          toast(err.message || "吊销失败", "error");
+          return false;
+        });
+    });
+  }
+
   function claimLegacy() {
     return formDialog({
       title: "认领存量归属",
@@ -2679,6 +2724,7 @@ th.right {
     if (action === "close") { return closeAccount(); }
     if (action === "delete-contact") { return deleteContact(btn.dataset.id || ""); }
     if (action === "revoke-credential") { return revokeCredential(btn.dataset.id || ""); }
+    if (action === "revoke-session") { return revokeSession(btn.dataset.id || ""); }
     return Promise.resolve();
   }
 
