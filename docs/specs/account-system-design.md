@@ -1,6 +1,6 @@
 # Spec: 统一账号体系设计（设备凭证 + 一键配对码）
 
-Status: Accepted — 阶段 A、B、C 已实施（2026-12-24）；阶段 D 待实施
+Status: Accepted — 阶段 A、B、C、D 已实施（2026-12-24）
 Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号，以 `dev-` 设备凭证与一次性 `pair-` 配对码完成跨机/换机登录，**普通用户不使用 OTP、邮箱验证码、密码或注册流程**；把现有 `wlt-` 只读钱包令牌降级为遗留设备凭证，兼容旧 `~/.meow/edge.json`，并为 `/portal` 解冻与跨机查账、申诉提供身份基座。
 依赖：`docs/specs/edge-onboarding-plan.md`（P3「一个账号、一个钱包、双重身份」模型）、`docs/runbooks/billing.md`（贡献者门户冻结决策）、`platform-site/terms.html`（条款与隐私口径）。
 
@@ -44,7 +44,8 @@ Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号
         ├── RefreshSession  多端浏览器会话（可逐个撤销）
         ├── DeviceCredential  dev-<36 hex>       ← 每台边缘一把，仅只读本人钱包 + 撤销本设备
         │     └── edge_id（64 lowercase hex）
-        └── PairingCode  pair-<36 hex>           ← 一次性、10 min、最多 5 个活跃；仅存 SHA-256
+        ├── PairingCode  pair-<36 hex>           ← 一次性、10 min、最多 5 个活跃；仅存 SHA-256
+        └── ConsumerCredential  cred_<36 hex>    ← 自助签发/绑定的不可逆消费凭证，绑定 subject_id
 ```
 
 - **新账号**：`owner_id = account_id`，`subject_id` 沿用 `complete_join` 的 `subj:<owner_id>`。因此 `provider:<owner_id>` 天然与账号一一对应，且 `owner_id` 仍满足 `validate_owner_id`（1..=128、无空白）。
@@ -124,7 +125,7 @@ Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号
 新增 `AccountStore` trait 与 `ControllerAccountStore`，沿用 `ControllerInviteStore` 的安全模式：**0700 目录 / 0600 文件 / 序列化后写 `.tmp` + fsync + 原子 rename / 带 `version` 字段 / 损坏或版本不符启动 fail-closed**。
 
 - 配置：`billing.accounts_file`（默认 `wal_dir/accounts.json`）；`billing.account.hmac_secret`（`SecretRef`，联系方式 HMAC 密钥；未配置时使用进程内零键，联系摘要不可跨重启比对）。不再需要 SMTP/SMS 或 OTP 发送配置。
-- 持久化内容：`UserAccount`、`Contact`（HMAC 摘要 + 掩码 + `added_ts_ms`）、`RefreshSession`、`DeviceCredential`、`PairingCode`（SHA-256 摘要 + 过期/消费时间）、`AppealTicket`。
+- 持久化内容：`UserAccount`、`Contact`（HMAC 摘要 + 掩码 + `added_ts_ms`）、`RefreshSession`、`DeviceCredential`、`PairingCode`（SHA-256 摘要 + 过期/消费时间）、`AppealTicket`、`ConsumerCredential`（`cred_<hex>` 不可逆标识，不含明文消费凭证）。旧 `accounts.json` 缺少 `consumer_credentials` 时按默认空列表加载，向前兼容。
 - 无登录挑战状态：不生成、不发送、不存储任何一次性验证码。
 - 联系方式哈希使用带服务端密钥的 HMAC-SHA256（与 `hash_invite_code` 的无密钥 SHA-256 区分），避免对手机号/邮箱的离线字典枚举。
 - 审计：只记录 `account_id`、`owner_id`、动作、结果、脱敏信息；不记录联系方式、配对码、令牌明文或原始 IP。
@@ -137,7 +138,7 @@ Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号
 |---|---|---|---|
 | `GET` | `/api/v1/account/terms` | 当前平台用户协议/隐私政策版本与链接 | 已实现 |
 | `POST` | `/api/v1/account/pair` | `{pairing_code}` → `acc-` 令牌 + `HttpOnly` 刷新 Cookie | 已实现 |
-| `POST` | `/api/v1/account/refresh` | Cookie → 换发 `acc-`（轮换刷新令牌） | 已实现 |
+| `POST` | `/api/v1/account/refresh` | Cookie → 换发 `acc-`（轮换刷新令牌），返回 `must_accept_terms` / `terms_version` 供条款升级重确认 | 已实现 |
 | `POST` | `/api/v1/account/logout` | 撤销当前刷新会话并清 Cookie | 已实现 |
 
 ### 6.2 已授权设备 / 账号会话
@@ -151,6 +152,8 @@ Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号
 | 方法 | 路径 | 用途 | 状态 |
 |---|---|---|---|
 | `GET` | `/api/v1/account/me` | 账号、owner/subject、掩码联系方式、条款状态、是否已认领 | 已实现 |
+| `GET` | `/api/v1/account/wallet?limit=` | 按 `subject_id` 统一呈现贡献与消费账本余额及合并流水（带 `side` 标识） | 阶段 D 已实现 |
+| `GET` / `POST` | `/api/v1/account/credentials` | 查看已绑定消费凭证 / 自助签发 `cred_<hex>` 或绑定已有凭证并调用 `risk.link(subject_id, "credential", ...)` | 阶段 D 已实现 |
 | `POST` | `/api/v1/account/claim` | `{wallet_token}` 认领存量 owner | 已实现 |
 | `POST` | `/api/v1/account/terms/accept` | `{terms_version}` 重新同意条款 | 已实现 |
 | `GET` / `POST` | `/api/v1/account/contacts` | 查看掩码联系方式 / 添加可选联系方式线索（无需验证码） | 已实现 |
@@ -181,10 +184,10 @@ Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号
 | 分区 | 内容 | 与 GUI 的关系 |
 |---|---|---|
 | 跨机配对 | 从已授权设备获取 `pair-` 配对码并粘贴配对；不出现验证码/密码输入框 | 解决换机后 `wlt-` 只在本机的问题 |
-| 积分流水 | 50/100/200 条明细，类型与状态中文标签 | GUI 只有汇总数字，无明细 |
+| 积分流水 | 按 `subject_id` 聚合贡献与消费两个账本的余额与 50/100/200 条合并明细（带贡献/消费侧标签），类型与状态中文标签 | GUI 只有汇总数字，无明细 |
 | 合规资格与原因 | 每台设备的合格/不合格原因、脱敏出口网段、网络类型 | GUI 无此视图 |
 | 我的设备 | 同 owner 多设备列表、脱敏状态、设备凭证撤销 | **去掉重复的概览指标卡与「撤销 edge 授权」入口**；撤销授权留在 GUI 或账号设备解绑 |
-| 账号与安全 | 联系方式提示线索、条款版本、登录会话、设备凭证、签发配对码 | 新增，支撑找回 |
+| 账号与安全 | 联系方式提示线索、条款版本、登录会话、设备凭证、签发配对码、消费凭证自助签发/绑定 | 新增，支撑找回与统一消费视图 |
 | 申诉与帮助 | 提交/查看申诉工单 | 新增 |
 
 - `/portal` 令牌策略：`acc-` 存 `sessionStorage` 走 `Authorization: Bearer`，`rfr-` 存 `HttpOnly; Secure; SameSite=Strict` Cookie，刷新时校验 `Origin`。
@@ -198,7 +201,7 @@ Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号
 | **A. 账号后端基座** ✅ 已实施 | `AccountStore`、`ControllerAccountStore`、`join` 自动建账号与 `dev-`、`pair-` 一次性配对码、`acc-`/`rfr-` 会话、`claim`、`dev-`/`acc-` 钱包鉴权扩展、可选联系方式与申诉、注销、单测/API 集成/e2e 持久化与损坏 fail-closed | 既有 `wlt-` 全部测试原样通过；运营 RBAC 令牌仍 401；join→`dev-` 签发 `pair-`→换 `acc-`→认领旧 `wlt-`→读 `wallet/summary|edges|entries`→`dev-` 只能撤销本设备→`acc-` 可撤销多设备；配对码一次性/过期/上限 401/409；账号状态重启保持、损坏启动 fail-closed |
 | **B. 门户解冻** ✅ 已实施 | `/portal` 改为配对码接入（兼容 `dev-`/`wlt-` 换发配对码） + 收窄为 §7 的 6 个互补分区 + 申诉表单 + `portal_ui_test.cjs` 更新 + `refresh`/`logout` 同源 `Origin` 校验 | 移除重复概览卡与撤销授权入口；配对/刷新/401/条款重确认流程通过；mock + 无头浏览器实测 6 分区 390px 无横向溢出与 JS 异常；`docs/runbooks/billing.md` 解除冻结状态 |
 | **C. 客户端与运营打通** ✅ 已实施 | `edge.json` `device_token`、GUI 配对码入口、`NewInvite.account_id`、`/console` 自然人账号与申诉分区 + 运营审校接口 | 旧 `edge.json` 加载无回归；新 edge 入网直接拿到 `dev-`；运营能审核申诉并吊销设备凭证，全部有审计；联系方式明文与令牌摘要不出现在运营响应 |
-| **D. 消费侧与自助化** | 按 `subject_id` 的统一钱包视图、消费凭证绑定与自助签发、条款升级重确认 | 同一账号的贡献与消费流水统一呈现；自交易不计分回归测试通过；无需运营介入即可完成换机/找回 |
+| **D. 消费侧与自助化** ✅ 已实施 | `ConsumerCredential` 持久化与向前兼容、`GET /api/v1/account/wallet`、`GET/POST /api/v1/account/credentials`、`risk.link(subject_id, "credential", ...)` 绑定、跨主体 fail-closed、`post_refresh` 返回条款状态、`/portal` 统一余额与凭证自助签发/绑定 | 同一账号的贡献与消费流水统一呈现；绑定后 `same_subject` 自交易不计分回归测试通过（且不误伤外部凭证）；跨主体绑定 409；条款升级后写操作 403 `terms_required`、刷新返回 `must_accept_terms`、重确认后恢复；无需运营介入即可完成换机/找回 |
 
 ## 9. 安全、合规与已确认口径
 
