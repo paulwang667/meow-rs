@@ -114,6 +114,8 @@ fn config(dir: &Path, kernel: SocketAddr) -> ControllerConfig {
             rates_file: None,
             authenticity_file: None,
             invites_file: None,
+            accounts_file: None,
+            account: Default::default(),
             authenticity: meow_controller::config::AuthenticityConfig {
                 require_verification: false,
                 ..Default::default()

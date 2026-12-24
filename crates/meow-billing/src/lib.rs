@@ -4,6 +4,8 @@
 //! derived from immutable append-only entries. No cash settlement, no floating
 //! point, no inline secrets.
 
+pub mod account;
+pub mod account_api;
 pub mod api;
 pub mod authenticity;
 pub mod ledger;
@@ -16,6 +18,15 @@ pub mod risk;
 pub mod sink;
 pub mod wal;
 
+pub use account::{
+    generate_access_token, generate_account_id, generate_device_token, generate_pairing_code,
+    generate_refresh_token, hash_contact, mask_contact, validate_contact, AccountScope,
+    AccountState, AccountStore, AppealTicket, Contact, DeviceCredential, DeviceScope,
+    MemoryAccountStore, PairingCode, RefreshSession, UserAccount, ACCESS_TOKEN_PREFIX,
+    ACCOUNT_STATE_VERSION, CURRENT_PLATFORM_TERMS_VERSION, CURRENT_PRIVACY_VERSION,
+    DEVICE_TOKEN_PREFIX, MAX_ACTIVE_PAIRING_CODES, PAIRING_CODE_PREFIX, PAIRING_CODE_TTL_MS,
+    REFRESH_TOKEN_PREFIX,
+};
 pub use authenticity::{
     host_matches_blocklist, mask_ip, AuthenticityError, AuthenticityPolicy, AuthenticitySnapshot,
     EdgeAuthenticityStore, EdgeEligibilityRecord, EdgeEligibilityView, EligibilityAction,

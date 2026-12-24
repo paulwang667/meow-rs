@@ -4635,6 +4635,8 @@ version = "0.30.0"
 dependencies = [
  "axum",
  "crc32fast",
+ "hex",
+ "hmac",
  "http-body-util",
  "meow-common",
  "parking_lot",

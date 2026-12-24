@@ -14,19 +14,20 @@ use std::time::Duration;
 
 use axum::Router;
 use meow_billing::api::{
-    billing_ingest_router, billing_join_router, billing_router, AuditSnapshot, AuditSource,
-    AuthenticityControlError, BillingApiState, BillingAudit, BillingAuditRecord, BillingAuth,
-    BillingEdgeAuthenticity, BillingEdgeOwnership, BillingIngestAuth, BillingIngestState,
-    BillingPricingControl, BillingPrincipal, BillingRiskControl, BillingRole,
+    account_router, billing_ingest_router, billing_join_router, billing_router, AuditSnapshot,
+    AuditSource, AuthenticityControlError, BillingApiState, BillingAudit, BillingAuditRecord,
+    BillingAuth, BillingEdgeAuthenticity, BillingEdgeOwnership, BillingIngestAuth,
+    BillingIngestState, BillingPricingControl, BillingPrincipal, BillingRiskControl, BillingRole,
     BillingRuntimeMetrics, EdgeOwnerError, EdgeOwnershipChange, EdgeOwnershipView,
     PricingControlError, RiskControlError,
 };
 use meow_billing::{
-    hash_invite_code, utc_date, utc_day, AuthenticityError, AuthenticityPolicy,
-    AuthenticitySnapshot, EdgeAuthenticityStore, EdgeEligibilityView, EligibilityEvent,
-    EligibilityStatus, IdentityGraph, IdentityLink, IdentitySnapshot, Invite, InviteStore,
-    IpClassifier, Ledger, NetworkDirectory, NewRateCard, PricingSnapshot, ProviderQuality,
-    RateCard, RateTable, TermsAcceptance, BILLABLE_OUTCOME, MIN_BILLABLE_BYTES,
+    hash_invite_code, utc_date, utc_day, AccountState, AccountStore, AuthenticityError,
+    AuthenticityPolicy, AuthenticitySnapshot, EdgeAuthenticityStore, EdgeEligibilityView,
+    EligibilityEvent, EligibilityStatus, IdentityGraph, IdentityLink, IdentitySnapshot, Invite,
+    InviteStore, IpClassifier, Ledger, NetworkDirectory, NewRateCard, PricingSnapshot,
+    ProviderQuality, RateCard, RateTable, TermsAcceptance, ACCOUNT_STATE_VERSION, BILLABLE_OUTCOME,
+    MIN_BILLABLE_BYTES,
 };
 use meow_common::BillingSink;
 use meow_control_plane::actuator::{EndpointResolver, HttpAuditFetcher};
@@ -1036,6 +1037,108 @@ impl InviteStore for ControllerInviteStore {
     }
 }
 
+/// Durable unified account store: 0700 directory, 0600 file, temp + fsync +
+/// rename + parent directory fsync. Corrupt snapshots fail closed at startup.
+pub struct ControllerAccountStore {
+    path: PathBuf,
+    inner: std::sync::RwLock<AccountState>,
+    persist_lock: Mutex<()>,
+}
+
+impl ControllerAccountStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            inner: std::sync::RwLock::new(AccountState::default()),
+            persist_lock: Mutex::new(()),
+        }
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, AccountState> {
+        self.inner.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn load_from_disk(&self) -> Result<bool, String> {
+        let bytes = match fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(format!(
+                    "cannot read accounts file {}: {e}",
+                    self.path.display()
+                ))
+            }
+        };
+        let mut snapshot: AccountState = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("invalid accounts file {}: {e}", self.path.display()))?;
+        if snapshot.version != ACCOUNT_STATE_VERSION {
+            return Err(format!(
+                "unsupported accounts snapshot version {}",
+                snapshot.version
+            ));
+        }
+        snapshot.canonicalize();
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = snapshot;
+        Ok(true)
+    }
+
+    fn persist(&self, state: &AccountState) -> Result<(), String> {
+        let body = serde_json::to_vec_pretty(state)
+            .map_err(|e| format!("accounts serialization failed: {e}"))?;
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create accounts directory: {e}"))?;
+            restrict_mode(parent, 0o700);
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        let mut options = OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
+            .map_err(|e| format!("accounts file open failed: {e}"))?;
+        file.write_all(&body)
+            .map_err(|e| format!("accounts write failed: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("accounts fsync failed: {e}"))?;
+        drop(file);
+        fs::rename(&tmp, &self.path).map_err(|e| format!("accounts rename failed: {e}"))?;
+        restrict_mode(&self.path, 0o600);
+        if let Some(dir) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(d) = fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl AccountStore for ControllerAccountStore {
+    fn snapshot(&self) -> AccountState {
+        self.read().clone()
+    }
+
+    fn update(
+        &self,
+        f: &mut dyn FnMut(&mut AccountState) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut next = self.read().clone();
+        f(&mut next)?;
+        next.canonicalize();
+        self.persist(&next)?;
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = next;
+        Ok(())
+    }
+}
+
 fn load_network_directory(
     cfg: &crate::config::AuthenticityConfig,
 ) -> Result<Arc<dyn IpClassifier>, String> {
@@ -1221,6 +1324,16 @@ pub fn build(
         .load_from_disk()
         .map_err(|e| format!("billing invites load failed: {e}"))?;
     let invites_api: Arc<dyn InviteStore> = Arc::clone(&invites) as _;
+    // Unified account state (spec account-system-design.md, Phase A).
+    let accounts = Arc::new(ControllerAccountStore::new(cfg.accounts_path()));
+    accounts
+        .load_from_disk()
+        .map_err(|e| format!("billing accounts load failed: {e}"))?;
+    let accounts_api: Arc<dyn AccountStore> = Arc::clone(&accounts) as _;
+    let account_secret = match &cfg.account.hmac_secret {
+        Some(secret) => meow_control_plane::rbac::hash_token(&secret.resolve()?),
+        None => [0u8; 32],
+    };
     let audit_api: Arc<dyn BillingAudit> =
         Arc::new(ControllerBillingAudit(Arc::clone(&state.audit)));
     let audit_source: Arc<dyn AuditSource> = Arc::new(KernelAuditSource { fetcher });
@@ -1234,6 +1347,8 @@ pub fn build(
         pricing: Arc::clone(&pricing_api),
         authenticity: Arc::clone(&authenticity_api),
         invites: Arc::clone(&invites_api),
+        accounts: Arc::clone(&accounts_api),
+        account_secret,
     };
     // P2-1: gateway ingest is mounted only with a dedicated token. The token
     // lives in its own AuthStore so it is disjoint from RBAC principals.
@@ -1272,12 +1387,13 @@ pub fn build(
         rates = %cfg.rates_path().display(),
         authenticity = %cfg.authenticity_path().display(),
         invites = %cfg.invites_path().display(),
-        "billing ledger, risk controls, rate table, authenticity store and invites ready"
+        accounts = %cfg.accounts_path().display(),
+        "billing ledger, risk controls, rate table, authenticity store, invites and accounts ready"
     );
     Ok(Some(BillingRuntime {
         ledger,
         router: billing_router(api_state.clone()),
-        join_router: billing_join_router(api_state),
+        join_router: billing_join_router(api_state.clone()).merge(account_router(api_state)),
         ingest_router,
         queue_capacity: cfg.queue(),
         sweep_interval: cfg.sweep(),

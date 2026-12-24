@@ -306,12 +306,33 @@ pub struct BillingRuntimeConfig {
     /// to `ledger.wal` (0700 dir, 0600 file).
     #[serde(default)]
     pub invites_file: Option<PathBuf>,
+    /// Unified account state (spec `account-system-design.md`). Defaults to
+    /// `accounts.json` next to `ledger.wal` (0700 dir, 0600 file).
+    #[serde(default)]
+    pub accounts_file: Option<PathBuf>,
+    /// HMAC keying for optional contact digests. No OTP sender or login
+    /// challenge exists: accounts are established by `join` and paired via
+    /// short-lived device-issued pairing codes.
+    #[serde(default)]
+    pub account: AccountConfig,
     /// Legacy static bootstrap owners. Seeded into the registry only when an
     /// edge has no persisted ownership record; runtime bind/revoke wins.
     #[serde(default)]
     pub edge_owners: Vec<EdgeOwnerConfig>,
     #[serde(default)]
     pub grants: Vec<BillingGrantConfig>,
+}
+
+/// Optional contact-digest keying for the unified account system. Contacts
+/// are notice/appeal hints, never a login factor; a missing key uses a
+/// process-local zero key (contact digests are then not portable across
+/// restarts).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountConfig {
+    /// HMAC key for contact digests.
+    #[serde(default)]
+    pub hmac_secret: Option<SecretRef>,
 }
 
 impl BillingRuntimeConfig {
@@ -364,6 +385,15 @@ impl BillingRuntimeConfig {
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("billing"))
                 .join("invites.json")
+        })
+    }
+
+    pub fn accounts_path(&self) -> PathBuf {
+        self.accounts_file.clone().unwrap_or_else(|| {
+            self.wal_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("billing"))
+                .join("accounts.json")
         })
     }
 

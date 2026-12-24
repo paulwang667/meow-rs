@@ -20,6 +20,10 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::account::{
+    generate_device_token, AccountScope, AccountStore, DeviceCredential, DeviceScope,
+    ACCESS_TOKEN_PREFIX, DEVICE_TOKEN_PREFIX,
+};
 use crate::authenticity::{
     AuthenticityError, AuthenticityPolicy, EdgeAuthenticityStore, EdgeEligibilityView,
     EligibilityEvent, EligibilityStatus, IneligibilityReason, NetworkKind, TermsAcceptance,
@@ -35,6 +39,8 @@ use crate::pricing::{BILLABLE_OUTCOME, MIN_BILLABLE_BYTES};
 use crate::rates::{NewRateCard, PricingError, PricingSnapshot, ProviderQuality, RateCard};
 use crate::report::{parse_utc_date, DailyReport};
 use crate::risk::{utc_day, IdentityError, IdentityLink};
+
+pub use crate::account_api::account_router;
 
 /// Minimum role for a billing endpoint, ordered least → most privileged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -438,10 +444,14 @@ pub struct BillingApiState {
     pub pricing: Arc<dyn BillingPricingControl>,
     pub authenticity: Arc<dyn BillingEdgeAuthenticity>,
     pub invites: Arc<dyn InviteStore>,
+    /// Unified account store (Phase A); ledger/identity graph remain untouched.
+    pub accounts: Arc<dyn AccountStore>,
+    /// HMAC key for optional contact digests (32 bytes from controller config).
+    pub account_secret: [u8; 32],
 }
 
 #[derive(Debug)]
-struct ApiError(StatusCode, &'static str);
+pub(crate) struct ApiError(pub(crate) StatusCode, pub(crate) &'static str);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -449,7 +459,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1977,7 +1987,47 @@ async fn post_join(
         now_ms(),
     );
     match result {
-        Ok(response) => Ok(Json(serde_json::to_value(response).unwrap_or_default())),
+        Ok(response) => {
+            let mut value = serde_json::to_value(&response).unwrap_or_default();
+            let ts = now_ms();
+            // No registration or OTP: join automatically creates/links the
+            // natural-person account and issues a per-device `dev-` credential.
+            let device_token = generate_device_token();
+            let mut created_account_id: Option<String> = None;
+            let account_result = state.accounts.update(&mut |snapshot| {
+                let account_id = snapshot.ensure_account_for_owner(
+                    &response.owner_id,
+                    &response.subject_id,
+                    ts,
+                )?;
+                snapshot.devices.push(DeviceCredential {
+                    device_id: crate::account::generate_account_id(),
+                    account_id: account_id.clone(),
+                    owner_id: response.owner_id.clone(),
+                    edge_id: Some(response.edge_id.clone()),
+                    label: format!("join:{}", response.edge_id),
+                    token_hash: hash_invite_code(&device_token),
+                    created_ts_ms: ts,
+                    last_seen_ts_ms: ts,
+                    revoked_ts_ms: None,
+                });
+                created_account_id = Some(account_id);
+                Ok(())
+            });
+            match account_result {
+                Ok(()) => {
+                    value["device_token"] = json!(device_token);
+                    value["account_id"] = json!(created_account_id);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        err = %e,
+                        "iroh: join committed but account/device credential was not persisted"
+                    );
+                }
+            }
+            Ok(Json(value))
+        }
         Err(err) => {
             audit_to(
                 &state.audit,
@@ -2021,16 +2071,69 @@ pub fn billing_join_router(state: BillingApiState) -> Router {
         .with_state(state)
 }
 
-fn wallet_scope_from_headers(headers: &HeaderMap, state: &BillingApiState) -> Option<WalletScope> {
+/// Which credential class authorized a wallet request. `dev-` credentials are
+/// restricted to their own edge when revoking; `wlt-` keeps legacy semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WalletAuth {
+    Legacy,
+    Device { edge_id: Option<String> },
+    Account,
+}
+
+pub(crate) fn wallet_auth_from_headers(
+    headers: &HeaderMap,
+    state: &BillingApiState,
+) -> Option<(WalletScope, WalletAuth)> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let token = raw
         .strip_prefix("Bearer ")
         .or_else(|| raw.strip_prefix("bearer "))?
         .trim();
-    if !token.starts_with(WALLET_TOKEN_PREFIX) {
-        return None;
+    let digest = hash_invite_code(token);
+    let ts = now_ms();
+    if token.starts_with(WALLET_TOKEN_PREFIX) {
+        return state
+            .invites
+            .wallet_scope(&digest)
+            .map(|scope| (scope, WalletAuth::Legacy));
     }
-    state.invites.wallet_scope(&hash_invite_code(token))
+    if token.starts_with(DEVICE_TOKEN_PREFIX) {
+        return state
+            .accounts
+            .snapshot()
+            .resolve_device(&digest)
+            .map(|scope: DeviceScope| {
+                (
+                    WalletScope {
+                        owner_id: scope.owner_id,
+                        subject_id: scope.subject_id,
+                    },
+                    WalletAuth::Device {
+                        edge_id: scope.edge_id,
+                    },
+                )
+            });
+    }
+    if token.starts_with(ACCESS_TOKEN_PREFIX) {
+        return state
+            .accounts
+            .snapshot()
+            .resolve_access(&digest, ts)
+            .map(|scope: AccountScope| {
+                (
+                    WalletScope {
+                        owner_id: scope.owner_id,
+                        subject_id: scope.subject_id,
+                    },
+                    WalletAuth::Account,
+                )
+            });
+    }
+    None
+}
+
+fn wallet_scope_from_headers(headers: &HeaderMap, state: &BillingApiState) -> Option<WalletScope> {
+    wallet_auth_from_headers(headers, state).map(|(scope, _)| scope)
 }
 
 /// Read-only wallet summary for the desktop GUI, scoped by `wallet_token`.
@@ -2102,8 +2205,16 @@ async fn post_wallet_revoke(
     headers: HeaderMap,
     Json(body): Json<WalletRevokeRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = wallet_scope_from_headers(&headers, &state)
+    let (scope, auth) = wallet_auth_from_headers(&headers, &state)
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    if let WalletAuth::Device { edge_id } = &auth {
+        if edge_id.as_deref().is_some_and(|own| own != body.edge_id) {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "device cannot revoke another edge",
+            ));
+        }
+    }
     let owner = state
         .ownership
         .get(&body.edge_id)

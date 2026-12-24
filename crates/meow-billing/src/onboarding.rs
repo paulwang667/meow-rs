@@ -34,7 +34,7 @@ pub const MAX_RELAY_URLS: usize = 8;
 pub const MAX_TEXT_LEN: usize = 4096;
 pub const JOIN_ACTOR: &str = "edge-join";
 
-fn generate_secret_code(prefix: &str) -> String {
+pub(crate) fn generate_secret_code(prefix: &str) -> String {
     let mut bytes = [0u8; INVITE_CODE_BYTES];
     rand::rng().fill_bytes(&mut bytes);
     let mut code = String::with_capacity(prefix.len() + bytes.len() * 2);

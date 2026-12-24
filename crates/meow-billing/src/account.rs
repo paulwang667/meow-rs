@@ -1,0 +1,624 @@
+//! Unified account system (spec `docs/specs/account-system-design.md`, Phase A).
+//!
+//! Ordinary users never register, enter a one-time password, or memorize a
+//! password: `POST /api/v1/billing/join` creates/links a natural-person account
+//! from the invite's `owner_id`/`subject_id` and issues a per-device `dev-`
+//! credential alongside the legacy `wlt-` token. To use the web portal from
+//! another machine, an already-authorized device issues a short-lived,
+//! single-use `pair-` pairing code which is exchanged for an `acc-` session.
+//!
+//! Contacts (email / phone) are optional and used only for notices and manual
+//! recovery/appeals — never as a login factor. Neither the ledger nor the
+//! identity graph stores personal data; contacts are kept only here as keyed
+//! HMAC digests plus masked display text.
+
+use hmac::{Hmac, Mac};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+
+use crate::onboarding::generate_secret_code;
+
+pub const ACCOUNT_STATE_VERSION: u32 = 1;
+pub const ACCOUNT_ID_PREFIX: &str = "acct_";
+pub const ACCESS_TOKEN_PREFIX: &str = "acc-";
+pub const DEVICE_TOKEN_PREFIX: &str = "dev-";
+pub const REFRESH_TOKEN_PREFIX: &str = "rfr-";
+pub const PAIRING_CODE_PREFIX: &str = "pair-";
+
+pub const CURRENT_PLATFORM_TERMS_VERSION: &str = "platform-v1";
+pub const CURRENT_PRIVACY_VERSION: &str = "privacy-v1";
+
+pub const ACCESS_TOKEN_TTL_MS: u64 = 900_000;
+pub const REFRESH_TOKEN_TTL_MS: u64 = 30 * 86_400_000;
+pub const PAIRING_CODE_TTL_MS: u64 = 600_000;
+pub const MAX_ACTIVE_PAIRING_CODES: usize = 5;
+
+/// Keyed digest of a contact identifier. HMAC (not plain SHA-256) prevents
+/// offline dictionary enumeration of emails/phone numbers if the file leaks.
+pub fn hash_contact(secret: &[u8], channel: &str, contact: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts any key length");
+    mac.update(channel.as_bytes());
+    mac.update(b"\0");
+    mac.update(contact.trim().to_ascii_lowercase().as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+pub fn generate_account_id() -> String {
+    generate_secret_code(ACCOUNT_ID_PREFIX)
+}
+
+pub fn generate_access_token() -> String {
+    generate_secret_code(ACCESS_TOKEN_PREFIX)
+}
+
+pub fn generate_refresh_token() -> String {
+    generate_secret_code(REFRESH_TOKEN_PREFIX)
+}
+
+pub fn generate_device_token() -> String {
+    generate_secret_code(DEVICE_TOKEN_PREFIX)
+}
+
+pub fn generate_pairing_code() -> String {
+    generate_secret_code(PAIRING_CODE_PREFIX)
+}
+
+/// Validate and canonicalize an optional contact address; returns canonical form.
+pub fn validate_contact(channel: &str, contact: &str) -> Result<String, &'static str> {
+    let value = contact.trim();
+    if value.is_empty()
+        || value.len() > 254
+        || value.chars().any(char::is_control)
+        || value.chars().any(char::is_whitespace)
+    {
+        return Err("invalid contact");
+    }
+    match channel {
+        "email" => {
+            let (local, domain) = value.rsplit_once('@').ok_or("invalid contact")?;
+            if local.is_empty()
+                || local.len() > 64
+                || domain.len() < 3
+                || !domain.contains('.')
+                || domain.starts_with('.')
+                || domain.ends_with('.')
+            {
+                return Err("invalid contact");
+            }
+            Ok(value.to_ascii_lowercase())
+        }
+        "sms" => {
+            let digits = value.strip_prefix('+').unwrap_or(value);
+            if !value.starts_with('+')
+                || digits.len() < 7
+                || digits.len() > 15
+                || !digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err("invalid contact");
+            }
+            Ok(value.to_owned())
+        }
+        _ => Err("unsupported channel"),
+    }
+}
+
+/// Mask a contact for display in `/api/v1/account/me` and `/console`.
+pub fn mask_contact(channel: &str, contact: &str) -> String {
+    if channel == "email" {
+        if let Some((local, domain)) = contact.rsplit_once('@') {
+            let head: String = local.chars().take(1).collect();
+            return format!("{head}***@{domain}");
+        }
+    }
+    let tail: String = contact.chars().rev().take(3).collect();
+    let tail: String = tail.chars().rev().collect();
+    format!("***{tail}")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Contact {
+    pub contact_id: String,
+    pub channel: String,
+    pub contact_hash: String,
+    pub masked: String,
+    /// Contacts are optional recovery/notice hints, not verified login factors.
+    pub verified: bool,
+    pub added_ts_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserAccount {
+    pub account_id: String,
+    pub owner_id: String,
+    pub subject_id: String,
+    #[serde(default)]
+    pub contacts: Vec<Contact>,
+    pub terms_version: Option<String>,
+    pub terms_accepted_ts_ms: Option<u64>,
+    pub created_ts_ms: u64,
+    pub closed_ts_ms: Option<u64>,
+    /// Digest of the legacy `wlt-` token used to claim this owner (audit only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_from_wallet_hash: Option<String>,
+}
+
+impl UserAccount {
+    pub fn is_active(&self) -> bool {
+        self.closed_ts_ms.is_none()
+    }
+
+    pub fn accepts_current_terms(&self) -> bool {
+        self.terms_version.as_deref() == Some(CURRENT_PLATFORM_TERMS_VERSION)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshSession {
+    pub session_id: String,
+    pub account_id: String,
+    pub refresh_token_hash: String,
+    pub access_token_hash: String,
+    pub created_ts_ms: u64,
+    pub access_expires_ts_ms: u64,
+    pub refresh_expires_ts_ms: u64,
+    pub revoked_ts_ms: Option<u64>,
+}
+
+impl RefreshSession {
+    pub fn is_active(&self, ts_ms: u64) -> bool {
+        self.revoked_ts_ms.is_none() && ts_ms < self.refresh_expires_ts_ms
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceCredential {
+    pub device_id: String,
+    pub account_id: String,
+    pub owner_id: String,
+    /// `Some(edge_id)` restricts `wallet/revoke` to that single edge.
+    pub edge_id: Option<String>,
+    pub label: String,
+    pub token_hash: String,
+    pub created_ts_ms: u64,
+    pub last_seen_ts_ms: u64,
+    pub revoked_ts_ms: Option<u64>,
+}
+
+impl DeviceCredential {
+    pub fn is_active(&self) -> bool {
+        self.revoked_ts_ms.is_none()
+    }
+}
+
+/// Single-use cross-device pairing code, exchanged at `/api/v1/account/pair`
+/// for an `acc-` session. Only its SHA-256 digest is persisted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairingCode {
+    pub code_hash: String,
+    pub account_id: String,
+    pub owner_id: String,
+    pub subject_id: String,
+    pub created_ts_ms: u64,
+    pub expires_ts_ms: u64,
+    pub used_ts_ms: Option<u64>,
+    pub issued_by_device_id: Option<String>,
+}
+
+impl PairingCode {
+    pub fn is_usable(&self, ts_ms: u64) -> bool {
+        self.used_ts_ms.is_none() && ts_ms < self.expires_ts_ms
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppealTicket {
+    pub ticket_id: String,
+    pub account_id: String,
+    pub kind: String,
+    pub detail: String,
+    pub status: String,
+    pub created_ts_ms: u64,
+    pub resolution: Option<String>,
+    pub resolved_by: Option<String>,
+    pub resolved_ts_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountState {
+    #[serde(default = "default_state_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub accounts: Vec<UserAccount>,
+    #[serde(default)]
+    pub sessions: Vec<RefreshSession>,
+    #[serde(default)]
+    pub devices: Vec<DeviceCredential>,
+    #[serde(default)]
+    pub pairing_codes: Vec<PairingCode>,
+    #[serde(default)]
+    pub appeals: Vec<AppealTicket>,
+}
+
+fn default_state_version() -> u32 {
+    ACCOUNT_STATE_VERSION
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountScope {
+    pub account_id: String,
+    pub owner_id: String,
+    pub subject_id: String,
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceScope {
+    pub device_id: String,
+    pub account_id: String,
+    pub owner_id: String,
+    pub subject_id: String,
+    pub edge_id: Option<String>,
+}
+
+impl AccountState {
+    pub fn find_account(&self, account_id: &str) -> Option<&UserAccount> {
+        self.accounts
+            .iter()
+            .find(|account| account.account_id == account_id && account.is_active())
+    }
+
+    pub fn find_by_owner(&self, owner_id: &str) -> Option<&UserAccount> {
+        self.accounts
+            .iter()
+            .find(|account| account.owner_id == owner_id && account.is_active())
+    }
+
+    pub fn find_by_contact(&self, contact_hash: &str) -> Option<&UserAccount> {
+        self.accounts.iter().find(|account| {
+            account.is_active()
+                && account
+                    .contacts
+                    .iter()
+                    .any(|contact| contact.contact_hash == contact_hash)
+        })
+    }
+
+    pub fn resolve_access(&self, token_hash: &str, ts_ms: u64) -> Option<AccountScope> {
+        self.sessions
+            .iter()
+            .find(|session| {
+                session.access_token_hash == token_hash
+                    && session.is_active(ts_ms)
+                    && ts_ms < session.access_expires_ts_ms
+            })
+            .and_then(|session| {
+                let account = self.find_account(&session.account_id)?;
+                Some(AccountScope {
+                    account_id: account.account_id.clone(),
+                    owner_id: account.owner_id.clone(),
+                    subject_id: account.subject_id.clone(),
+                    session_id: session.session_id.clone(),
+                })
+            })
+    }
+
+    pub fn resolve_device(&self, token_hash: &str) -> Option<DeviceScope> {
+        self.devices
+            .iter()
+            .find(|device| device.token_hash == token_hash && device.is_active())
+            .and_then(|device| {
+                let account = self.find_account(&device.account_id)?;
+                Some(DeviceScope {
+                    device_id: device.device_id.clone(),
+                    account_id: account.account_id.clone(),
+                    owner_id: account.owner_id.clone(),
+                    subject_id: account.subject_id.clone(),
+                    edge_id: device.edge_id.clone(),
+                })
+            })
+    }
+
+    pub fn resolve_refresh(&self, token_hash: &str, ts_ms: u64) -> Option<RefreshSession> {
+        self.sessions
+            .iter()
+            .find(|session| session.refresh_token_hash == token_hash && session.is_active(ts_ms))
+            .filter(|session| self.find_account(&session.account_id).is_some())
+            .cloned()
+    }
+
+    /// Atomically find or create the account for a `(owner_id, subject_id)` pair
+    /// produced by `complete_join`. Never rewrites existing IDs or ledger data.
+    pub fn ensure_account_for_owner(
+        &mut self,
+        owner_id: &str,
+        subject_id: &str,
+        ts_ms: u64,
+    ) -> Result<String, String> {
+        if let Some(existing) = self.accounts.iter().find(|a| a.owner_id == owner_id) {
+            if !existing.is_active() {
+                return Err("account closed".into());
+            }
+            if existing.subject_id != subject_id {
+                return Err("owner maps to a different subject".into());
+            }
+            return Ok(existing.account_id.clone());
+        }
+        let id = generate_account_id();
+        self.accounts.push(UserAccount {
+            account_id: id.clone(),
+            owner_id: owner_id.to_owned(),
+            subject_id: subject_id.to_owned(),
+            contacts: vec![],
+            terms_version: Some(CURRENT_PLATFORM_TERMS_VERSION.to_owned()),
+            terms_accepted_ts_ms: Some(ts_ms),
+            created_ts_ms: ts_ms,
+            closed_ts_ms: None,
+            claimed_from_wallet_hash: None,
+        });
+        Ok(id)
+    }
+
+    /// Claim a legacy `(owner_id, subject_id)` pair for an existing account.
+    /// Fails closed on any duplicate claim; never mutates ledger/identity graph.
+    pub fn claim_owner(
+        &mut self,
+        account_id: &str,
+        owner_id: &str,
+        subject_id: &str,
+        wallet_hash: &str,
+    ) -> Result<(), String> {
+        let index = self
+            .accounts
+            .iter()
+            .position(|account| account.account_id == account_id && account.is_active())
+            .ok_or_else(|| "account not found".to_owned())?;
+        let account = &self.accounts[index];
+        if account.owner_id != owner_id {
+            return Err("account already has a different owner".into());
+        }
+        if self.accounts.iter().any(|other| {
+            other.account_id != account_id
+                && other.is_active()
+                && (other.owner_id == owner_id || other.subject_id == subject_id)
+        }) {
+            return Err("owner already claimed by another account".into());
+        }
+        let account = &mut self.accounts[index];
+        account.subject_id = subject_id.to_owned();
+        account.claimed_from_wallet_hash = Some(wallet_hash.to_owned());
+        Ok(())
+    }
+
+    /// Canonical, deterministic form for persistence.
+    pub fn canonicalize(&mut self) {
+        self.version = ACCOUNT_STATE_VERSION;
+        self.accounts
+            .sort_by(|a, b| a.account_id.cmp(&b.account_id));
+        self.sessions
+            .sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        self.devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        self.pairing_codes
+            .sort_by(|a, b| a.code_hash.cmp(&b.code_hash));
+        self.appeals.sort_by(|a, b| a.ticket_id.cmp(&b.ticket_id));
+    }
+}
+
+/// Durable/atomic account persistence contract. Both implementations keep
+/// `update` atomic under their own lock so concurrent requests cannot lose
+/// updates. No transient OTP state exists.
+pub trait AccountStore: Send + Sync {
+    fn snapshot(&self) -> AccountState;
+    fn update(
+        &self,
+        f: &mut dyn FnMut(&mut AccountState) -> Result<(), String>,
+    ) -> Result<(), String>;
+
+    fn touch_device(&self, device_id: &str, ts_ms: u64) {
+        let _ = self.update(&mut |state| {
+            if let Some(device) = state.devices.iter_mut().find(|d| d.device_id == device_id) {
+                device.last_seen_ts_ms = ts_ms;
+            }
+            Ok(())
+        });
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryAccountStore {
+    state: Mutex<AccountState>,
+}
+
+impl MemoryAccountStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl AccountStore for MemoryAccountStore {
+    fn snapshot(&self) -> AccountState {
+        self.state.lock().clone()
+    }
+
+    fn update(
+        &self,
+        f: &mut dyn FnMut(&mut AccountState) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut guard = self.state.lock();
+        let mut next = guard.clone();
+        f(&mut next)?;
+        next.canonicalize();
+        *guard = next;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::onboarding::hash_invite_code;
+
+    fn account(id: &str, owner: &str, subject: &str) -> UserAccount {
+        UserAccount {
+            account_id: id.to_owned(),
+            owner_id: owner.to_owned(),
+            subject_id: subject.to_owned(),
+            contacts: vec![],
+            terms_version: Some(CURRENT_PLATFORM_TERMS_VERSION.to_owned()),
+            terms_accepted_ts_ms: Some(1),
+            created_ts_ms: 1,
+            closed_ts_ms: None,
+            claimed_from_wallet_hash: None,
+        }
+    }
+
+    #[test]
+    fn contact_validation_and_masking() {
+        assert_eq!(
+            validate_contact("email", "  User@Example.COM ").unwrap(),
+            "user@example.com"
+        );
+        assert_eq!(
+            mask_contact("email", "user@example.com"),
+            "u***@example.com"
+        );
+        assert_eq!(
+            validate_contact("sms", "+14155552671").unwrap(),
+            "+14155552671"
+        );
+        assert_eq!(mask_contact("sms", "+14155552671"), "***671");
+        assert!(validate_contact("sms", "14155552671").is_err());
+        assert!(validate_contact("email", "no-at-sign").is_err());
+        assert!(validate_contact("email", "a@b").is_err());
+    }
+
+    #[test]
+    fn ensure_account_for_owner_is_idempotent_and_claim_preserves_ids() {
+        let mut state = AccountState::default();
+        let id = state
+            .ensure_account_for_owner("owner-legacy", "subj-legacy", 10)
+            .unwrap();
+        assert_eq!(state.accounts.len(), 1);
+        assert_eq!(
+            state
+                .ensure_account_for_owner("owner-legacy", "subj-legacy", 11)
+                .unwrap(),
+            id
+        );
+        assert!(state
+            .ensure_account_for_owner("owner-legacy", "other-subj", 12)
+            .is_err());
+        let wallet_hash = hash_invite_code("wlt-legacy");
+        state
+            .claim_owner(&id, "owner-legacy", "subj-legacy", &wallet_hash)
+            .unwrap();
+        assert_eq!(state.find_account(&id).unwrap().owner_id, "owner-legacy");
+        assert_eq!(
+            state
+                .find_account(&id)
+                .unwrap()
+                .claimed_from_wallet_hash
+                .as_deref(),
+            Some(wallet_hash.as_str())
+        );
+    }
+
+    #[test]
+    fn pairing_code_is_single_use_and_expires() {
+        let mut state = AccountState::default();
+        state
+            .accounts
+            .push(account("acct_a", "owner-a", "subj:owner-a"));
+        let code = generate_pairing_code();
+        let hash = hash_invite_code(&code);
+        state.pairing_codes.push(PairingCode {
+            code_hash: hash,
+            account_id: "acct_a".into(),
+            owner_id: "owner-a".into(),
+            subject_id: "subj:owner-a".into(),
+            created_ts_ms: 1,
+            expires_ts_ms: 1000,
+            used_ts_ms: None,
+            issued_by_device_id: None,
+        });
+        assert!(state.pairing_codes[0].is_usable(500));
+        state.pairing_codes[0].used_ts_ms = Some(501);
+        assert!(!state.pairing_codes[0].is_usable(502));
+        state.pairing_codes[0].used_ts_ms = None;
+        assert!(!state.pairing_codes[0].is_usable(1000));
+    }
+
+    #[test]
+    fn access_device_and_refresh_scopes_are_distinct_and_revocable() {
+        let store = MemoryAccountStore::new();
+        let access_hash = hash_invite_code("acc-1");
+        let refresh_hash = hash_invite_code("rfr-1");
+        let device_hash = hash_invite_code("dev-1");
+        store
+            .update(&mut |state| {
+                let mut acc = account("acct_a", "owner-a", "subj:owner-a");
+                acc.contacts.push(Contact {
+                    contact_id: "c1".into(),
+                    channel: "email".into(),
+                    contact_hash: hash_contact(b"secret", "email", "a@example.com"),
+                    masked: "a***@example.com".into(),
+                    verified: false,
+                    added_ts_ms: 1,
+                });
+                state.accounts.push(acc);
+                state.sessions.push(RefreshSession {
+                    session_id: "s1".into(),
+                    account_id: "acct_a".into(),
+                    refresh_token_hash: refresh_hash.clone(),
+                    access_token_hash: access_hash.clone(),
+                    created_ts_ms: 1,
+                    access_expires_ts_ms: 1000,
+                    refresh_expires_ts_ms: 5000,
+                    revoked_ts_ms: None,
+                });
+                state.devices.push(DeviceCredential {
+                    device_id: "d1".into(),
+                    account_id: "acct_a".into(),
+                    owner_id: "owner-a".into(),
+                    edge_id: Some("edge1".into()),
+                    label: "laptop".into(),
+                    token_hash: device_hash.clone(),
+                    created_ts_ms: 1,
+                    last_seen_ts_ms: 1,
+                    revoked_ts_ms: None,
+                });
+                Ok(())
+            })
+            .unwrap();
+        let state = store.snapshot();
+        assert_eq!(
+            state.resolve_access(&access_hash, 500).unwrap().owner_id,
+            "owner-a"
+        );
+        assert!(state.resolve_access(&access_hash, 1000).is_none());
+        assert_eq!(
+            state
+                .resolve_refresh(&refresh_hash, 500)
+                .unwrap()
+                .session_id,
+            "s1"
+        );
+        assert_eq!(
+            state
+                .resolve_device(&device_hash)
+                .unwrap()
+                .edge_id
+                .as_deref(),
+            Some("edge1")
+        );
+        assert!(state.resolve_access(&device_hash, 500).is_none());
+        assert!(state.resolve_device(&access_hash).is_none());
+    }
+}

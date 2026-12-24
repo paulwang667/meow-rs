@@ -16,9 +16,9 @@ use meow_billing::api::{
 };
 use meow_billing::{
     consumer_account, provider_account, AccountStatus, AuthenticityPolicy, EdgeAuthenticityStore,
-    IdentityError, IdentityGraph, IdentityLink, InviteStore, Ledger, MemoryInviteStore,
-    MemoryLedger, NetworkDirectory, NetworkEntry, NetworkKind, NewRateCard, PricingSnapshot,
-    ProviderQuality, RateCard, RateTable, RiskPolicy, MIB,
+    IdentityError, IdentityGraph, IdentityLink, InviteStore, Ledger, MemoryAccountStore,
+    MemoryInviteStore, MemoryLedger, NetworkDirectory, NetworkEntry, NetworkKind, NewRateCard,
+    PricingSnapshot, ProviderQuality, RateCard, RateTable, RiskPolicy, MIB,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -398,6 +398,8 @@ fn fixture_with(
         pricing: Arc::clone(&pricing) as Arc<dyn BillingPricingControl>,
         authenticity: Arc::clone(&authenticity) as Arc<dyn BillingEdgeAuthenticity>,
         invites: Arc::clone(&invites) as Arc<dyn InviteStore>,
+        accounts: Arc::new(MemoryAccountStore::new()),
+        account_secret: [0x11; 32],
     };
     Fixture {
         router: billing_router(state.clone()).merge(billing_join_router(state)),
@@ -1297,6 +1299,8 @@ async fn ingest_risk_rejections_are_429_and_pending_credit_is_visible() {
         pricing: Arc::clone(&pricing) as Arc<dyn BillingPricingControl>,
         authenticity: Arc::clone(&authenticity) as Arc<dyn BillingEdgeAuthenticity>,
         invites: Arc::new(MemoryInviteStore::new()),
+        accounts: Arc::new(MemoryAccountStore::new()),
+        account_secret: [0x11; 32],
     };
     let ingest = billing_ingest_router(BillingIngestState {
         ledger: Arc::clone(&ledger),
@@ -2303,6 +2307,8 @@ async fn prometheus_exposes_maturity_and_ingest_failure_metrics() {
             NetworkDirectory::default(),
         ))) as Arc<dyn BillingEdgeAuthenticity>,
         invites: Arc::new(MemoryInviteStore::new()),
+        accounts: Arc::new(MemoryAccountStore::new()),
+        account_secret: [0x11; 32],
     };
     let api = billing_router(state);
     let (status, _, text) = call(

@@ -147,6 +147,8 @@ fn config(
             rates_file: None,
             authenticity_file: None,
             invites_file: None,
+            accounts_file: None,
+            account: Default::default(),
             authenticity,
             edge_owners,
             grants: vec![BillingGrantConfig {
