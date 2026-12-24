@@ -379,6 +379,29 @@ and immediately refused with `REPLY_BUSY`.
   opening the breaker, active counters returning to zero) plus breaker/pool
   unit tests.
 
+### Edge hot-path tuning (P1-3)
+
+- **Upstream `TCP_NODELAY`**: the edge enables `TCP_NODELAY` on every outbound
+  TCP connection right after connect, so small interactive request bytes are
+  not delayed by Nagle behind unacknowledged data. A failed `set_nodelay` is
+  logged at debug level and does not fail the stream.
+- **Tiered copy buffers**: each direction starts with an inline 4 KiB scratch
+  buffer (mostly-idle residential streams stay allocation-free) and upgrades
+  once to a 32 KiB heap buffer after relaying 128 KiB, matching the kernel
+  relay's bulk throughput while keeping per-stream setup memory low.
+- **Teardown linger**: after one direction reaches EOF the surviving direction
+  gets `EdgeTimeouts::teardown` (default `EDGE_TEARDOWN_LINGER`, 30s) of idle
+  time; the window resets whenever it transfers more bytes, so a legitimately
+  half-closed stream that keeps downloading is never truncated. If the
+  surviving direction stays silent for the full window, the copy ends, both
+  halves are dropped and the stream permit is released. `Duration::ZERO`
+  disables the bound.
+
+Covered by `tests/e2e_hotpath.rs` (512 KiB two-way echo crossing the bulk
+upgrade threshold, half-close linger releasing the only admission permit and
+admitting a new stream) plus `edge::tests` unit tests for `TCP_NODELAY` and
+the scratch upgrade.
+
 ## Remote billing (P2-1)
 
 Gateways deployed apart from the controller settle through the controller's
@@ -508,6 +531,8 @@ cargo test -p meow-iroh
 - `tests/e2e_pool_busy.rs` — P1-2: a full edge's `REPLY_BUSY` fails over to a
   healthy candidate even at `retry_max: 1`, does not open the breaker, is
   counted in metrics, and active-stream counters return to zero on drop.
+- `tests/e2e_hotpath.rs` — P1-3: 512 KiB two-way bulk echo and half-close
+  teardown linger releasing the stream permit.
 - `tests/e2e_observability.rs` — OBS-01/02: a real pool dial writes an audit
   event and increments the per-credential byte/request meters.
 - `tests/e2e_realnode_readiness.rs` — UP-01/04: offline models of the real-node

@@ -138,9 +138,14 @@ Two kinds of streams on the edge↔gateway connection:
      layer, so an overflow stream opens, gets `REPLY_BUSY` immediately without
      parsing the OPEN, and releases its credit. OPEN read (5s), DNS resolve (5s,
      async with resolved-IP ACL recheck) and TCP connect (10s) are bounded;
-     timeouts refuse the stream and release its admission permit. The gateway
-     maps `REPLY_BUSY` to `MeowError::EdgeBusy` and counts the refusal per edge;
-     it never treats a busy edge as a dial failure (P1-2).
+     timeouts refuse the stream and release its admission permit. The upstream
+     socket enables `TCP_NODELAY`; each copy direction starts with an inline
+     4 KiB buffer and upgrades to 32 KiB after 128 KiB of traffic. After one
+     direction reaches EOF the surviving direction is bounded by an idle
+     teardown linger (default 30s, reset on progress), so a silent half-close
+     cannot pin the stream permit. The gateway maps `REPLY_BUSY` to
+     `MeowError::EdgeBusy` and counts the refusal per edge; it never treats a
+     busy edge as a dial failure (P1-2).
 
 Admission: gateway checks the edge's EndpointId against a registry and a token
 (sha256 stored, constant-time compare, revocable). Ignore any HELLO from an
@@ -255,9 +260,11 @@ needs a dialer, not a rule engine):
 3. Open the control stream, `HELLO`, keep `PING`/`STATS` running.
 4. For each accepted data stream: acquire a per-connection admission permit
    (overflow → `REPLY_BUSY`), read OPEN → validate target against local ACL →
-   resolve asynchronously → `TcpStream::connect` → bidirectional copy with
-   independent half-close propagation → release the permit on any exit path.
-   OPEN read, DNS and connect are bounded by timeouts.
+   resolve asynchronously → `TcpStream::connect` (with `TCP_NODELAY`) →
+   bidirectional copy with tiered 4 KiB→32 KiB buffers and independent
+   half-close propagation → release the permit on any exit path.
+   OPEN read, DNS, connect and the post-half-close teardown linger are bounded
+   by timeouts.
 5. Reconnect with exponential backoff (1s→30s); reset after a stable period.
 
 Local ACL is mandatory: refuse loopback, private ranges, link-local, cloud
