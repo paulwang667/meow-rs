@@ -92,7 +92,7 @@ GUI 采用 **fenestra**（`/Volumes/ext-data/projects/fenestra`）纯 Rust 原�
 
 ### 阶段 3：运营完善
 
-自助页、申诉工单、条款升级重确认、按主体的统一钱包视图、消费侧自助下单与积分激励展示。
+自助页、申诉工单、条款升级重确认、按主体的统一钱包视图、消费侧自助下单与积分激励展示。其中自然人账号（邮箱/手机号 + OTP）、`wlt-` 降级为设备凭证、存量归属认领与 `/portal` 解冻的详细设计见 `docs/specs/account-system-design.md`（Proposed）。
 
 ## 5. 阶段 1 技术落点（已实现）
 
