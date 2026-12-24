@@ -2355,10 +2355,15 @@ async fn post_ingest_reserve(
 ) -> Result<Json<Value>, ApiError> {
     validate_trace_id(&body.trace_id)?;
     validate_credential_hash(&body.credential_hash)?;
-    state
-        .ledger
-        .reserve(&body.trace_id, &body.credential_hash, body.hold, now_ms())
-        .map_err(|e| ingest_error(&e))?;
+    let ledger = Arc::clone(&state.ledger);
+    let ts_ms = now_ms();
+    tokio::task::spawn_blocking(move || {
+        ledger
+            .reserve(&body.trace_id, &body.credential_hash, body.hold, ts_ms)
+            .map_err(|e| ingest_error(&e))
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "ledger task failed"))??;
     Ok(Json(json!({"reserved": true})))
 }
 
@@ -2371,11 +2376,15 @@ async fn post_ingest_finalize(
 ) -> Result<Json<Value>, ApiError> {
     validate_trace_id(&event.trace_id)?;
     validate_credential_hash(&event.credential_hash)?;
-    let settled = state
-        .ledger
-        .finalize(&event)
-        .map_err(|e| ingest_error(&e))?
-        .is_some();
+    let ledger = Arc::clone(&state.ledger);
+    let settled = tokio::task::spawn_blocking(move || {
+        ledger
+            .finalize(&event)
+            .map(|settlement| settlement.is_some())
+            .map_err(|e| ingest_error(&e))
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "ledger task failed"))??;
     Ok(Json(json!({"accepted": true, "settled": settled})))
 }
 
@@ -2385,10 +2394,15 @@ async fn post_ingest_release(
     Json(body): Json<IngestReleaseRequest>,
 ) -> Result<Json<Value>, ApiError> {
     validate_trace_id(&body.trace_id)?;
-    let released = state
-        .ledger
-        .release(&body.trace_id, now_ms())
-        .map_err(|e| ingest_error(&e))?;
+    let ledger = Arc::clone(&state.ledger);
+    let ts_ms = now_ms();
+    let released = tokio::task::spawn_blocking(move || {
+        ledger
+            .release(&body.trace_id, ts_ms)
+            .map_err(|e| ingest_error(&e))
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "ledger task failed"))??;
     Ok(Json(json!({"released": released})))
 }
 
