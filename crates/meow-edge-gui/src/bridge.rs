@@ -4,13 +4,20 @@
 //! thread. Secrets are read from `~/.meow/edge.json` (0600) and never logged
 //! or rendered.
 
+use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::prefs::{self, UiPrefs};
-use crate::types::{JoinTerms, LocalConfig, WalletInfo};
+use crate::types::{
+    ConnectionView, ConsumerState, DeviceSessionView, IssuedCredential, JoinTerms, LocalConfig,
+    UsageView, WalletInfo,
+};
 
 /// How long a pause/resume command waits for the edge agent to acknowledge
 /// it in its status snapshot before reporting a failure.
@@ -51,6 +58,48 @@ pub trait Bridge: Send + Sync {
     fn write_clipboard(&self, text: &str) -> Result<(), String> {
         crate::clipboard::write_text(text)
     }
+    /// Current platform terms version (public endpoint; used when the device
+    /// session hits `terms_required`).
+    fn fetch_platform_terms(&self, cfg: &LocalConfig) -> Result<JoinTerms, String>;
+    /// Exchange `dev-` for a short-lived, scope-restricted `acc-` session.
+    fn exchange_device_session(&self, cfg: &LocalConfig) -> Result<DeviceSessionView, String>;
+    fn get_connection(&self, cfg: &LocalConfig, token: &str) -> Result<ConnectionView, String>;
+    fn get_usage(&self, cfg: &LocalConfig, token: &str, days: u32) -> Result<UsageView, String>;
+    fn transfer(
+        &self,
+        cfg: &LocalConfig,
+        token: &str,
+        credential_hash: &str,
+        amount: i64,
+        idempotency_key: &str,
+    ) -> Result<(), String>;
+    fn issue_credential(
+        &self,
+        cfg: &LocalConfig,
+        token: &str,
+        label: &str,
+    ) -> Result<IssuedCredential, String>;
+    fn rotate_credential(
+        &self,
+        cfg: &LocalConfig,
+        token: &str,
+        credential_hash: &str,
+    ) -> Result<IssuedCredential, String>;
+    fn revoke_credential(
+        &self,
+        cfg: &LocalConfig,
+        token: &str,
+        credential_hash: &str,
+    ) -> Result<(), String>;
+    fn accept_terms(
+        &self,
+        cfg: &LocalConfig,
+        token: &str,
+        terms_version: &str,
+    ) -> Result<(), String>;
+    fn load_consumer_state(&self) -> Option<ConsumerState>;
+    fn save_consumer_state(&self, state: &ConsumerState) -> Result<(), String>;
+    fn clear_consumer_state(&self) -> Result<(), String>;
     /// Last chosen colour mode, if the user has picked one before.
     fn load_dark_mode(&self) -> Option<bool> {
         None
@@ -68,6 +117,107 @@ pub fn edge_config_path() -> PathBuf {
 
 fn edge_key_path() -> PathBuf {
     meow_iroh::default_control_dir().join("edge.key")
+}
+
+/// Local 0600 state for desktop consumer mode (`~/.meow/consumer-state.json`).
+pub fn consumer_state_path() -> PathBuf {
+    meow_iroh::default_control_dir().join("consumer-state.json")
+}
+
+fn api_error(status: u16, body: &Value) -> String {
+    match body.get("error").and_then(Value::as_str).unwrap_or("") {
+        "terms_required" => "平台条款已更新，请在应用内确认后再继续。".into(),
+        "insufficient_scope" | "unauthorized" => {
+            "设备授权已失效，请退出连接模式后重新进入。".into()
+        }
+        "consumption_disabled" => "当前平台暂未开放消费功能。".into(),
+        "insufficient_points" => "可用积分不足，请先划转更多积分。".into(),
+        "credential_revoked" | "credential_not_found" => "消费凭证已失效，请重新签发。".into(),
+        "transfer_limit_exceeded" => "已达到划转限额，请稍后再试。".into(),
+        _ => format!("平台请求未成功（HTTP {status}）"),
+    }
+}
+
+fn get_json<T: DeserializeOwned>(url: &str, bearer: Option<&str>) -> Result<T, String> {
+    let mut req = http_client()?.get(url);
+    if let Some(token) = bearer {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().map_err(|_| "无法连接积分服务".to_owned())?;
+    let status = resp.status();
+    let body: Value = resp.json().map_err(|_| "积分响应解析失败".to_owned())?;
+    if !status.is_success() {
+        return Err(api_error(status.as_u16(), &body));
+    }
+    serde_json::from_value(body).map_err(|_| "积分响应解析失败".to_owned())
+}
+
+fn post_json<T: DeserializeOwned>(
+    url: &str,
+    bearer: Option<&str>,
+    payload: Value,
+) -> Result<T, String> {
+    let mut req = http_client()?.post(url).json(&payload);
+    if let Some(token) = bearer {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().map_err(|_| "无法连接积分服务".to_owned())?;
+    let status = resp.status();
+    let body: Value = resp.json().map_err(|_| "积分响应解析失败".to_owned())?;
+    if !status.is_success() {
+        return Err(api_error(status.as_u16(), &body));
+    }
+    serde_json::from_value(body).map_err(|_| "积分响应解析失败".to_owned())
+}
+
+fn delete_json<T: DeserializeOwned>(url: &str, bearer: Option<&str>) -> Result<T, String> {
+    let mut req = http_client()?.delete(url);
+    if let Some(token) = bearer {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().map_err(|_| "无法连接积分服务".to_owned())?;
+    let status = resp.status();
+    let body: Value = resp.json().map_err(|_| "积分响应解析失败".to_owned())?;
+    if !status.is_success() {
+        return Err(api_error(status.as_u16(), &body));
+    }
+    serde_json::from_value(body).map_err(|_| "积分响应解析失败".to_owned())
+}
+
+fn save_json_private<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("cannot create config dir: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let body = serde_json::to_vec_pretty(value)
+        .map_err(|e| format!("config serialization failed: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    let mut options = fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .map_err(|e| format!("config open failed: {e}"))?;
+    file.write_all(&body)
+        .map_err(|e| format!("config write failed: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("config fsync failed: {e}"))?;
+    drop(file);
+    fs::rename(&tmp, path).map_err(|e| format!("config rename failed: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 fn edge_binary_name() -> &'static str {
@@ -315,6 +465,7 @@ impl Bridge for RealBridge {
         let _ = meow_iroh::send_command(meow_iroh::ControlCommand::Stop);
         let _ = meow_iroh::uninstall_edge_service();
         let _ = std::fs::remove_file(edge_config_path());
+        let _ = self.clear_consumer_state();
         Ok(())
     }
 
@@ -362,6 +513,140 @@ impl Bridge for RealBridge {
             .map(str::to_owned)
             .ok_or_else(|| "配对响应缺少配对码".to_owned())?;
         Ok(code)
+    }
+
+    fn fetch_platform_terms(&self, cfg: &LocalConfig) -> Result<JoinTerms, String> {
+        let url = format!(
+            "{}/api/v1/account/terms",
+            cfg.controller_url.trim_end_matches('/')
+        );
+        get_json(&url, None)
+    }
+
+    fn exchange_device_session(&self, cfg: &LocalConfig) -> Result<DeviceSessionView, String> {
+        let url = format!(
+            "{}/api/v1/account/device-session",
+            cfg.controller_url.trim_end_matches('/')
+        );
+        post_json(&url, Some(cfg.auth_token()), json!({}))
+    }
+
+    fn get_connection(&self, cfg: &LocalConfig, token: &str) -> Result<ConnectionView, String> {
+        let url = format!(
+            "{}/api/v1/account/connection",
+            cfg.controller_url.trim_end_matches('/')
+        );
+        get_json(&url, Some(token))
+    }
+
+    fn get_usage(&self, cfg: &LocalConfig, token: &str, days: u32) -> Result<UsageView, String> {
+        let url = format!(
+            "{}/api/v1/account/usage?days={}",
+            cfg.controller_url.trim_end_matches('/'),
+            days.clamp(1, 90)
+        );
+        get_json(&url, Some(token))
+    }
+
+    fn transfer(
+        &self,
+        cfg: &LocalConfig,
+        token: &str,
+        credential_hash: &str,
+        amount: i64,
+        idempotency_key: &str,
+    ) -> Result<(), String> {
+        let url = format!(
+            "{}/api/v1/account/transfers",
+            cfg.controller_url.trim_end_matches('/')
+        );
+        let _: Value = post_json(
+            &url,
+            Some(token),
+            json!({
+                "credential_hash": credential_hash,
+                "amount": amount,
+                "idempotency_key": idempotency_key,
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn issue_credential(
+        &self,
+        cfg: &LocalConfig,
+        token: &str,
+        label: &str,
+    ) -> Result<IssuedCredential, String> {
+        let url = format!(
+            "{}/api/v1/account/credentials",
+            cfg.controller_url.trim_end_matches('/')
+        );
+        post_json(&url, Some(token), json!({ "label": label }))
+    }
+
+    fn rotate_credential(
+        &self,
+        cfg: &LocalConfig,
+        token: &str,
+        credential_hash: &str,
+    ) -> Result<IssuedCredential, String> {
+        let url = format!(
+            "{}/api/v1/account/credentials/{}/rotate",
+            cfg.controller_url.trim_end_matches('/'),
+            credential_hash
+        );
+        post_json(&url, Some(token), json!({}))
+    }
+
+    fn revoke_credential(
+        &self,
+        cfg: &LocalConfig,
+        token: &str,
+        credential_hash: &str,
+    ) -> Result<(), String> {
+        let url = format!(
+            "{}/api/v1/account/credentials/{}",
+            cfg.controller_url.trim_end_matches('/'),
+            credential_hash
+        );
+        let _: Value = delete_json(&url, Some(token))?;
+        Ok(())
+    }
+
+    fn accept_terms(
+        &self,
+        cfg: &LocalConfig,
+        token: &str,
+        terms_version: &str,
+    ) -> Result<(), String> {
+        let url = format!(
+            "{}/api/v1/account/terms/accept",
+            cfg.controller_url.trim_end_matches('/')
+        );
+        let _: Value = post_json(&url, Some(token), json!({ "terms_version": terms_version }))?;
+        Ok(())
+    }
+
+    fn load_consumer_state(&self) -> Option<ConsumerState> {
+        let bytes = fs::read(consumer_state_path()).ok()?;
+        let state: ConsumerState = serde_json::from_slice(&bytes).ok()?;
+        (state.version == 1).then_some(state)
+    }
+
+    fn save_consumer_state(&self, state: &ConsumerState) -> Result<(), String> {
+        if state.version != 1 || !state.has_secret() {
+            return Err("本地消费凭证无效".into());
+        }
+        save_json_private(&consumer_state_path(), state)
+    }
+
+    fn clear_consumer_state(&self) -> Result<(), String> {
+        match fs::remove_file(consumer_state_path()) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("清除本地消费凭证失败：{err}")),
+        }
     }
 
     fn load_dark_mode(&self) -> Option<bool> {

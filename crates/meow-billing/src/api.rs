@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 
 use crate::account::{
     generate_device_token, validate_consumer_credential_hash, AccountScope, AccountStore,
-    DeviceCredential, DeviceScope, ACCESS_TOKEN_PREFIX, DEVICE_TOKEN_PREFIX,
+    DeviceCredential, DeviceScope, SessionKind, ACCESS_TOKEN_PREFIX, DEVICE_TOKEN_PREFIX,
 };
 use crate::authenticity::{
     AuthenticityError, AuthenticityPolicy, EdgeAuthenticityStore, EdgeEligibilityView,
@@ -2136,8 +2136,13 @@ pub fn billing_join_router(state: BillingApiState) -> Router {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WalletAuth {
     Legacy,
-    Device { edge_id: Option<String> },
+    Device {
+        edge_id: Option<String>,
+        token_hash: String,
+    },
     Account,
+    /// Scope-restricted desktop client token: read-only wallet, no edge revoke.
+    DeviceExchange,
 }
 
 pub(crate) fn wallet_auth_from_headers(
@@ -2170,6 +2175,7 @@ pub(crate) fn wallet_auth_from_headers(
                     },
                     WalletAuth::Device {
                         edge_id: scope.edge_id,
+                        token_hash: digest,
                     },
                 )
             });
@@ -2185,7 +2191,11 @@ pub(crate) fn wallet_auth_from_headers(
                         owner_id: scope.owner_id,
                         subject_id: scope.subject_id,
                     },
-                    WalletAuth::Account,
+                    if scope.session_kind == SessionKind::Pairing {
+                        WalletAuth::Account
+                    } else {
+                        WalletAuth::DeviceExchange
+                    },
                 )
             });
     }
@@ -2267,14 +2277,24 @@ async fn post_wallet_revoke(
 ) -> Result<Json<Value>, ApiError> {
     let (scope, auth) = wallet_auth_from_headers(&headers, &state)
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
-    if let WalletAuth::Device { edge_id } = &auth {
-        if edge_id.as_deref().is_some_and(|own| own != body.edge_id) {
-            return Err(ApiError(
-                StatusCode::FORBIDDEN,
-                "device cannot revoke another edge",
-            ));
-        }
+    if matches!(auth, WalletAuth::DeviceExchange) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "insufficient_scope"));
     }
+    let device_token_hash = match &auth {
+        WalletAuth::Device {
+            edge_id,
+            token_hash,
+        } => {
+            if edge_id.as_deref().is_some_and(|own| own != body.edge_id) {
+                return Err(ApiError(
+                    StatusCode::FORBIDDEN,
+                    "device cannot revoke another edge",
+                ));
+            }
+            Some(token_hash.clone())
+        }
+        _ => None,
+    };
     let owner = state
         .ownership
         .get(&body.edge_id)
@@ -2291,6 +2311,26 @@ async fn post_wallet_revoke(
         .revoke(&body.edge_id, &scope.owner_id, reason, now_ms())
     {
         Ok(view) => {
+            // GUI "退出并撤销授权" calls wallet/revoke with its `dev-` token:
+            // invalidate that device credential and its derived acc- sessions
+            // too, so no desktop session survives an opt-out.
+            if let Some(token_hash) = device_token_hash {
+                let ts = now_ms();
+                let _ = state.accounts.update(&mut |snapshot| {
+                    let revoked = snapshot
+                        .devices
+                        .iter_mut()
+                        .find(|device| device.token_hash == token_hash)
+                        .map(|device| {
+                            device.revoked_ts_ms = Some(ts);
+                            device.device_id.clone()
+                        });
+                    if let Some(device_id) = revoked {
+                        snapshot.revoke_device_sessions(&device_id, ts);
+                    }
+                    Ok(())
+                });
+            }
             audit_to(
                 &state.audit,
                 &format!("wallet:{}", scope.owner_id),

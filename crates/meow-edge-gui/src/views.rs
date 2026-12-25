@@ -21,6 +21,7 @@ pub fn view(m: &Model) -> Element<Msg> {
         Screen::Consent => consent_view(m),
         Screen::Main => main_view(m),
         Screen::Details => details_view(m),
+        Screen::Connect => connect_view(m),
     };
     // Each screen has its own stable id so switching screens plays the short
     // fade-and-rise entrance; a rebuild within the same screen keeps its id and
@@ -30,7 +31,7 @@ pub fn view(m: &Model) -> Element<Msg> {
         .enter_from(0.0, 1.0, 0.0, PAGE_ENTER_RISE);
     // The sparse main screen is centred vertically when it fits, while the
     // min-height wrapper still lets it scroll from the top at small sizes.
-    let content = if m.screen == Screen::Details {
+    let content = if matches!(m.screen, Screen::Details | Screen::Connect) {
         // The dense details page always starts at the top and scrolls.
         col()
             .w_full()
@@ -109,6 +110,8 @@ fn top_bar(m: &Model) -> Element<Msg> {
                 ),
                 if matches!(m.screen, Screen::Main | Screen::Details) {
                     secondary_text(&update_age_label(m))
+                } else if m.screen == Screen::Connect {
+                    secondary_text("连接模式")
                 } else {
                     div()
                 },
@@ -566,12 +569,20 @@ fn main_view(m: &Model) -> Element<Msg> {
             .items_center()
             .gap(SP3)
             .children([
-                Element::<Msg>::from(
-                    icon_action(icons::file::<Msg>(), "查看明细")
-                        .variant(ButtonVariant::Secondary)
-                        .disabled(m.busy.is_some())
-                        .on_click(Msg::GoDetails),
-                ),
+                row().gap(SP3).children([
+                    Element::<Msg>::from(
+                        icon_action(icons::file::<Msg>(), "查看明细")
+                            .variant(ButtonVariant::Secondary)
+                            .disabled(m.busy.is_some())
+                            .on_click(Msg::GoDetails),
+                    ),
+                    Element::<Msg>::from(
+                        icon_action(icons::link::<Msg>(), "连接模式")
+                            .variant(ButtonVariant::Primary)
+                            .disabled(m.busy.is_some())
+                            .on_click(Msg::GoConnect),
+                    ),
+                ]),
                 logout_action(m),
             ]),
     );
@@ -823,6 +834,244 @@ fn details_view(m: &Model) -> Element<Msg> {
     col().w_full().max_w(PAGE_MAX_W).gap(SP3).children(children)
 }
 
+/// Desktop consumer mode (phase 1): quota transfer, one-time credential
+/// management, connection snippet export and daily usage. Phase 1 never
+/// touches OS proxy settings or installs a TUN adapter.
+fn connect_view(m: &Model) -> Element<Msg> {
+    let blocked = m.busy.is_some();
+    let conn = m.connection.as_ref();
+    let usage = m.usage.as_ref();
+    let local = m.consumer_state.as_ref();
+    let configured = conn.is_some_and(|c| c.configured && c.consumption_enabled);
+
+    let mut children: Vec<Element<Msg>> = vec![
+        page_title("连接模式").autofocus(),
+        secondary_text(
+            "把贡献积分划转为消费额度，签发本机凭证后即可使用。密码只保存在本机 0600 配置文件，不会修改系统代理或读取浏览记录。",
+        ),
+    ];
+
+    if let Some(version) = &m.consumer_terms_required {
+        children.push(state_panel(
+            PanelTone::Accent,
+            icons::info::<Msg>(),
+            "平台条款已更新",
+            "请阅读并确认最新条款后，再继续使用连接模式。",
+            Some(Element::<Msg>::from(
+                icon_action(icons::check::<Msg>(), "我已阅读并同意")
+                    .variant(ButtonVariant::Primary)
+                    .loading(m.busy == Some(Busy::Consumer))
+                    .disabled(blocked)
+                    .on_click(Msg::ConsumerAcceptTerms),
+            )),
+        ));
+        let version_line = format!("待确认版本：{version}");
+        children.push(secondary_text(&version_line));
+    }
+    if let Some(err) = &m.consumer_error {
+        children.push(error_banner(err));
+    }
+    if let Some(notice) = &m.consumer_notice {
+        children.push(success_banner(notice));
+    }
+
+    let endpoint = conn
+        .map(|c| c.endpoint.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<YOUR_ENDPOINT>");
+    let status = if !configured {
+        "暂未开放消费"
+    } else if local.is_some_and(|s| s.has_secret()) {
+        "已就绪"
+    } else {
+        "等待签发凭证"
+    };
+    let credential_label = local
+        .filter(|s| s.has_secret())
+        .map(|s| shorten_id(&s.proxy_user));
+    children.push(section(
+        "连接状态",
+        vec![
+            detail_row("状态", DetailValue::Text(status.to_owned())),
+            detail_row(
+                "入口",
+                DetailValue::Text(if configured {
+                    format!("{endpoint}:{}", conn.map_or(443, |c| c.port))
+                } else {
+                    "—".into()
+                }),
+            ),
+            detail_row(
+                "本机代理用户名",
+                DetailValue::Text(credential_label.unwrap_or_else(|| "尚未保存".into())),
+            ),
+        ],
+    ));
+
+    let available = m.wallet_loaded.then_some(m.wallet.available);
+    let consumer_available = conn
+        .and_then(|c| c.credentials.first())
+        .map(|c| format!("{} 分", c.available_points));
+    children.push(section(
+        "积分划转",
+        vec![
+            detail_row(
+                "贡献账户可用",
+                DetailValue::Text(available.map_or_else(|| "—".into(), |v| format!("{v} 分"))),
+            ),
+            detail_row(
+                "消费凭证可用",
+                DetailValue::Text(consumer_available.unwrap_or_else(|| "—".into())),
+            ),
+            row().w_full().gap(SP2).items_center().children([
+                Element::<Msg>::from(
+                    text_input(m.transfer_amount.clone())
+                        .placeholder("划转积分（正整数）")
+                        .on_submit(Msg::ConsumerTransfer)
+                        .on_input(Msg::ConsumerTransferAmount),
+                )
+                .grow(),
+                Element::<Msg>::from(
+                    icon_action(icons::arrow_right::<Msg>(), "划转额度")
+                        .variant(ButtonVariant::Secondary)
+                        .disabled(blocked || !configured)
+                        .on_click(Msg::ConsumerTransfer),
+                ),
+            ]),
+        ],
+    ));
+
+    let active_hash = local
+        .filter(|s| !s.credential_hash.is_empty())
+        .map(|s| s.credential_hash.clone())
+        .or_else(|| {
+            conn.and_then(|c| {
+                c.credentials
+                    .first()
+                    .map(|cred| cred.credential_hash.clone())
+            })
+        });
+    let mut cred_rows: Vec<Element<Msg>> = vec![secondary_text(
+        "代理密码只在签发或轮换时一次性写入本机 0600 配置；如需在 Clash/Mihomo 中使用，请点「复制连接配置」。",
+    )];
+    if let Some(c) = conn {
+        for cred in &c.credentials {
+            cred_rows.push(detail_row(
+                &cred.label,
+                DetailValue::Text(format!(
+                    "{} 分 · {}",
+                    cred.available_points,
+                    if cred.can_dial { "可用" } else { "已停用" }
+                )),
+            ));
+        }
+    }
+    cred_rows.push(
+        row().gap(SP2).children([
+            Element::<Msg>::from(
+                icon_action(icons::check::<Msg>(), "签发凭证")
+                    .variant(ButtonVariant::Primary)
+                    .disabled(blocked || !configured)
+                    .on_click(Msg::ConsumerIssueCredential),
+            ),
+            active_hash.as_ref().map_or_else(
+                || div(),
+                |hash| {
+                    Element::<Msg>::from(
+                        icon_action(icons::refresh_cw::<Msg>(), "轮换密码")
+                            .variant(ButtonVariant::Secondary)
+                            .disabled(blocked || !configured)
+                            .on_click(Msg::ConsumerRotateCredential(hash.clone())),
+                    )
+                },
+            ),
+            active_hash.as_ref().map_or_else(
+                || div(),
+                |hash| {
+                    Element::<Msg>::from(
+                        icon_action(icons::x::<Msg>(), "吊销凭证")
+                            .variant(ButtonVariant::Ghost)
+                            .disabled(blocked)
+                            .on_click(Msg::ConsumerRevokeCredential(hash.clone())),
+                    )
+                },
+            ),
+        ]),
+    );
+    children.push(section("消费凭证", cred_rows));
+
+    let can_copy = local.is_some_and(|s| s.has_secret());
+    children.push(
+        row().w_full().gap(SP2).items_center().children([
+            Element::<Msg>::from(
+                icon_action(icons::copy::<Msg>(), "复制连接配置")
+                    .variant(ButtonVariant::Primary)
+                    .disabled(blocked || !can_copy)
+                    .on_click(Msg::ConsumerCopyClash),
+            ),
+            Element::<Msg>::from(hyperlink("打开网页门户").on_click(Msg::OpenPortal)),
+            icons::tint(icons::external_link::<Msg>(), |t| t.accent_text),
+        ]),
+    );
+    if m.clash_copied {
+        children.push(secondary_text(
+            "已复制 Clash/Mihomo 配置片段，请只粘贴到信任的客户端。",
+        ));
+    }
+
+    let mut usage_rows: Vec<Element<Msg>> = vec![];
+    if let Some(u) = usage {
+        usage_rows.push(detail_row(
+            "近 7 天消费",
+            DetailValue::Text(format!(
+                "{} 分 · {:.1} MiB",
+                u.total_points,
+                u.total_billable_bytes as f64 / 1_048_576.0
+            )),
+        ));
+        for day in u.daily.iter().rev().take(5) {
+            usage_rows.push(detail_row(
+                &day.date,
+                DetailValue::Text(format!(
+                    "{} 分 · {:.1} MiB · {} 次",
+                    day.points,
+                    day.billable_bytes as f64 / 1_048_576.0,
+                    day.sessions
+                )),
+            ));
+        }
+    } else {
+        usage_rows.push(secondary_text("正在读取用量…"));
+    }
+    children.push(section("用量明细", usage_rows));
+
+    children.push(
+        row().gap(SP3).children([
+            Element::<Msg>::from(
+                icon_action(icons::arrow_left::<Msg>(), "返回贡献")
+                    .variant(ButtonVariant::Secondary)
+                    .disabled(blocked)
+                    .on_click(Msg::GoMain),
+            ),
+            logout_action(m),
+        ]),
+    );
+    if !m.confirm_opt_out {
+        if let Some(err) = &m.action_error {
+            children.push(error_banner(err));
+        }
+    }
+    col().w_full().max_w(PAGE_MAX_W).gap(SP3).children(children)
+}
+
+fn shorten_id(id: &str) -> String {
+    if id.len() > 16 {
+        format!("{}…{}", &id[..12], &id[id.len() - 4..])
+    } else {
+        id.to_owned()
+    }
+}
+
 /// Cross-device pairing panel: one short, single-use code replaces any
 /// password/OTP flow. The plaintext only lives in memory until dismissed.
 fn pairing_rows(m: &Model) -> Vec<Element<Msg>> {
@@ -1007,6 +1256,7 @@ fn opt_out_modal(m: &Model) -> Option<Element<Msg>> {
         dash_bullet("停止这台设备帮其他用户转发流量；"),
         dash_bullet("撤销这台设备在本平台的贡献授权；"),
         dash_bullet("清除本机保存的授权配置和只读钱包令牌。"),
+        dash_bullet("清除本机保存的消费凭证密码并还原消费模式状态。"),
         secondary_text("已获得和冻结中的积分不会被扣除，仍保留在你的账户里。"),
     ];
     if let Some(err) = &m.action_error {

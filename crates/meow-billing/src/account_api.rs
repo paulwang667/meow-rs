@@ -23,9 +23,10 @@ use crate::account::{
     generate_access_token, generate_account_id, generate_consumer_credential_hash,
     generate_pairing_code, generate_proxy_pass, generate_refresh_token, hash_contact, mask_contact,
     validate_consumer_credential_hash, validate_contact, AccountScope, AppealTicket,
-    ConsumerCredential, Contact, PairingCode, RefreshSession, ACCESS_TOKEN_PREFIX,
-    ACCESS_TOKEN_TTL_MS, CURRENT_PRIVACY_VERSION, DEVICE_TOKEN_PREFIX, MAX_ACTIVE_PAIRING_CODES,
-    PAIRING_CODE_PREFIX, PAIRING_CODE_TTL_MS, REFRESH_TOKEN_PREFIX, REFRESH_TOKEN_TTL_MS,
+    ConsumerCredential, Contact, DeviceSession, PairingCode, RefreshSession, SessionKind,
+    ACCESS_TOKEN_PREFIX, ACCESS_TOKEN_TTL_MS, CURRENT_PRIVACY_VERSION, DEVICE_SESSION_SCOPES,
+    DEVICE_TERMS_ONLY_SCOPES, DEVICE_TOKEN_PREFIX, MAX_ACTIVE_PAIRING_CODES, PAIRING_CODE_PREFIX,
+    PAIRING_CODE_TTL_MS, REFRESH_TOKEN_PREFIX, REFRESH_TOKEN_TTL_MS,
 };
 use crate::account_experience::{
     account_accepts_effective_terms, effective_terms_version, push_notification, NotificationPrefs,
@@ -77,6 +78,7 @@ pub fn account_router(state: BillingApiState) -> Router {
         )
         .route("/api/v1/account/pair", post(post_pair))
         .route("/api/v1/account/pairing-codes", post(post_pairing_code))
+        .route("/api/v1/account/device-session", post(post_device_session))
         .route("/api/v1/account/refresh", post(post_refresh))
         .route("/api/v1/account/logout", post(post_logout))
         .route("/api/v1/account/me", get(get_me))
@@ -211,6 +213,17 @@ fn require_account(
     state: &BillingApiState,
     require_terms: bool,
 ) -> Result<AccountScope, ApiError> {
+    require_account_scope(headers, state, require_terms, None)
+}
+
+/// `required_scope == None` requires a full-scope browser session; otherwise
+/// a device-derived `acc-` session is accepted only if it carries that scope.
+fn require_account_scope(
+    headers: &HeaderMap,
+    state: &BillingApiState,
+    require_terms: bool,
+    required_scope: Option<&str>,
+) -> Result<AccountScope, ApiError> {
     let raw = bearer_token(headers).ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
     if !raw.starts_with(ACCESS_TOKEN_PREFIX) {
         return Err(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"));
@@ -220,6 +233,13 @@ fn require_account(
         .snapshot()
         .resolve_access(&hash_invite_code(raw), now_ms())
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    let permitted = match required_scope {
+        Some(required) => scope.allows(required),
+        None => scope.session_kind == SessionKind::Pairing,
+    };
+    if !permitted {
+        return Err(ApiError(StatusCode::FORBIDDEN, "insufficient_scope"));
+    }
     if require_terms {
         let snap = state.accounts.snapshot();
         if !account_accepts_effective_terms(&snap, &scope.account_id, now_ms()) {
@@ -264,6 +284,9 @@ fn pairing_issuer(headers: &HeaderMap, state: &BillingApiState) -> Option<Pairin
             .accounts
             .snapshot()
             .resolve_access(&digest, ts)
+            // A scope-restricted device-derived `acc-` must never be able to
+            // mint a `pair-` code that escalates to a full browser session.
+            .filter(|scope| scope.session_kind == SessionKind::Pairing)
             .map(|scope| PairingIssuer {
                 account_id: Some(scope.account_id),
                 owner_id: scope.owner_id,
@@ -317,6 +340,19 @@ async fn post_pairing_code(
     headers: HeaderMap,
     Json(body): Json<PairingCodeRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    // Give scope-restricted desktop tokens an explicit denial instead of a
+    // generic 401 so the GUI knows to direct the user to `/portal`.
+    if let Some(raw) = bearer_token(&headers) {
+        if raw.starts_with(ACCESS_TOKEN_PREFIX)
+            && state
+                .accounts
+                .snapshot()
+                .resolve_access(&hash_invite_code(raw), now_ms())
+                .is_some_and(|scope| scope.session_kind == SessionKind::DeviceExchange)
+        {
+            return Err(ApiError(StatusCode::FORBIDDEN, "insufficient_scope"));
+        }
+    }
     let issuer = pairing_issuer(&headers, &state)
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
     let ts = now_ms();
@@ -380,6 +416,102 @@ async fn post_pairing_code(
         "expires_ts_ms": expires_ts_ms,
         "account_id": account_id,
     })))
+}
+
+/// `POST /api/v1/account/device-session` — desktop consumer mode (spec
+/// `docs/specs/desktop-consumer-mode-design.md`). A `dev-` device credential
+/// exchanges itself for a short-lived, scope-restricted `acc-` token with no
+/// refresh token and no cookie. Stored in `device_sessions`, separate from
+/// browser `sessions`, and invalidated immediately when the device is revoked.
+#[derive(Serialize)]
+struct DeviceSessionResponse<'a> {
+    access_token: String,
+    token_type: &'static str,
+    expires_in_ms: u64,
+    session_id: String,
+    account_id: String,
+    device_id: String,
+    edge_id: Option<String>,
+    must_accept_terms: bool,
+    terms_version: String,
+    scope: &'a [&'a str],
+}
+
+async fn post_device_session(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+) -> Result<Json<DeviceSessionResponse<'static>>, ApiError> {
+    let raw = bearer_token(&headers).ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    if !raw.starts_with(DEVICE_TOKEN_PREFIX) {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    if !state.consumption_enabled {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "consumption_disabled",
+        ));
+    }
+    let ts = now_ms();
+    let device = state
+        .accounts
+        .snapshot()
+        .resolve_device(&hash_invite_code(raw))
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    let snap = state.accounts.snapshot();
+    let terms_version = effective_terms_version(&snap, ts);
+    let must_accept_terms = !account_accepts_effective_terms(&snap, &device.account_id, ts);
+    drop(snap);
+
+    let access_token = generate_access_token();
+    let session_id = generate_account_id();
+    let expires_ts_ms = ts.saturating_add(ACCESS_TOKEN_TTL_MS);
+    state
+        .accounts
+        .update(&mut |snapshot| {
+            // At most one active device-derived session per device.
+            snapshot.revoke_device_sessions(&device.device_id, ts);
+            snapshot.device_sessions.push(DeviceSession {
+                session_id: session_id.clone(),
+                account_id: device.account_id.clone(),
+                device_id: device.device_id.clone(),
+                edge_id: device.edge_id.clone(),
+                access_token_hash: hash_invite_code(&access_token),
+                created_ts_ms: ts,
+                expires_ts_ms,
+                revoked_ts_ms: None,
+                terms_only: must_accept_terms,
+            });
+            Ok(())
+        })
+        .map_err(|_| ApiError(StatusCode::CONFLICT, "device_session_conflict"))?;
+    audit(
+        &state,
+        &format!("account:{}", device.account_id),
+        "billing.account.device_session.issue",
+        &device.device_id,
+        "ok",
+        Some(json!({
+            "account_id": device.account_id,
+            "device_id": device.device_id,
+            "session_id": session_id,
+        })),
+    );
+    Ok(Json(DeviceSessionResponse {
+        access_token,
+        token_type: "Bearer",
+        expires_in_ms: ACCESS_TOKEN_TTL_MS,
+        session_id,
+        account_id: device.account_id,
+        device_id: device.device_id,
+        edge_id: device.edge_id,
+        must_accept_terms,
+        terms_version,
+        scope: if must_accept_terms {
+            DEVICE_TERMS_ONLY_SCOPES
+        } else {
+            DEVICE_SESSION_SCOPES
+        },
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -590,7 +722,7 @@ async fn get_me(
     State(state): State<BillingApiState>,
     headers: HeaderMap,
 ) -> Result<Json<MeView>, ApiError> {
-    let scope = require_account(&headers, &state, false)?;
+    let scope = require_account_scope(&headers, &state, false, Some("account:me:read"))?;
     let snap = state.accounts.snapshot();
     let account = snap
         .find_account(&scope.account_id)
@@ -694,7 +826,7 @@ async fn get_wallet(
     headers: HeaderMap,
     Query(q): Query<WalletQuery>,
 ) -> Result<Json<UnifiedWalletView>, ApiError> {
-    let scope = require_account(&headers, &state, true)?;
+    let scope = require_account_scope(&headers, &state, true, Some("account:me:read"))?;
     let snap = state.accounts.snapshot();
     let account = snap
         .find_account(&scope.account_id)
@@ -854,7 +986,7 @@ async fn post_transfer(
     headers: HeaderMap,
     Json(body): Json<TransferRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = require_account(&headers, &state, true)?;
+    let scope = require_account_scope(&headers, &state, true, Some("transfers:write"))?;
     if !state.consumption_enabled {
         return Err(ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -976,7 +1108,7 @@ async fn get_credentials(
     State(state): State<BillingApiState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = require_account(&headers, &state, true)?;
+    let scope = require_account_scope(&headers, &state, true, Some("credentials:read"))?;
     let links = state.risk.list();
     let credentials: Vec<ConsumerCredentialView> = state
         .accounts
@@ -1020,7 +1152,7 @@ async fn post_credential(
     headers: HeaderMap,
     Json(body): Json<CredentialRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = require_account(&headers, &state, true)?;
+    let scope = require_account_scope(&headers, &state, true, Some("credentials:write"))?;
     let label = match body.label.as_deref().map(str::trim) {
         Some(label) if !label.is_empty() => {
             if label.len() > 64 || label.chars().any(char::is_control) {
@@ -1175,7 +1307,7 @@ async fn post_rotate_credential(
     headers: HeaderMap,
     Path(credential_hash): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = require_account(&headers, &state, true)?;
+    let scope = require_account_scope(&headers, &state, true, Some("credentials:write"))?;
     validate_consumer_credential_hash(credential_hash.trim())
         .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid_credential_hash"))?;
     let pass = generate_proxy_pass();
@@ -1228,7 +1360,7 @@ async fn delete_credential(
     headers: HeaderMap,
     Path(credential_hash): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = require_account(&headers, &state, true)?;
+    let scope = require_account_scope(&headers, &state, true, Some("credentials:write"))?;
     validate_consumer_credential_hash(credential_hash.trim())
         .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid_credential_hash"))?;
     let ts = now_ms();
@@ -1337,7 +1469,7 @@ async fn post_accept_terms(
     headers: HeaderMap,
     Json(body): Json<AcceptTermsRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = require_account(&headers, &state, false)?;
+    let scope = require_account_scope(&headers, &state, false, Some("terms:accept"))?;
     let ts = now_ms();
     let effective = effective_terms_version(&state.accounts.snapshot(), ts);
     if body.terms_version != effective {
@@ -1527,6 +1659,7 @@ async fn delete_device(
                 return Err("device already revoked".into());
             }
             device.revoked_ts_ms = Some(ts);
+            snapshot.revoke_device_sessions(&device_id, ts);
             Ok(())
         })
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "device_not_found"))?;
@@ -1722,6 +1855,7 @@ async fn post_close(
                     device.revoked_ts_ms = Some(ts);
                 }
             }
+            snapshot.revoke_all_device_sessions(&scope.account_id, ts);
             snapshot
                 .pairing_codes
                 .retain(|c| c.account_id != scope.account_id);
@@ -1776,7 +1910,7 @@ async fn get_connection(
     headers: HeaderMap,
     Query(query): Query<CredentialQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = require_account(&headers, &state, false)?;
+    let scope = require_account_scope(&headers, &state, false, Some("connection:read"))?;
     let snap = state.accounts.snapshot();
     let endpoint = state.experience.portal_endpoint.clone();
     let configured = endpoint.is_some();
@@ -1832,7 +1966,7 @@ async fn get_usage(
     headers: HeaderMap,
     Query(query): Query<UsageQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = require_account(&headers, &state, false)?;
+    let scope = require_account_scope(&headers, &state, false, Some("usage:read"))?;
     let days = query.days.unwrap_or(7).clamp(1, 90);
     let now = now_ms();
     let from = now.saturating_sub(days.saturating_mul(86_400_000));
@@ -1906,7 +2040,7 @@ async fn get_notifications(
     headers: HeaderMap,
     Query(query): Query<ListLimitQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = require_account(&headers, &state, false)?;
+    let scope = require_account_scope(&headers, &state, false, Some("notifications:read"))?;
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let mut items: Vec<Value> = state
         .accounts
@@ -1950,7 +2084,7 @@ async fn post_read_notification(
     headers: HeaderMap,
     Path(notification_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = require_account(&headers, &state, false)?;
+    let scope = require_account_scope(&headers, &state, false, Some("notifications:read"))?;
     let ts = now_ms();
     let mut found = false;
     state
@@ -1978,7 +2112,7 @@ async fn post_read_all_notifications(
     State(state): State<BillingApiState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = require_account(&headers, &state, false)?;
+    let scope = require_account_scope(&headers, &state, false, Some("notifications:read"))?;
     let ts = now_ms();
     let mut updated = 0usize;
     state
@@ -2092,7 +2226,7 @@ async fn get_statements(
     headers: HeaderMap,
     Query(query): Query<StatementQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = require_account(&headers, &state, false)?;
+    let scope = require_account_scope(&headers, &state, false, Some("statements:read"))?;
     let days = query.days.unwrap_or(30).clamp(1, 90);
     let now = now_ms();
     let today = utc_day(now);
@@ -2270,7 +2404,7 @@ async fn get_announcements(
     State(state): State<BillingApiState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = require_account(&headers, &state, false)?;
+    let scope = require_account_scope(&headers, &state, false, Some("announcements:read"))?;
     let snap = state.accounts.snapshot();
     let now = now_ms();
     let terms_version = effective_terms_version(&snap, now);

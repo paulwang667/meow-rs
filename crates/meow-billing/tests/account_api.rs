@@ -2845,3 +2845,387 @@ async fn self_service_invite_quota_and_anti_abuse() {
     assert_eq!(f.accounts.snapshot().self_invite_issuances.len(), 2);
     consumer_auth::set_consumer_auth(None);
 }
+
+// --- Desktop consumer mode (docs/specs/desktop-consumer-mode-design.md) ---
+
+async fn exchange_device_session(f: &Fixture, dev: &str) -> Value {
+    let (status, body, set_cookie) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/device-session",
+        Some(dev),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "device-session failed: {body}");
+    assert_eq!(
+        set_cookie, "",
+        "device session must not set a refresh cookie"
+    );
+    assert!(body["access_token"].as_str().unwrap().starts_with("acc-"));
+    body
+}
+
+#[tokio::test]
+async fn device_session_exchange_is_scoped_and_auditable() {
+    let f = fixture();
+    let joined = join_fresh(&f, EDGE1, "owner-dev-1").await;
+    let dev = joined["device_token"].as_str().unwrap().to_owned();
+
+    // Only `dev-` can exchange; operator / acc- / wlt- tokens are rejected.
+    for token in ["admin-token", "wlt-legacy"] {
+        let (status, _, _) = call(
+            &f.router,
+            "POST",
+            "/api/v1/account/device-session",
+            Some(token),
+            None,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "accepted {token}");
+    }
+
+    let ds = exchange_device_session(&f, &dev).await;
+    let acc = ds["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(ds["expires_in_ms"], 900_000);
+    assert_eq!(ds["account_id"], joined["account_id"]);
+    assert!(!ds["device_id"].as_str().unwrap().is_empty());
+    assert!(ds["scope"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "connection:read"));
+    assert!(!ds["scope"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "sessions:write"));
+
+    // Allowed read endpoints.
+    for path in [
+        "/api/v1/account/me",
+        "/api/v1/account/connection",
+        "/api/v1/account/usage?days=7",
+        "/api/v1/account/notifications",
+        "/api/v1/account/statements?days=7",
+        "/api/v1/account/announcements",
+        "/api/v1/account/credentials",
+        "/api/v1/billing/wallet/summary",
+    ] {
+        let (status, _, _) = call(&f.router, "GET", path, Some(&acc), None, None).await;
+        assert_eq!(status, StatusCode::OK, "allowed scope failed on {path}");
+    }
+
+    // Denied by default: account management, pairing-code escalation, wallet revoke.
+    let device_id = ds["device_id"].as_str().unwrap();
+    let delete_device_path = format!("/api/v1/account/devices/{device_id}");
+    let denied: Vec<(&str, &str, Option<Value>)> = vec![
+        ("GET", "/api/v1/account/sessions", None),
+        ("GET", "/api/v1/account/devices", None),
+        ("DELETE", &delete_device_path, None),
+        ("GET", "/api/v1/account/contacts", None),
+        ("POST", "/api/v1/account/pairing-codes", Some(json!({}))),
+        ("POST", "/api/v1/account/invites", Some(json!({}))),
+        ("POST", "/api/v1/account/close", Some(json!({}))),
+        (
+            "POST",
+            "/api/v1/billing/wallet/revoke",
+            Some(json!({ "edge_id": EDGE1 })),
+        ),
+    ];
+    for (method, path, body) in denied {
+        let (status, resp, _) = call(&f.router, method, path, Some(&acc), None, body).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "device session must be denied on {method} {path}: {resp}"
+        );
+        assert_eq!(resp["error"], "insufficient_scope");
+    }
+
+    // Browser sessions remain independent: only the pair-created session appears.
+    let code = mint_pair_code(&f, &dev).await;
+    let (browser_acc, _) = pair(&f, &code).await;
+    let (status, sessions, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/sessions",
+        Some(&browser_acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
+
+    // Re-exchange rotates the device session: the old access token dies at once.
+    let ds2 = exchange_device_session(&f, &dev).await;
+    assert_ne!(ds2["access_token"], acc);
+    let (status, _, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/connection",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let audit_dump = format!("{:?}", *f.audit.0.lock().unwrap());
+    assert!(audit_dump.contains("billing.account.device_session.issue"));
+    assert!(!audit_dump.contains(ds2["access_token"].as_str().unwrap()));
+    assert!(!audit_dump.contains(&dev));
+}
+
+#[tokio::test]
+async fn device_session_consumption_flow_credentials_transfer_usage_and_secret_hygiene() {
+    let f = fixture_with_experience(|e| {
+        e.portal_endpoint = Some("proxy.miaonode.example".into());
+        e.portal_port = 443;
+    });
+    let joined = join_fresh(&f, EDGE1, "owner-dev-2").await;
+    let dev = joined["device_token"].as_str().unwrap().to_owned();
+    let acc = exchange_device_session(&f, &dev).await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (status, cred, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&acc),
+        None,
+        Some(json!({ "label": "desktop" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "issue failed: {cred}");
+    let hash = cred["credential_hash"].as_str().unwrap().to_owned();
+    let pass = cred["proxy_pass"].as_str().unwrap().to_owned();
+    assert!(pass.starts_with("ps_"));
+
+    let (status, conn, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/connection",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(conn["endpoint"], "proxy.miaonode.example");
+    assert!(conn["clash_template"]
+        .as_str()
+        .unwrap()
+        .contains("<proxy_pass>"));
+    assert!(!format!("{conn}").contains(&pass));
+
+    f.ledger
+        .adjust("provider:owner-dev-2", 20_000, "test grant", 1)
+        .unwrap();
+    let (status, transfer, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/transfers",
+        Some(&acc),
+        None,
+        Some(json!({
+            "credential_hash": hash,
+            "amount": 5_000,
+            "idempotency_key": "gui:desktop:1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "transfer failed: {transfer}");
+
+    let (status, rotated, _) = call(
+        &f.router,
+        "POST",
+        &format!("/api/v1/account/credentials/{hash}/rotate"),
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "rotate failed: {rotated}");
+    let new_pass = rotated["proxy_pass"].as_str().unwrap().to_owned();
+    assert_ne!(new_pass, pass);
+    assert!(new_pass.starts_with("ps_"));
+
+    let (status, notifications, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/notifications",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(format!("{notifications}").contains("credential_rotated"));
+
+    let (status, usage, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/usage?days=7",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "usage failed: {usage}");
+
+    let audit_dump = format!("{:?}", *f.audit.0.lock().unwrap());
+    assert!(!audit_dump.contains(&pass));
+    assert!(!audit_dump.contains(&new_pass));
+    consumer_auth::set_consumer_auth(None);
+}
+
+#[tokio::test]
+async fn device_session_expires_on_terms_upgrade_and_device_or_wallet_revoke() {
+    let f = fixture();
+    let joined = join_fresh(&f, EDGE1, "owner-dev-3").await;
+    let dev = joined["device_token"].as_str().unwrap().to_owned();
+
+    // Terms upgrade: device-session mints a terms-only token; after explicit
+    // accept it returns the full restricted scope.
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/announcements",
+        Some("admin-token"),
+        None,
+        Some(json!({
+            "version": "platform-v2",
+            "kind": "terms",
+            "title": "平台条款更新",
+            "summary": "补充消费模式说明",
+            "notice_period_ms": 60_000,
+            "requires_reaccept": true,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/announcements/platform-v2/activate",
+        Some("admin-token"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Instead of a 403 dead-end, the device gets a terms-only `acc-` so the
+    // GUI can accept the upgraded terms without a browser pairing code.
+    let gated = exchange_device_session(&f, &dev).await;
+    assert_eq!(gated["must_accept_terms"], true);
+    assert_eq!(gated["terms_version"], "platform-v2");
+    assert_eq!(gated["scope"], json!(["terms:accept"]));
+    let gated_acc = gated["access_token"].as_str().unwrap();
+    let (status, body, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/connection",
+        Some(gated_acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "insufficient_scope");
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/terms/accept",
+        Some(gated_acc),
+        None,
+        Some(json!({ "terms_version": "platform-v2" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "terms accept failed: {body}");
+    let acc = exchange_device_session(&f, &dev).await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Browser-side device revocation immediately invalidates derived acc-.
+    let code = mint_pair_code(&f, &dev).await;
+    let (browser_acc, _) = pair(&f, &code).await;
+    let device_id = f.accounts.snapshot().devices[0].device_id.clone();
+    let (status, _, _) = call(
+        &f.router,
+        "DELETE",
+        &format!("/api/v1/account/devices/{device_id}"),
+        Some(&browser_acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/connection",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // GUI opt-out (wallet/revoke with dev-) also revokes the device and sessions.
+    // A newly joined account under upgraded terms must first reaccept them.
+    let joined2 = join_fresh(&f, EDGE2, "owner-dev-4").await;
+    let dev2 = joined2["device_token"].as_str().unwrap().to_owned();
+    let code2 = mint_pair_code(&f, &dev2).await;
+    let (browser_acc2, _) = pair(&f, &code2).await;
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/terms/accept",
+        Some(&browser_acc2),
+        None,
+        Some(json!({ "terms_version": "platform-v2" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let acc2 = exchange_device_session(&f, &dev2).await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/wallet/revoke",
+        Some(&dev2),
+        None,
+        Some(json!({ "edge_id": EDGE2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/connection",
+        Some(&acc2),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/device-session",
+        Some(&dev2),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}

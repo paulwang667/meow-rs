@@ -13,6 +13,8 @@ pub enum Screen {
     Main,
     /// Wallet & node detail view.
     Details,
+    /// Desktop consumer mode: connection setup, quota transfer and usage.
+    Connect,
 }
 
 impl Screen {
@@ -25,6 +27,7 @@ impl Screen {
             Self::Consent => "screen-consent",
             Self::Main => "screen-main",
             Self::Details => "screen-details",
+            Self::Connect => "screen-connect",
         }
     }
 }
@@ -110,4 +113,146 @@ pub struct WalletInfo {
     pub hold: i64,
     pub pending: i64,
     pub available: i64,
+}
+
+/// Short-lived, scope-restricted `acc-` session derived from `dev-` via
+/// `POST /api/v1/account/device-session`. Lives in memory only; never written
+/// to disk or logs.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceSessionView {
+    pub access_token: String,
+    pub expires_in_ms: u64,
+    pub session_id: String,
+    pub account_id: String,
+    pub device_id: String,
+    pub must_accept_terms: bool,
+    pub terms_version: String,
+    pub scope: Vec<String>,
+}
+
+/// Local 0600 state for the desktop consumer mode
+/// (`~/.meow/consumer-state.json`). `proxy_pass` is the only plaintext secret
+/// stored here; `Debug` deliberately redacts it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConsumerState {
+    pub version: u32,
+    pub account_id: String,
+    pub credential_hash: String,
+    pub proxy_user: String,
+    pub proxy_pass: String,
+    pub endpoint: String,
+    pub port: u16,
+    pub issued_ts_ms: u64,
+    pub system_proxy_enabled: bool,
+}
+
+impl Default for ConsumerState {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            account_id: String::new(),
+            credential_hash: String::new(),
+            proxy_user: String::new(),
+            proxy_pass: String::new(),
+            endpoint: String::new(),
+            port: 443,
+            issued_ts_ms: 0,
+            system_proxy_enabled: false,
+        }
+    }
+}
+
+impl std::fmt::Debug for ConsumerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsumerState")
+            .field("version", &self.version)
+            .field("account_id", &self.account_id)
+            .field("credential_hash", &self.credential_hash)
+            .field("proxy_user", &self.proxy_user)
+            .field("proxy_pass", &"<redacted>")
+            .field("endpoint", &self.endpoint)
+            .field("port", &self.port)
+            .field("issued_ts_ms", &self.issued_ts_ms)
+            .field("system_proxy_enabled", &self.system_proxy_enabled)
+            .finish()
+    }
+}
+
+impl ConsumerState {
+    pub fn has_secret(&self) -> bool {
+        self.version == 1 && !self.proxy_pass.is_empty() && !self.proxy_user.is_empty()
+    }
+}
+
+/// One-time credential issue/rotate result. `Debug` redacts the plaintext
+/// password so it can never reach a diagnostic log.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IssuedCredential {
+    pub credential_hash: String,
+    pub label: String,
+    pub source: String,
+    pub subject_id: String,
+    pub proxy_user: Option<String>,
+    pub proxy_pass: Option<String>,
+}
+
+impl std::fmt::Debug for IssuedCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedCredential")
+            .field("credential_hash", &self.credential_hash)
+            .field("label", &self.label)
+            .field("source", &self.source)
+            .field("subject_id", &self.subject_id)
+            .field("proxy_user", &self.proxy_user)
+            .field(
+                "proxy_pass",
+                &self.proxy_pass.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CredentialView {
+    pub credential_hash: String,
+    pub proxy_user: String,
+    pub label: String,
+    pub can_dial: bool,
+    pub available_points: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectionView {
+    pub endpoint: String,
+    pub port: u16,
+    pub configured: bool,
+    pub consumption_enabled: bool,
+    pub clash_template: String,
+    pub credentials: Vec<CredentialView>,
+    pub notice: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageDay {
+    pub date: String,
+    pub points: i64,
+    pub billable_bytes: u64,
+    pub sessions: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageView {
+    pub days: u32,
+    pub from_date: String,
+    pub to_date: String,
+    pub total_points: i64,
+    pub total_billable_bytes: u64,
+    pub daily: Vec<UsageDay>,
 }

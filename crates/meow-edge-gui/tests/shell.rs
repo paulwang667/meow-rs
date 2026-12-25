@@ -7,7 +7,10 @@ use std::time::Duration;
 use fenestra::prelude::*;
 use fenestra::shell::Harness;
 use meow_edge_gui::bridge::Bridge;
-use meow_edge_gui::types::{JoinTerms, LocalConfig, Screen, WalletInfo};
+use meow_edge_gui::types::{
+    ConnectionView, ConsumerState, CredentialView, DeviceSessionView, IssuedCredential, JoinTerms,
+    LocalConfig, Screen, UsageDay, UsageView, WalletInfo,
+};
 use meow_edge_gui::ui::{Busy, Model, Msg};
 use meow_edge_gui::{brand, design};
 
@@ -30,6 +33,15 @@ struct FakeBridge {
     pairing_calls: AtomicUsize,
     pairing_error: Mutex<Option<String>>,
     clipboard_writes: Mutex<Vec<String>>,
+    consumer_state: Mutex<Option<ConsumerState>>,
+    consumer_session_error: Mutex<Option<String>>,
+    consumer_credentials: Mutex<Vec<CredentialView>>,
+    consumer_issued: Mutex<Option<IssuedCredential>>,
+    consumer_rotated: Mutex<Option<IssuedCredential>>,
+    consumer_transfers: Mutex<Vec<(String, i64, String)>>,
+    consumer_revokes: Mutex<Vec<String>>,
+    accept_terms_calls: AtomicUsize,
+    platform_terms_version: Mutex<String>,
 }
 
 impl Default for FakeBridge {
@@ -50,6 +62,15 @@ impl Default for FakeBridge {
             pairing_calls: AtomicUsize::new(0),
             pairing_error: Mutex::new(None),
             clipboard_writes: Mutex::new(Vec::new()),
+            consumer_state: Mutex::new(None),
+            consumer_session_error: Mutex::new(None),
+            consumer_credentials: Mutex::new(Vec::new()),
+            consumer_issued: Mutex::new(None),
+            consumer_rotated: Mutex::new(None),
+            consumer_transfers: Mutex::new(Vec::new()),
+            consumer_revokes: Mutex::new(Vec::new()),
+            accept_terms_calls: AtomicUsize::new(0),
+            platform_terms_version: Mutex::new("platform-v1".into()),
         }
     }
 }
@@ -197,6 +218,180 @@ impl Bridge for FakeBridge {
 
     fn write_clipboard(&self, text: &str) -> Result<(), String> {
         self.clipboard_writes.lock().unwrap().push(text.to_owned());
+        Ok(())
+    }
+
+    fn fetch_platform_terms(&self, _: &LocalConfig) -> Result<JoinTerms, String> {
+        Ok(JoinTerms {
+            agreement_version: "residential-edge-v1".into(),
+            terms_version: self.platform_terms_version.lock().unwrap().clone(),
+        })
+    }
+
+    fn exchange_device_session(&self, _: &LocalConfig) -> Result<DeviceSessionView, String> {
+        if let Some(err) = self.consumer_session_error.lock().unwrap().clone() {
+            if err.contains("条款") {
+                return Ok(DeviceSessionView {
+                    access_token: "acc-terms-only".into(),
+                    expires_in_ms: 900_000,
+                    session_id: "acct_test".into(),
+                    account_id: "acct_test".into(),
+                    device_id: "acct_device".into(),
+                    must_accept_terms: true,
+                    terms_version: self.platform_terms_version.lock().unwrap().clone(),
+                    scope: vec!["terms:accept".into()],
+                });
+            }
+            return Err(err);
+        }
+        Ok(DeviceSessionView {
+            access_token: "acc-test-session".into(),
+            expires_in_ms: 900_000,
+            session_id: "acct_test".into(),
+            account_id: "acct_test".into(),
+            device_id: "acct_device".into(),
+            must_accept_terms: false,
+            terms_version: self.platform_terms_version.lock().unwrap().clone(),
+            scope: vec!["connection:read".into(), "transfers:write".into()],
+        })
+    }
+
+    fn get_connection(&self, _: &LocalConfig, _: &str) -> Result<ConnectionView, String> {
+        if let Some(err) = self.consumer_session_error.lock().unwrap().clone() {
+            if !err.contains("条款") {
+                return Err(err);
+            }
+        }
+        Ok(ConnectionView {
+            endpoint: "proxy.miaonode.example".into(),
+            port: 443,
+            configured: true,
+            consumption_enabled: true,
+            clash_template:
+                "proxies:\n  - name: 喵节点-消费\n    type: http\n    password: <proxy_pass>\n"
+                    .into(),
+            credentials: self.consumer_credentials.lock().unwrap().clone(),
+            notice: "明文代理密码仅在签发或轮换时显示一次。".into(),
+        })
+    }
+
+    fn get_usage(&self, _: &LocalConfig, _: &str, days: u32) -> Result<UsageView, String> {
+        Ok(UsageView {
+            days,
+            from_date: "2026-12-18".into(),
+            to_date: "2026-12-25".into(),
+            total_points: 120,
+            total_billable_bytes: 2 * 1024 * 1024,
+            daily: vec![UsageDay {
+                date: "2026-12-25".into(),
+                points: 120,
+                billable_bytes: 2 * 1024 * 1024,
+                sessions: 3,
+            }],
+        })
+    }
+
+    fn transfer(
+        &self,
+        _: &LocalConfig,
+        _: &str,
+        credential_hash: &str,
+        amount: i64,
+        key: &str,
+    ) -> Result<(), String> {
+        self.consumer_transfers.lock().unwrap().push((
+            credential_hash.to_owned(),
+            amount,
+            key.to_owned(),
+        ));
+        if let Some(first) = self.consumer_credentials.lock().unwrap().first_mut() {
+            first.available_points += amount;
+        }
+        Ok(())
+    }
+
+    fn issue_credential(
+        &self,
+        _: &LocalConfig,
+        _: &str,
+        label: &str,
+    ) -> Result<IssuedCredential, String> {
+        let hash = "cred_0123456789abcdef0123456789abcdef0123".to_owned();
+        let issued = IssuedCredential {
+            credential_hash: hash.clone(),
+            label: label.to_owned(),
+            source: "self_issued".into(),
+            subject_id: "subj:owner-a".into(),
+            proxy_user: Some(hash.clone()),
+            proxy_pass: Some("ps_0123456789abcdef0123456789abcdef01".into()),
+        };
+        self.consumer_credentials
+            .lock()
+            .unwrap()
+            .push(CredentialView {
+                credential_hash: hash.clone(),
+                proxy_user: hash.clone(),
+                label: label.to_owned(),
+                can_dial: true,
+                available_points: 0,
+            });
+        *self.consumer_issued.lock().unwrap() = Some(issued.clone());
+        Ok(issued)
+    }
+
+    fn rotate_credential(
+        &self,
+        _: &LocalConfig,
+        _: &str,
+        credential_hash: &str,
+    ) -> Result<IssuedCredential, String> {
+        let rotated = IssuedCredential {
+            credential_hash: credential_hash.to_owned(),
+            label: "桌面客户端".into(),
+            source: "self_issued".into(),
+            subject_id: "subj:owner-a".into(),
+            proxy_user: Some(credential_hash.to_owned()),
+            proxy_pass: Some("ps_ffffffffffffffffffffffffffffffff".into()),
+        };
+        *self.consumer_rotated.lock().unwrap() = Some(rotated.clone());
+        Ok(rotated)
+    }
+
+    fn revoke_credential(
+        &self,
+        _: &LocalConfig,
+        _: &str,
+        credential_hash: &str,
+    ) -> Result<(), String> {
+        self.consumer_revokes
+            .lock()
+            .unwrap()
+            .push(credential_hash.to_owned());
+        for cred in self.consumer_credentials.lock().unwrap().iter_mut() {
+            if cred.credential_hash == credential_hash {
+                cred.can_dial = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn accept_terms(&self, _: &LocalConfig, _: &str, _: &str) -> Result<(), String> {
+        self.accept_terms_calls.fetch_add(1, Ordering::SeqCst);
+        *self.consumer_session_error.lock().unwrap() = None;
+        Ok(())
+    }
+
+    fn load_consumer_state(&self) -> Option<ConsumerState> {
+        self.consumer_state.lock().unwrap().clone()
+    }
+
+    fn save_consumer_state(&self, state: &ConsumerState) -> Result<(), String> {
+        *self.consumer_state.lock().unwrap() = Some(state.clone());
+        Ok(())
+    }
+
+    fn clear_consumer_state(&self) -> Result<(), String> {
+        *self.consumer_state.lock().unwrap() = None;
         Ok(())
     }
 }
@@ -1569,7 +1764,8 @@ fn keyboard_can_open_details_and_return_to_main() {
 fn opt_out_dialog_traps_focus_and_restores_it() {
     let (mut h, bridge) = focused_joined_harness();
 
-    // Heading -> switch -> "查看明细" -> logout trigger.
+    // Heading -> switch -> "查看明细" -> "连接模式" -> logout trigger.
+    h.tab();
     h.tab();
     h.tab();
     h.tab();
@@ -1782,4 +1978,156 @@ fn pairing_failure_is_explained_and_can_be_retried() {
     h.run_effects();
     assert!(h.app().pairing_code.is_some());
     assert_eq!(h.app().action_error, None);
+}
+
+fn flush(h: &mut Harness<Model>) {
+    for _ in 0..8 {
+        h.run_effects();
+    }
+}
+
+#[test]
+fn consumer_mode_issue_transfer_copy_rotate_revoke_and_opt_out() {
+    let (mut h, bridge) = focused_joined_harness();
+    h.update(Msg::GoConnect);
+    flush(&mut h);
+    assert_eq!(h.app().screen, Screen::Connect);
+    assert!(h.app().device_session.is_some());
+    assert!(h.app().connection.is_some());
+    assert!(h.app().usage.is_some());
+    for label in [
+        "连接模式",
+        "积分划转",
+        "消费凭证",
+        "用量明细",
+        "复制连接配置",
+    ] {
+        assert!(has(&h, label), "missing UI section: {label}");
+    }
+
+    // Issue credential: plaintext is saved locally and never printed in Debug.
+    h.update(Msg::ConsumerIssueCredential);
+    flush(&mut h);
+    let first = h
+        .app()
+        .consumer_state
+        .clone()
+        .expect("local consumer state");
+    assert!(first.has_secret());
+    assert!(format!("{first:?}").contains("<redacted>"));
+    assert!(!format!("{first:?}").contains("ps_"));
+    assert!(has(&h, "新密码已安全保存到本机"));
+    assert_eq!(
+        bridge
+            .consumer_state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .proxy_pass,
+        first.proxy_pass
+    );
+
+    // Clipboard gets the real password; the connection view never does.
+    h.update(Msg::ConsumerCopyClash);
+    flush(&mut h);
+    assert!(h.app().clash_copied);
+    assert!(bridge
+        .clipboard_writes
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .contains(&first.proxy_pass));
+    assert!(!format!("{:?}", h.app().connection).contains(&first.proxy_pass));
+
+    // Transfer with an idempotency key.
+    h.update(Msg::ConsumerTransferAmount("500".into()));
+    h.update(Msg::ConsumerTransfer);
+    flush(&mut h);
+    let transfers = bridge.consumer_transfers.lock().unwrap();
+    assert_eq!(transfers.len(), 1);
+    assert_eq!(transfers[0].1, 500);
+    assert!(transfers[0].2.starts_with("gui:"));
+    drop(transfers);
+    assert!(has(&h, "划转成功"));
+
+    // Rotate replaces the local password.
+    h.update(Msg::ConsumerRotateCredential(first.credential_hash.clone()));
+    flush(&mut h);
+    let rotated = h.app().consumer_state.clone().expect("rotated state");
+    assert_ne!(rotated.proxy_pass, first.proxy_pass);
+    assert!(bridge.consumer_rotated.lock().unwrap().is_some());
+
+    // Opt-out clears local consumer state and the in-memory session.
+    h.update(Msg::OptOut);
+    h.update(Msg::ConfirmOptOut);
+    flush(&mut h);
+    assert!(bridge.revoked.load(Ordering::SeqCst));
+    assert!(bridge.consumer_state.lock().unwrap().is_none());
+    assert!(h.app().consumer_state.is_none());
+    assert!(h.app().device_session.is_none());
+    assert_eq!(h.app().screen, Screen::Join);
+}
+
+#[test]
+fn consumer_mode_terms_gate_revocation_and_revoke_credential() {
+    let (mut h, bridge) = focused_joined_harness();
+    *bridge.platform_terms_version.lock().unwrap() = "platform-v2".into();
+    *bridge.consumer_session_error.lock().unwrap() =
+        Some("平台条款已更新，请在应用内确认后再继续。".into());
+
+    h.update(Msg::GoConnect);
+    flush(&mut h);
+    assert_eq!(
+        h.app().consumer_terms_required.as_deref(),
+        Some("platform-v2")
+    );
+    assert!(has(&h, "平台条款已更新"));
+    assert_eq!(
+        h.app().device_session.as_ref().map(|s| s.must_accept_terms),
+        Some(true)
+    );
+
+    h.update(Msg::ConsumerAcceptTerms);
+    flush(&mut h);
+    assert_eq!(bridge.accept_terms_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(h.app().consumer_terms_required, None);
+    assert!(h.app().device_session.is_some());
+
+    // A revoked device clears the session and re-exchanges automatically.
+    *bridge.consumer_session_error.lock().unwrap() =
+        Some("设备授权已失效，请退出连接模式后重新进入。".into());
+    h.update(Msg::ConsumerRefresh);
+    flush(&mut h);
+    assert!(h.app().device_session.is_none());
+    assert!(has(&h, "设备授权已失效"));
+
+    *bridge.consumer_session_error.lock().unwrap() = None;
+    h.update(Msg::ConsumerSession(Ok(DeviceSessionView {
+        access_token: "acc-test-session".into(),
+        expires_in_ms: 900_000,
+        session_id: "acct_test".into(),
+        account_id: "acct_test".into(),
+        device_id: "acct_device".into(),
+        must_accept_terms: false,
+        terms_version: "platform-v2".into(),
+        scope: vec![],
+    })));
+    flush(&mut h);
+    h.update(Msg::ConsumerIssueCredential);
+    flush(&mut h);
+    let hash = h
+        .app()
+        .consumer_state
+        .as_ref()
+        .unwrap()
+        .credential_hash
+        .clone();
+    h.update(Msg::ConsumerRevokeCredential(hash.clone()));
+    flush(&mut h);
+    assert_eq!(bridge.consumer_revokes.lock().unwrap().as_slice(), &[hash]);
+    assert!(h.app().consumer_state.is_none());
+    assert!(bridge.consumer_state.lock().unwrap().is_none());
+    assert!(has(&h, "消费凭证已吊销"));
 }

@@ -33,6 +33,26 @@ pub const CONSUMER_CREDENTIAL_PREFIX: &str = "cred_";
 
 pub const MAX_CONSUMER_CREDENTIALS: usize = 10;
 
+/// Scopes granted to a device-derived `acc-` token (desktop consumer mode).
+/// Every other `/api/v1/account/*` endpoint is denied by default via
+/// `AccountScope::allows`.
+pub const DEVICE_SESSION_SCOPES: &[&str] = &[
+    "account:me:read",
+    "connection:read",
+    "usage:read",
+    "credentials:read",
+    "credentials:write",
+    "transfers:write",
+    "notifications:read",
+    "statements:read",
+    "announcements:read",
+    "terms:accept",
+];
+
+/// Minimal scope handed out while the account still needs to reaccept terms.
+/// It can only call `POST /api/v1/account/terms/accept`.
+pub const DEVICE_TERMS_ONLY_SCOPES: &[&str] = &["terms:accept"];
+
 pub const CURRENT_PLATFORM_TERMS_VERSION: &str = "platform-v1";
 pub const CURRENT_PRIVACY_VERSION: &str = "privacy-v1";
 
@@ -217,6 +237,31 @@ impl RefreshSession {
     }
 }
 
+/// Short-lived, scope-restricted `acc-` session derived from an authorized
+/// `dev-` device credential. Stored separately from browser `RefreshSession`
+/// so the login-session list and single-session revocation stay independent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSession {
+    pub session_id: String,
+    pub account_id: String,
+    pub device_id: String,
+    pub edge_id: Option<String>,
+    pub access_token_hash: String,
+    pub created_ts_ms: u64,
+    pub expires_ts_ms: u64,
+    pub revoked_ts_ms: Option<u64>,
+    /// True while the derived token is restricted to `terms:accept`.
+    #[serde(default)]
+    pub terms_only: bool,
+}
+
+impl DeviceSession {
+    pub fn is_active(&self, ts_ms: u64) -> bool {
+        self.revoked_ts_ms.is_none() && ts_ms < self.expires_ts_ms
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceCredential {
@@ -330,6 +375,9 @@ pub struct AccountState {
     pub accounts: Vec<UserAccount>,
     #[serde(default)]
     pub sessions: Vec<RefreshSession>,
+    /// Desktop client device-derived sessions; separate from browser sessions.
+    #[serde(default)]
+    pub device_sessions: Vec<DeviceSession>,
     #[serde(default)]
     pub devices: Vec<DeviceCredential>,
     #[serde(default)]
@@ -356,12 +404,32 @@ fn default_state_version() -> u32 {
     ACCOUNT_STATE_VERSION
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionKind {
+    /// Full-scope browser session created via `pair-` pairing code.
+    Pairing,
+    /// Scope-restricted `acc-` derived from a `dev-` device credential.
+    DeviceExchange,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountScope {
     pub account_id: String,
     pub owner_id: String,
     pub subject_id: String,
     pub session_id: String,
+    pub session_kind: SessionKind,
+    /// Present only for `SessionKind::DeviceExchange`.
+    pub device_id: Option<String>,
+    /// `None` means full scope; `Some` lists allowed scope names.
+    pub allowed_scopes: Option<&'static [&'static str]>,
+}
+
+impl AccountScope {
+    pub fn allows(&self, scope: &str) -> bool {
+        self.allowed_scopes
+            .is_none_or(|allowed| allowed.contains(&scope))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -397,24 +465,75 @@ impl AccountState {
     }
 
     pub fn resolve_access(&self, token_hash: &str, ts_ms: u64) -> Option<AccountScope> {
-        self.sessions
+        // `is_active` also enforces that a revoked session's access token
+        // cannot be used until its 15-minute expiry.
+        if let Some(session) = self.sessions.iter().find(|session| {
+            session.access_token_hash == token_hash
+                && session.is_active(ts_ms)
+                && ts_ms < session.access_expires_ts_ms
+        }) {
+            let account = self.find_account(&session.account_id)?;
+            return Some(AccountScope {
+                account_id: account.account_id.clone(),
+                owner_id: account.owner_id.clone(),
+                subject_id: account.subject_id.clone(),
+                session_id: session.session_id.clone(),
+                session_kind: SessionKind::Pairing,
+                device_id: None,
+                allowed_scopes: None,
+            });
+        }
+        self.device_sessions
             .iter()
-            .find(|session| {
-                session.access_token_hash == token_hash
-                    && session.is_active(ts_ms)
-                    && ts_ms < session.access_expires_ts_ms
-            })
-            // `is_active` also enforces that a revoked session's access token
-            // cannot be used until its 15-minute expiry.
+            .find(|session| session.access_token_hash == token_hash && session.is_active(ts_ms))
             .and_then(|session| {
+                // Defense in depth: a revoked device must never retain a usable
+                // derived token even if a revocation path missed the cleanup.
+                let device_active = self
+                    .devices
+                    .iter()
+                    .any(|device| device.device_id == session.device_id && device.is_active());
+                if !device_active {
+                    return None;
+                }
                 let account = self.find_account(&session.account_id)?;
                 Some(AccountScope {
                     account_id: account.account_id.clone(),
                     owner_id: account.owner_id.clone(),
                     subject_id: account.subject_id.clone(),
                     session_id: session.session_id.clone(),
+                    session_kind: SessionKind::DeviceExchange,
+                    device_id: Some(session.device_id.clone()),
+                    allowed_scopes: Some(if session.terms_only {
+                        DEVICE_TERMS_ONLY_SCOPES
+                    } else {
+                        DEVICE_SESSION_SCOPES
+                    }),
                 })
             })
+    }
+
+    /// Invalidate all device-derived `acc-` sessions for a device credential.
+    /// Called atomically whenever a device credential is revoked.
+    pub fn revoke_device_sessions(&mut self, device_id: &str, ts_ms: u64) {
+        for session in self
+            .device_sessions
+            .iter_mut()
+            .filter(|session| session.device_id == device_id && session.revoked_ts_ms.is_none())
+        {
+            session.revoked_ts_ms = Some(ts_ms);
+        }
+    }
+
+    /// Invalidate all device-derived `acc-` sessions for an account.
+    pub fn revoke_all_device_sessions(&mut self, account_id: &str, ts_ms: u64) {
+        for session in self
+            .device_sessions
+            .iter_mut()
+            .filter(|session| session.account_id == account_id && session.revoked_ts_ms.is_none())
+        {
+            session.revoked_ts_ms = Some(ts_ms);
+        }
     }
 
     pub fn resolve_device(&self, token_hash: &str) -> Option<DeviceScope> {
@@ -553,6 +672,8 @@ impl AccountState {
         self.accounts
             .sort_by(|a, b| a.account_id.cmp(&b.account_id));
         self.sessions
+            .sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        self.device_sessions
             .sort_by(|a, b| a.session_id.cmp(&b.session_id));
         self.devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
         self.pairing_codes

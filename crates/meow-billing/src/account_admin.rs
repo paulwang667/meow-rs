@@ -248,6 +248,7 @@ async fn delete_user_device(
                 device.revoked_ts_ms = Some(ts);
             }
             edge_id = device.edge_id.clone();
+            snapshot.revoke_device_sessions(&device_id, ts);
             Ok(())
         })
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "device_not_found"))?;

@@ -1,12 +1,15 @@
 //! Elm-shaped `Model` / `Msg` / `App` for the fenestra control panel.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fenestra::prelude::*;
 
 use crate::bridge::{Bridge, RealBridge};
-use crate::types::{JoinTerms, LocalConfig, Screen, WalletInfo};
+use crate::types::{
+    ConnectionView, ConsumerState, DeviceSessionView, IssuedCredential, JoinTerms, LocalConfig,
+    Screen, UsageView, WalletInfo,
+};
 use crate::views;
 
 /// Default owner-consent declaration (matches the CLI default; the text is
@@ -26,6 +29,7 @@ pub enum Busy {
     Toggle,
     Revoke,
     Pairing,
+    Consumer,
 }
 
 #[derive(Clone)]
@@ -78,6 +82,26 @@ pub enum Msg {
     TrayHide,
     /// Quit the control panel; the background service keeps running.
     TrayQuit,
+    // --- Desktop consumer mode (phase 1) ---
+    GoConnect,
+    ConsumerSession(Result<DeviceSessionView, String>),
+    ConsumerTermsVersion(Result<JoinTerms, String>),
+    ConsumerAcceptTerms,
+    ConsumerTermsAccepted(Result<(), String>),
+    ConsumerRefresh,
+    ConsumerData(Result<(ConnectionView, UsageView), String>),
+    ConsumerTransferAmount(String),
+    ConsumerTransfer,
+    ConsumerTransferDone(Result<(), String>),
+    ConsumerIssueCredential,
+    ConsumerRotateCredential(String),
+    ConsumerRevokeCredential(String),
+    ConsumerCredentialIssued(Result<(IssuedCredential, ConsumerState), String>),
+    ConsumerCredentialChanged(Result<(), String>),
+    ConsumerStateCleared(Result<(), String>),
+    ConsumerCopyClash,
+    ConsumerClashCopied(Result<(), String>),
+    OpenPortal,
 }
 
 pub struct Model {
@@ -149,6 +173,19 @@ pub struct Model {
     pub pairing_code: Option<String>,
     /// Transient confirmation after copying the pairing code.
     pub pairing_copied: bool,
+    /// Local 0600 consumer credential state (contains plaintext proxy pass).
+    pub consumer_state: Option<ConsumerState>,
+    /// In-memory, scope-restricted `acc-` session derived from `dev-`.
+    pub device_session: Option<DeviceSessionView>,
+    pub device_session_expires_at: Option<Instant>,
+    pub connection: Option<ConnectionView>,
+    pub usage: Option<UsageView>,
+    /// Target platform terms version when the device session is gated.
+    pub consumer_terms_required: Option<String>,
+    pub transfer_amount: String,
+    pub consumer_error: Option<String>,
+    pub consumer_notice: Option<String>,
+    pub clash_copied: bool,
 }
 
 impl Default for Model {
@@ -202,6 +239,16 @@ impl Model {
             window_visible: true,
             pairing_code: None,
             pairing_copied: false,
+            consumer_state: None,
+            device_session: None,
+            device_session_expires_at: None,
+            connection: None,
+            usage: None,
+            consumer_terms_required: None,
+            transfer_amount: String::new(),
+            consumer_error: None,
+            consumer_notice: None,
+            clash_copied: false,
         }
     }
 
@@ -312,6 +359,145 @@ impl Model {
         };
         Cmd::batch([status_cmd, wallet_cmd])
     }
+
+    fn active_consumer_token(&self) -> Option<String> {
+        let session = self.device_session.as_ref()?;
+        let fresh = self
+            .device_session_expires_at
+            .is_some_and(|deadline| Instant::now() < deadline);
+        if fresh && session.access_token.starts_with("acc-") {
+            Some(session.access_token.clone())
+        } else {
+            None
+        }
+    }
+
+    fn clear_consumer_session(&mut self) {
+        self.device_session = None;
+        self.device_session_expires_at = None;
+        self.connection = None;
+        self.usage = None;
+    }
+
+    fn consumer_session_cmd(&self) -> Cmd<Msg> {
+        let Some(cfg) = self.config.clone() else {
+            return Cmd::none();
+        };
+        self.spawn(
+            move |bridge| bridge.exchange_device_session(&cfg),
+            Msg::ConsumerSession,
+        )
+    }
+
+    fn consumer_data_cmd(&self) -> Cmd<Msg> {
+        let Some(cfg) = self.config.clone() else {
+            return Cmd::none();
+        };
+        let Some(token) = self.active_consumer_token() else {
+            return self.consumer_session_cmd();
+        };
+        self.spawn(
+            move |bridge| {
+                let connection = bridge.get_connection(&cfg, &token)?;
+                let usage = bridge.get_usage(&cfg, &token, 7)?;
+                Ok((connection, usage))
+            },
+            Msg::ConsumerData,
+        )
+    }
+
+    fn consumer_task<T, F>(
+        &self,
+        work: F,
+        into_msg: impl FnOnce(Result<T, String>) -> Msg + Send + 'static,
+    ) -> Cmd<Msg>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<dyn Bridge>, LocalConfig, String) -> Result<T, String> + Send + 'static,
+    {
+        let Some(cfg) = self.config.clone() else {
+            return Cmd::none();
+        };
+        let Some(token) = self.active_consumer_token() else {
+            return self.consumer_session_cmd();
+        };
+        let bridge = Arc::clone(&self.bridge);
+        Cmd::task(move || into_msg(work(bridge, cfg, token)))
+    }
+
+    /// Issue or rotate a consumer credential and persist the one-time
+    /// plaintext password into the 0600 local state file inside the worker
+    /// thread; the plaintext never enters an error banner or log.
+    fn consumer_credential_cmd(&self, rotate: Option<String>) -> Cmd<Msg> {
+        let Some(cfg) = self.config.clone() else {
+            return Cmd::none();
+        };
+        let Some(token) = self.active_consumer_token() else {
+            return self.consumer_session_cmd();
+        };
+        let template = ConsumerState {
+            account_id: self
+                .device_session
+                .as_ref()
+                .map(|s| s.account_id.clone())
+                .unwrap_or_default(),
+            endpoint: self
+                .connection
+                .as_ref()
+                .map(|c| c.endpoint.clone())
+                .unwrap_or_default(),
+            port: self.connection.as_ref().map(|c| c.port).unwrap_or(443),
+            issued_ts_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            ..Default::default()
+        };
+        self.spawn(
+            move |bridge| {
+                let issued = match rotate {
+                    Some(hash) => bridge.rotate_credential(&cfg, &token, &hash)?,
+                    None => bridge.issue_credential(&cfg, &token, "喵节点桌面客户端")?,
+                };
+                let mut state = template;
+                state.credential_hash = issued.credential_hash.clone();
+                state.proxy_user = issued.proxy_user.clone().unwrap_or_default();
+                state.proxy_pass = issued.proxy_pass.clone().unwrap_or_default();
+                let saved = if state.has_secret() {
+                    bridge.save_consumer_state(&state)?;
+                    state
+                } else {
+                    ConsumerState::default()
+                };
+                Ok((issued, saved))
+            },
+            Msg::ConsumerCredentialIssued,
+        )
+    }
+
+    fn handle_consumer_err(&mut self, err: String) -> Cmd<Msg> {
+        // Re-exchange at most once from a live session; `ConsumerSession(Err)`
+        // deliberately does not call this to avoid an infinite retry loop.
+        if self.device_session.is_some()
+            && (err.contains("设备授权已失效") || err.contains("HTTP 401"))
+        {
+            self.clear_consumer_session();
+            self.consumer_error = None;
+            return self.consumer_session_cmd();
+        }
+        self.consumer_error = Some(err);
+        Cmd::none()
+    }
+
+    fn consumer_guard(&mut self) -> bool {
+        if self.busy.is_some() || self.config.is_none() {
+            return false;
+        }
+        self.consumer_error = None;
+        self.consumer_notice = None;
+        self.clash_copied = false;
+        true
+    }
 }
 
 /// Next non-zero token for a monotonic focus/scroll request: the framework
@@ -394,6 +580,13 @@ impl App for Model {
                 Msg::Refresh
             }));
             subs.push(Sub::every("clock", Duration::from_secs(1), || Msg::Tick));
+        }
+        if self.screen == Screen::Connect {
+            subs.push(Sub::every(
+                "consumer-refresh",
+                Duration::from_secs(10),
+                || Msg::ConsumerRefresh,
+            ));
         }
         if self.tray_enabled && !self.tray_ready {
             // tray-icon on macOS must be built once the event loop is
@@ -692,7 +885,7 @@ impl Model {
                 }
             }
             Msg::GoMain => {
-                if self.screen == Screen::Details {
+                if matches!(self.screen, Screen::Details | Screen::Connect) {
                     self.pairing_code = None;
                     self.pairing_copied = false;
                     self.show(Screen::Main);
@@ -757,9 +950,20 @@ impl Model {
                 self.update_age_secs = None;
                 self.pairing_code = None;
                 self.pairing_copied = false;
+                self.consumer_state = None;
+                let clear_cmd = self.spawn(
+                    |bridge| bridge.clear_consumer_state(),
+                    |_| Msg::ConsumerStateCleared(Ok(())),
+                );
+                self.clear_consumer_session();
+                self.consumer_terms_required = None;
+                self.consumer_error = None;
+                self.consumer_notice = None;
+                self.transfer_amount.clear();
+                self.clash_copied = false;
                 self.show(Screen::Join);
                 self.join_focus = next_token(self.join_focus);
-                Cmd::none()
+                clear_cmd
             }
             Msg::OptOutDone(Err(err)) => {
                 self.busy = None;
@@ -828,6 +1032,253 @@ impl Model {
             Msg::PairingCodeCopied(Err(_)) => {
                 self.action_error = Some("复制失败，请手动选中配对码复制。".into());
                 Cmd::none()
+            }
+            Msg::GoConnect => {
+                if self.config.is_none() || self.busy.is_some() {
+                    return Cmd::none();
+                }
+                self.pairing_code = None;
+                self.pairing_copied = false;
+                self.consumer_error = None;
+                self.consumer_notice = None;
+                self.consumer_terms_required = None;
+                self.clash_copied = false;
+                self.consumer_state = self.bridge.load_consumer_state();
+                self.show(Screen::Connect);
+                let session_cmd = self.consumer_session_cmd();
+                let refresh = self.refresh_cmd();
+                Cmd::batch([session_cmd, refresh])
+            }
+            Msg::ConsumerSession(Ok(session)) => {
+                self.device_session_expires_at =
+                    Some(Instant::now() + Duration::from_millis(session.expires_in_ms.max(1)));
+                let must_accept_terms = session.must_accept_terms;
+                let terms_version = session.terms_version.clone();
+                self.device_session = Some(session);
+                self.consumer_error = None;
+                if must_accept_terms {
+                    self.consumer_terms_required = Some(terms_version);
+                    Cmd::none()
+                } else {
+                    self.consumer_terms_required = None;
+                    self.consumer_data_cmd()
+                }
+            }
+            Msg::ConsumerSession(Err(err)) => {
+                self.clear_consumer_session();
+                if err.contains("条款") {
+                    let Some(cfg) = self.config.clone() else {
+                        return Cmd::none();
+                    };
+                    self.spawn(
+                        move |bridge| bridge.fetch_platform_terms(&cfg),
+                        Msg::ConsumerTermsVersion,
+                    )
+                } else {
+                    self.consumer_error = Some(err);
+                    Cmd::none()
+                }
+            }
+            Msg::ConsumerTermsVersion(Ok(terms)) => {
+                self.consumer_terms_required = Some(terms.terms_version);
+                self.consumer_error = None;
+                Cmd::none()
+            }
+            Msg::ConsumerTermsVersion(Err(_)) => {
+                self.consumer_error = Some("无法获取条款版本，请稍后重试或打开网页门户。".into());
+                Cmd::none()
+            }
+            Msg::ConsumerAcceptTerms => {
+                if !self.consumer_guard() || self.device_session.is_none() {
+                    return self.consumer_session_cmd();
+                }
+                let Some(version) = self.consumer_terms_required.clone() else {
+                    return Cmd::none();
+                };
+                self.busy = Some(Busy::Consumer);
+                self.consumer_task(
+                    move |bridge, cfg, token| bridge.accept_terms(&cfg, &token, &version),
+                    Msg::ConsumerTermsAccepted,
+                )
+            }
+            Msg::ConsumerTermsAccepted(Ok(())) => {
+                self.busy = None;
+                self.consumer_terms_required = None;
+                self.consumer_session_cmd()
+            }
+            Msg::ConsumerTermsAccepted(Err(err)) => {
+                self.busy = None;
+                self.handle_consumer_err(err)
+            }
+            Msg::ConsumerRefresh => {
+                if self.screen != Screen::Connect || self.busy.is_some() {
+                    return Cmd::none();
+                }
+                self.consumer_data_cmd()
+            }
+            Msg::ConsumerData(Ok((connection, usage))) => {
+                self.connection = Some(connection);
+                self.usage = Some(usage);
+                self.consumer_error = None;
+                Cmd::none()
+            }
+            Msg::ConsumerData(Err(err)) => self.handle_consumer_err(err),
+            Msg::ConsumerTransferAmount(amount) => {
+                self.transfer_amount = amount;
+                self.consumer_error = None;
+                Cmd::none()
+            }
+            Msg::ConsumerTransfer => {
+                if !self.consumer_guard() {
+                    return Cmd::none();
+                }
+                let Ok(amount) = self.transfer_amount.trim().parse::<i64>() else {
+                    self.consumer_error = Some("请输入大于 0 的整数积分。".into());
+                    return Cmd::none();
+                };
+                if amount <= 0 {
+                    self.consumer_error = Some("请输入大于 0 的整数积分。".into());
+                    return Cmd::none();
+                }
+                let credential_hash = self
+                    .consumer_state
+                    .as_ref()
+                    .filter(|s| !s.credential_hash.is_empty())
+                    .map(|s| s.credential_hash.clone())
+                    .or_else(|| {
+                        self.connection
+                            .as_ref()
+                            .and_then(|c| c.credentials.first())
+                            .map(|c| c.credential_hash.clone())
+                    });
+                let Some(credential_hash) = credential_hash else {
+                    self.consumer_error = Some("请先签发消费凭证。".into());
+                    return Cmd::none();
+                };
+                let key = format!(
+                    "gui:{}:{}",
+                    self.device_session
+                        .as_ref()
+                        .map(|s| s.device_id.as_str())
+                        .unwrap_or("device"),
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                );
+                self.busy = Some(Busy::Consumer);
+                self.consumer_task(
+                    move |bridge, cfg, token| {
+                        bridge.transfer(&cfg, &token, &credential_hash, amount, &key)
+                    },
+                    Msg::ConsumerTransferDone,
+                )
+            }
+            Msg::ConsumerTransferDone(Ok(())) => {
+                self.busy = None;
+                self.transfer_amount.clear();
+                self.consumer_notice = Some("划转成功，消费额度已到账。".into());
+                self.consumer_data_cmd()
+            }
+            Msg::ConsumerTransferDone(Err(err)) => {
+                self.busy = None;
+                self.handle_consumer_err(err)
+            }
+            Msg::ConsumerIssueCredential => {
+                if !self.consumer_guard() {
+                    return Cmd::none();
+                }
+                self.busy = Some(Busy::Consumer);
+                self.consumer_credential_cmd(None)
+            }
+            Msg::ConsumerRotateCredential(credential_hash) => {
+                if !self.consumer_guard() {
+                    return Cmd::none();
+                }
+                self.busy = Some(Busy::Consumer);
+                self.consumer_credential_cmd(Some(credential_hash))
+            }
+            Msg::ConsumerCredentialIssued(Ok((_, state))) => {
+                self.busy = None;
+                if state.has_secret() {
+                    self.consumer_state = Some(state);
+                    self.consumer_notice = Some(
+                        "新密码已安全保存到本机；点击「复制连接配置」即可更新你的代理客户端。"
+                            .into(),
+                    );
+                } else {
+                    self.consumer_error = Some("签发响应缺少一次性密码，请轮换凭证重试。".into());
+                }
+                self.consumer_data_cmd()
+            }
+            Msg::ConsumerCredentialIssued(Err(err)) => {
+                self.busy = None;
+                self.handle_consumer_err(err)
+            }
+            Msg::ConsumerRevokeCredential(credential_hash) => {
+                if !self.consumer_guard() {
+                    return Cmd::none();
+                }
+                let Some(cfg) = self.config.clone() else {
+                    return Cmd::none();
+                };
+                let Some(token) = self.active_consumer_token() else {
+                    return self.consumer_session_cmd();
+                };
+                self.busy = Some(Busy::Consumer);
+                self.spawn(
+                    move |bridge| {
+                        bridge.revoke_credential(&cfg, &token, &credential_hash)?;
+                        bridge.clear_consumer_state()?;
+                        Ok(())
+                    },
+                    Msg::ConsumerCredentialChanged,
+                )
+            }
+            Msg::ConsumerCredentialChanged(Ok(())) => {
+                self.busy = None;
+                self.consumer_state = None;
+                self.consumer_notice = Some("消费凭证已吊销，本机保存的密码已清除。".into());
+                self.consumer_data_cmd()
+            }
+            Msg::ConsumerCredentialChanged(Err(err)) => {
+                self.busy = None;
+                self.handle_consumer_err(err)
+            }
+            Msg::ConsumerStateCleared(_) => Cmd::none(),
+            Msg::ConsumerCopyClash => {
+                let Some(state) = self.consumer_state.as_ref().filter(|s| s.has_secret()) else {
+                    self.consumer_error = Some("还没有可用的消费密码，请先签发凭证。".into());
+                    return Cmd::none();
+                };
+                let snippet = format!(
+                    "proxies:\n  - name: \"喵节点-消费\"\n    type: http\n    server: \"{}\"\n    port: {}\n    username: \"{}\"\n    password: \"{}\"\n",
+                    state.endpoint, state.port, state.proxy_user, state.proxy_pass
+                );
+                self.consumer_error = None;
+                self.spawn(
+                    move |bridge| bridge.write_clipboard(&snippet),
+                    Msg::ConsumerClashCopied,
+                )
+            }
+            Msg::ConsumerClashCopied(Ok(())) => {
+                self.clash_copied = true;
+                self.consumer_error = None;
+                Cmd::none()
+            }
+            Msg::ConsumerClashCopied(Err(_)) => {
+                self.consumer_error = Some("复制失败，请检查系统剪贴板权限。".into());
+                Cmd::none()
+            }
+            Msg::OpenPortal => {
+                let Some(cfg) = self.config.as_ref() else {
+                    return Cmd::none();
+                };
+                let url = format!("{}/portal", cfg.controller_url.trim_end_matches('/'));
+                self.spawn(
+                    move |_| crate::bridge::open_external(&url),
+                    Msg::OpenTosDone,
+                )
             }
             Msg::InitTray => {
                 if !self.tray_ready {
