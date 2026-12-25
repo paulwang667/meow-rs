@@ -1302,6 +1302,10 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
                     .as_str()
                     .unwrap_or_default()
                     .to_owned(),
+                device_token: joined["device_token"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
                 owner_id: joined["owner_id"].as_str().unwrap_or_default().to_owned(),
                 subject_id: joined["subject_id"].as_str().unwrap_or_default().to_owned(),
                 agreement_version: joined["agreement_version"]
