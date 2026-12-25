@@ -195,6 +195,8 @@ pub struct RoutingConfig {
 
 阶段 2 的真机验收 S3、S9、S10、S11 与 UP-01~04 完成并记录；未通过前不启动阶段 3 代码改动，避免在一个尚未稳定的系统代理生命周期上叠加路由策略。
 
+执行口径见 `docs/runbooks/g1-consumer-gate.md`（A 组 UP-01~04、B 组 S3/S9/S10/S11 为 G1 必过；C 组 S13~S19 为 G1 通过后的阶段 3 真机放行项），结果按 `docs/runbooks/g1-consumer-gate-results-template.md` 脱敏填写并留档。
+
 ### 8.2 实施分期
 
 | 阶段 | 内容 | 放行条件 |

@@ -307,7 +307,7 @@ fn clear_consumer_state(&self) -> Result<(), String>;
 - `crates/meow-edge-gui/src/local_proxy.rs`：请求头改写、剥离伪造认证头、Basic 注入、真实 loopback→上游转发、Debug 脱敏。
 - `crates/meow-edge-gui/src/system_proxy.rs`：冲突检测、0600 快照往返、还原动作区分（本机/原值/他人接管）、提示文案无凭据。
 - `crates/meow-edge-gui/tests/shell.rs`：`FakeBridge` 离线覆盖 S9–S12 的二次确认、取消、开启、冲突拒绝、崩溃恢复、轮换不断开、吊销/切模式/退出撤销自动还原与托盘状态。
-- 真机验证（UP-01~04 增补 macOS / Windows 的 S3、S9、S10、S11 与系统权限提示）。
+- 真机验证（UP-01~04 增补 macOS / Windows 的 S3、S9、S10、S11 与系统权限提示）：执行口径见 `docs/runbooks/g1-consumer-gate.md`，结果按 `docs/runbooks/g1-consumer-gate-results-template.md` 脱敏留档。
 
 ## 11. 实施分期与待拍板决策
 
