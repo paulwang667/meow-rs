@@ -10,7 +10,7 @@ use meow_edge_gui::bridge::Bridge;
 use meow_edge_gui::system_proxy::{ProxyRestoreSnapshot, SystemProxyConfig};
 use meow_edge_gui::types::{
     ConnectionView, ConsumerState, CredentialView, DeviceSessionView, IssuedCredential, JoinTerms,
-    LocalConfig, Screen, UsageDay, UsageView, WalletInfo,
+    LocalConfig, RoutingMode, Screen, UsageDay, UsageView, WalletInfo,
 };
 use meow_edge_gui::ui::{Busy, Model, Msg};
 use meow_edge_gui::{brand, design};
@@ -2412,4 +2412,101 @@ fn system_proxy_crash_restore_preserves_user_bypass_edits() {
     assert!(!restored.enabled);
     assert_eq!(restored.bypass, format!("{};*.user-added", os.bypass));
     assert!(bridge.proxy_restore.lock().unwrap().is_none());
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn system_proxy_direct_suffix_hot_swaps_without_disconnect() {
+    let (mut h, bridge, hash) = connect_with_funded_credential();
+    enable_system_proxy(&mut h);
+    let addr = h.app().local_proxy_addr.unwrap();
+    assert!(has(&h, "本机路由范围"));
+
+    // Switching routing scope must not rebuild the forwarder or drop the OS proxy.
+    h.update(Msg::ConsumerRoutingMode(RoutingMode::CustomDirect));
+    flush(&mut h);
+    assert!(h.app().system_proxy_enabled);
+    assert_eq!(h.app().local_proxy_addr, Some(addr));
+    assert!(bridge.system_proxy.lock().unwrap().enabled);
+
+    h.update(Msg::ConsumerDirectSuffixInput("EXAMPLE.COM".into()));
+    h.update(Msg::ConsumerDirectSuffixAdd("EXAMPLE.COM".into()));
+    flush(&mut h);
+    let state = bridge.consumer_state.lock().unwrap().clone().unwrap();
+    assert_eq!(state.routing.mode, RoutingMode::CustomDirect);
+    assert_eq!(state.routing.direct_suffixes, vec!["example.com"]);
+    assert!(h.app().direct_suffix_input.is_empty());
+    assert!(h.app().tray_state().status.contains("直连 1 条"));
+    assert!(bridge.system_proxy.lock().unwrap().enabled);
+    assert_eq!(h.app().local_proxy_addr, Some(addr));
+    assert!(has(&h, "*.example.com"));
+
+    h.update(Msg::ConsumerDirectSuffixAdd("*.bad".into()));
+    flush(&mut h);
+    assert!(h
+        .app()
+        .consumer_error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("不支持通配符"));
+    assert_eq!(
+        bridge
+            .consumer_state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .routing
+            .direct_suffixes
+            .len(),
+        1
+    );
+
+    // Rotating credentials preserves the local routing configuration (S18 + S12).
+    h.update(Msg::ConsumerRotateCredential(hash));
+    flush(&mut h);
+    assert_eq!(
+        bridge
+            .consumer_state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .routing
+            .direct_suffixes,
+        vec!["example.com"]
+    );
+    assert!(h.app().system_proxy_enabled);
+    assert_eq!(h.app().local_proxy_addr, Some(addr));
+
+    h.update(Msg::ConsumerDirectSuffixRemove("example.com".into()));
+    flush(&mut h);
+    assert!(bridge
+        .consumer_state
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .routing
+        .direct_suffixes
+        .is_empty());
+
+    h.update(Msg::ConsumerRoutingMode(RoutingMode::BypassOnly));
+    flush(&mut h);
+    assert_eq!(
+        bridge
+            .consumer_state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .routing
+            .mode,
+        RoutingMode::BypassOnly
+    );
+    assert!(h.app().tray_state().status.contains("内网直通"));
+
+    h.update(Msg::ConsumerSystemProxyDisable);
+    flush(&mut h);
+    assert!(!bridge.system_proxy.lock().unwrap().enabled);
 }

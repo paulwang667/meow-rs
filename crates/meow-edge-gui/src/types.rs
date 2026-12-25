@@ -100,6 +100,23 @@ mod tests {
         modern.device_token = "dev-new".into();
         assert_eq!(modern.auth_token(), "dev-new");
     }
+
+    #[test]
+    fn consumer_state_loads_legacy_json_without_routing() {
+        let legacy = r#"{"version":1,"account_id":"acct_a","credential_hash":"cred_a","proxy_user":"cred_a","proxy_pass":"ps_secret","endpoint":"proxy.example.com","port":443,"issued_ts_ms":1,"system_proxy_enabled":false}"#;
+        let state: ConsumerState = serde_json::from_str(legacy).unwrap();
+        assert!(state.has_secret());
+        assert_eq!(state.routing.mode, RoutingMode::BypassOnly);
+        assert!(state.routing.direct_suffixes.is_empty());
+        assert!(!format!("{state:?}").contains("ps_secret"));
+
+        let mut updated = state.clone();
+        updated.routing.insert_suffix("example.com").unwrap();
+        updated.routing.mode = RoutingMode::CustomDirect;
+        let encoded = serde_json::to_string(&updated).unwrap();
+        let reloaded: ConsumerState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(reloaded, updated);
+    }
 }
 
 /// Read-only wallet summary returned by `GET /api/v1/billing/wallet/summary`.
@@ -131,6 +148,104 @@ pub struct DeviceSessionView {
     pub scope: Vec<String>,
 }
 
+/// Maximum number of user-configured direct-connect domain suffixes.
+pub const MAX_DIRECT_SUFFIXES: usize = 50;
+
+/// Local-only routing scope for the loopback proxy forwarder. Never uploaded
+/// to the platform and never part of the `connection` response contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingMode {
+    #[default]
+    BypassOnly,
+    CustomDirect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoutingConfig {
+    pub mode: RoutingMode,
+    /// Lowercase domain suffixes such as `example.com` or `corp.internal`.
+    /// Suffix-boundary matching only; no wildcards, CIDRs, regex or ports.
+    pub direct_suffixes: Vec<String>,
+}
+
+impl RoutingConfig {
+    /// Validate and normalize a single user-entered suffix.
+    pub fn validate_suffix(input: &str) -> Result<String, String> {
+        let suffix = input.trim().to_ascii_lowercase();
+        if suffix.is_empty() {
+            return Err("请输入直连域名后缀。".into());
+        }
+        if suffix.len() > 253 {
+            return Err("域名后缀过长。".into());
+        }
+        if suffix.parse::<std::net::Ipv4Addr>().is_ok()
+            || suffix.parse::<std::net::Ipv6Addr>().is_ok()
+        {
+            return Err("请填写域名后缀，不要填写 IP 地址。".into());
+        }
+        let Some((_, tld)) = suffix.rsplit_once('.') else {
+            return Err("请填写完整域名后缀，例如 example.com。".into());
+        };
+        if tld.is_empty() {
+            return Err("域名后缀格式不正确。".into());
+        }
+        for label in suffix.split('.') {
+            if label.is_empty() || label.len() > 63 {
+                return Err("域名后缀格式不正确。".into());
+            }
+            if !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                || label.starts_with('-')
+                || label.ends_with('-')
+            {
+                return Err("仅支持小写字母、数字与连字符，不支持通配符或端口。".into());
+            }
+        }
+        Ok(suffix)
+    }
+
+    pub fn insert_suffix(&mut self, input: &str) -> Result<(), String> {
+        let suffix = Self::validate_suffix(input)?;
+        if self.direct_suffixes.iter().any(|s| s == &suffix) {
+            return Err("该直连域名已在列表中。".into());
+        }
+        if self.direct_suffixes.len() >= MAX_DIRECT_SUFFIXES {
+            return Err(format!("直连域名最多 {MAX_DIRECT_SUFFIXES} 条。"));
+        }
+        self.direct_suffixes.push(suffix);
+        Ok(())
+    }
+
+    pub fn remove_suffix(&mut self, input: &str) {
+        let suffix = input.trim().to_ascii_lowercase();
+        self.direct_suffixes.retain(|s| s != &suffix);
+    }
+
+    /// Suffix-boundary match against a hostname (never an IP literal).
+    pub fn matches_direct(&self, host: &str) -> bool {
+        if self.mode != RoutingMode::CustomDirect {
+            return false;
+        }
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty()
+            || host.parse::<std::net::Ipv4Addr>().is_ok()
+            || host.parse::<std::net::Ipv6Addr>().is_ok()
+        {
+            return false;
+        }
+        self.direct_suffixes
+            .iter()
+            .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+    }
+
+    pub fn is_direct_enabled(&self) -> bool {
+        self.mode == RoutingMode::CustomDirect && !self.direct_suffixes.is_empty()
+    }
+}
+
 /// Local 0600 state for the desktop consumer mode
 /// (`~/.meow/consumer-state.json`). `proxy_pass` is the only plaintext secret
 /// stored here; `Debug` deliberately redacts it.
@@ -146,6 +261,7 @@ pub struct ConsumerState {
     pub port: u16,
     pub issued_ts_ms: u64,
     pub system_proxy_enabled: bool,
+    pub routing: RoutingConfig,
 }
 
 impl Default for ConsumerState {
@@ -160,6 +276,7 @@ impl Default for ConsumerState {
             port: 443,
             issued_ts_ms: 0,
             system_proxy_enabled: false,
+            routing: RoutingConfig::default(),
         }
     }
 }
@@ -176,6 +293,7 @@ impl std::fmt::Debug for ConsumerState {
             .field("port", &self.port)
             .field("issued_ts_ms", &self.issued_ts_ms)
             .field("system_proxy_enabled", &self.system_proxy_enabled)
+            .field("routing", &self.routing)
             .finish()
     }
 }

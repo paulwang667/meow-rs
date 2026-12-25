@@ -343,12 +343,15 @@ pub fn enable(
     }
 
     let current = bridge.read_system_proxy()?;
-    let forwarder = Arc::new(LocalProxyForwarder::start(ProxyCredentials {
-        endpoint: endpoint.to_owned(),
-        port,
-        proxy_user: state.proxy_user.clone(),
-        proxy_pass: state.proxy_pass.clone(),
-    })?);
+    let forwarder = Arc::new(LocalProxyForwarder::start_with_routing(
+        ProxyCredentials {
+            endpoint: endpoint.to_owned(),
+            port,
+            proxy_user: state.proxy_user.clone(),
+            proxy_pass: state.proxy_pass.clone(),
+        },
+        state.routing.clone(),
+    )?);
     let local_addr = forwarder.addr();
     let local_host = local_addr.ip().to_string();
     let local_port = local_addr.port();

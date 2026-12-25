@@ -9,7 +9,7 @@ use fenestra::prelude::*;
 use crate::brand;
 use crate::design::*;
 use crate::icons;
-use crate::types::Screen;
+use crate::types::{RoutingMode, Screen, MAX_DIRECT_SUFFIXES};
 use crate::ui::{Busy, Model, Msg};
 
 const PRIVACY_LINE: &str =
@@ -971,6 +971,76 @@ fn connect_view(m: &Model) -> Element<Msg> {
         ));
     }
     children.push(section("系统代理", proxy_rows));
+
+    let mut routing_rows: Vec<Element<Msg>> = vec![secondary_text(
+        "仅作用于本机，不上传平台；直连地址不经过平台，也不消耗积分。",
+    )];
+    if let Some(local_state) = local {
+        let routing = &local_state.routing;
+        routing_rows.push(
+            row().gap(SP2).children([
+                Element::<Msg>::from(
+                    icon_action(icons::check::<Msg>(), "内网直通（默认）")
+                        .variant(if routing.mode == RoutingMode::BypassOnly {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .disabled(blocked || routing.mode == RoutingMode::BypassOnly)
+                        .on_click(Msg::ConsumerRoutingMode(RoutingMode::BypassOnly)),
+                ),
+                Element::<Msg>::from(
+                    icon_action(icons::link::<Msg>(), "自定义直连域名")
+                        .variant(if routing.mode == RoutingMode::CustomDirect {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .disabled(blocked || routing.mode == RoutingMode::CustomDirect)
+                        .on_click(Msg::ConsumerRoutingMode(RoutingMode::CustomDirect)),
+                ),
+            ]),
+        );
+        if routing.mode == RoutingMode::CustomDirect {
+            routing_rows.push(secondary_text(&format!(
+                "命中以下域名后缀及其子域名时直连，最多 {MAX_DIRECT_SUFFIXES} 条；仅支持域名后缀，不含 IP："
+            )));
+            for suffix in &routing.direct_suffixes {
+                routing_rows.push(
+                    row().w_full().gap(SP2).items_center().children([
+                        secondary_text(&format!("*.{suffix}")).grow(),
+                        Element::<Msg>::from(
+                            icon_action(icons::x::<Msg>(), "移除")
+                                .variant(ButtonVariant::Ghost)
+                                .disabled(blocked)
+                                .on_click(Msg::ConsumerDirectSuffixRemove(suffix.clone())),
+                        ),
+                    ]),
+                );
+            }
+            if routing.direct_suffixes.is_empty() {
+                routing_rows.push(secondary_text("尚未添加直连域名；当前仍全部经平台代理。"));
+            }
+            routing_rows.push(
+                row().w_full().gap(SP2).items_center().children([
+                    Element::<Msg>::from(
+                        text_input(m.direct_suffix_input.clone())
+                            .placeholder("例如 example.com")
+                            .on_submit(Msg::ConsumerDirectSuffixAdd(m.direct_suffix_input.clone()))
+                            .on_input(Msg::ConsumerDirectSuffixInput),
+                    )
+                    .grow(),
+                    Element::<Msg>::from(
+                        icon_action(icons::check::<Msg>(), "添加直连域名")
+                            .variant(ButtonVariant::Secondary)
+                            .disabled(blocked)
+                            .on_click(Msg::ConsumerDirectSuffixAdd(m.direct_suffix_input.clone())),
+                    ),
+                ]),
+            );
+        }
+    }
+    children.push(section("本机路由范围", routing_rows));
 
     let available = m.wallet_loaded.then_some(m.wallet.available);
     let consumer_available = conn

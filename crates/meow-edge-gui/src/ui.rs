@@ -11,7 +11,7 @@ use crate::local_proxy::{LocalProxyForwarder, ProxyCredentials};
 use crate::system_proxy::{self, RestoreOutcome};
 use crate::types::{
     ConnectionView, ConsumerState, DeviceSessionView, IssuedCredential, JoinTerms, LocalConfig,
-    Screen, UsageView, WalletInfo,
+    RoutingConfig, RoutingMode, Screen, UsageView, WalletInfo,
 };
 use crate::views;
 
@@ -112,6 +112,11 @@ pub enum Msg {
     ConsumerSystemProxyEnabled(Result<system_proxy::EnabledProxy, String>),
     ConsumerSystemProxyDisable,
     ConsumerSystemProxyDisabled(Result<RestoreOutcome, String>),
+    // --- Desktop consumer mode (phase 3.2: local direct-suffix routing) ---
+    ConsumerRoutingMode(RoutingMode),
+    ConsumerDirectSuffixInput(String),
+    ConsumerDirectSuffixAdd(String),
+    ConsumerDirectSuffixRemove(String),
     OpenPortal,
 }
 
@@ -205,6 +210,8 @@ pub struct Model {
     pub local_proxy_addr: Option<SocketAddr>,
     /// Owns the loopback forwarder while the OS proxy is enabled.
     pub local_proxy: Option<Arc<LocalProxyForwarder>>,
+    /// Draft input for adding a custom direct-connect domain suffix.
+    pub direct_suffix_input: String,
 }
 
 impl Default for Model {
@@ -272,6 +279,7 @@ impl Model {
             confirm_system_proxy: false,
             local_proxy_addr: None,
             local_proxy: None,
+            direct_suffix_input: String::new(),
         }
     }
 
@@ -467,6 +475,29 @@ impl Model {
     /// Issue or rotate a consumer credential and persist the one-time
     /// plaintext password into the 0600 local state file inside the worker
     /// thread; the plaintext never enters an error banner or log.
+    /// Persist a local routing change atomically (0600) and hot-swap it into
+    /// the running loopback forwarder without tearing down the OS proxy.
+    fn apply_routing_update(&mut self, routing: RoutingConfig) {
+        let Some(mut state) = self.consumer_state.clone() else {
+            self.consumer_error = Some("请先签发消费凭证，再调整本机路由范围。".into());
+            return;
+        };
+        state.routing = routing;
+        if let Err(err) = self.bridge.save_consumer_state(&state) {
+            self.consumer_error = Some(err);
+            return;
+        }
+        if let Some(forwarder) = &self.local_proxy {
+            if let Err(err) = forwarder.update_routing(state.routing.clone()) {
+                self.consumer_error = Some(err);
+                return;
+            }
+        }
+        self.consumer_state = Some(state);
+        self.consumer_error = None;
+        self.consumer_notice = Some("本机路由范围已更新，系统代理保持连接。".into());
+    }
+
     fn consumer_credential_cmd(&self, rotate: Option<String>) -> Cmd<Msg> {
         let Some(cfg) = self.config.clone() else {
             return Cmd::none();
@@ -490,6 +521,11 @@ impl Model {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64,
+            routing: self
+                .consumer_state
+                .as_ref()
+                .map(|s| s.routing.clone())
+                .unwrap_or_default(),
             ..Default::default()
         };
         self.spawn(
@@ -1487,6 +1523,53 @@ impl Model {
                 self.consumer_error = Some(err);
                 Cmd::none()
             }
+            Msg::ConsumerRoutingMode(mode) => {
+                if !self.consumer_guard() {
+                    return Cmd::none();
+                }
+                let Some(state) = self.consumer_state.as_ref() else {
+                    self.consumer_error = Some("请先签发消费凭证，再调整本机路由范围。".into());
+                    return Cmd::none();
+                };
+                let mut routing = state.routing.clone();
+                routing.mode = mode;
+                self.apply_routing_update(routing);
+                Cmd::none()
+            }
+            Msg::ConsumerDirectSuffixInput(value) => {
+                self.direct_suffix_input = value;
+                Cmd::none()
+            }
+            Msg::ConsumerDirectSuffixAdd(input) => {
+                if !self.consumer_guard() {
+                    return Cmd::none();
+                }
+                let Some(state) = self.consumer_state.as_ref() else {
+                    self.consumer_error = Some("请先签发消费凭证，再调整本机路由范围。".into());
+                    return Cmd::none();
+                };
+                let mut routing = state.routing.clone();
+                if let Err(err) = routing.insert_suffix(&input) {
+                    self.consumer_error = Some(err);
+                    return Cmd::none();
+                }
+                routing.mode = RoutingMode::CustomDirect;
+                self.direct_suffix_input.clear();
+                self.apply_routing_update(routing);
+                Cmd::none()
+            }
+            Msg::ConsumerDirectSuffixRemove(input) => {
+                if !self.consumer_guard() {
+                    return Cmd::none();
+                }
+                let Some(state) = self.consumer_state.as_ref() else {
+                    return Cmd::none();
+                };
+                let mut routing = state.routing.clone();
+                routing.remove_suffix(&input);
+                self.apply_routing_update(routing);
+                Cmd::none()
+            }
             Msg::OpenPortal => {
                 let Some(cfg) = self.config.as_ref() else {
                     return Cmd::none();
@@ -1579,7 +1662,18 @@ impl Model {
             "后台服务未运行".into()
         };
         if self.system_proxy_enabled {
-            format!("{base} · 系统代理已开启")
+            match self.consumer_state.as_ref().map(|s| &s.routing) {
+                Some(routing)
+                    if routing.mode == RoutingMode::CustomDirect
+                        && !routing.direct_suffixes.is_empty() =>
+                {
+                    format!(
+                        "{base} · 系统代理已开启 · 直连 {} 条",
+                        routing.direct_suffixes.len()
+                    )
+                }
+                _ => format!("{base} · 系统代理已开启 · 内网直通"),
+            }
         } else {
             base
         }
