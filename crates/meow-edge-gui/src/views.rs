@@ -929,7 +929,7 @@ fn connect_view(m: &Model) -> Element<Msg> {
             PanelTone::Accent,
             icons::info::<Msg>(),
             "开启系统代理前请确认",
-            "将修改本机 HTTP/HTTPS 代理设置，仅影响当前设备，可随时一键还原；不会申请管理员权限、不改路由器、不装 TUN。若系统弹出授权提示，请自行决定是否允许。",
+            "将修改本机 HTTP/HTTPS 代理设置与代理例外列表，仅影响当前设备，可随时一键还原；本机与内网地址保持直通，原有例外条目不会删除，直连地址不经过平台也不消耗积分。不会申请管理员权限、不改路由器、不装 TUN。若系统弹出授权提示，请自行决定是否允许。",
             None,
         ));
         proxy_rows.push(
@@ -951,7 +951,7 @@ fn connect_view(m: &Model) -> Element<Msg> {
         );
     } else if m.system_proxy_enabled {
         proxy_rows.push(secondary_text(
-            "系统代理已指向本机转发端口，代理密码不会写入系统设置；切换回贡献模式、吊销凭证或退出时会自动还原。",
+            "系统代理已指向本机转发端口，本机与内网地址直通，代理密码不会写入系统设置；切换回贡献模式、吊销凭证或退出时会自动还原。",
         ));
         proxy_rows.push(Element::<Msg>::from(
             icon_action(icons::x::<Msg>(), "断开系统代理")

@@ -1446,7 +1446,7 @@ impl Model {
                     state.system_proxy_enabled = true;
                 }
                 self.consumer_notice = Some(
-                    "系统代理已开启，浏览器将走本机转发；切换回贡献模式或退出时会自动还原。".into(),
+                    "系统代理已开启（本机与内网地址保持直通），浏览器将走本机转发；切换回贡献模式或退出时会自动还原。".into(),
                 );
                 self.consumer_data_cmd()
             }
@@ -1472,6 +1472,9 @@ impl Model {
                     RestoreOutcome::NoSnapshot => "系统代理已断开。".into(),
                     RestoreOutcome::Restored | RestoreOutcome::AlreadyRestored => {
                         "系统代理已断开，原设置已还原。".into()
+                    }
+                    RestoreOutcome::RestoredPreservingBypass => {
+                        "系统代理已断开，已还原代理开关并保留您手动调整的代理例外列表。".into()
                     }
                     RestoreOutcome::OwnedByOther => {
                         "系统代理已被其他软件接管，本机转发已停止，未覆盖对方设置。".into()

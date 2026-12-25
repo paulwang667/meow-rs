@@ -2344,3 +2344,72 @@ fn system_proxy_rotates_in_place_and_restores_on_revoke_or_mode_switch() {
     assert!(!bridge.system_proxy.lock().unwrap().enabled);
     assert!(bridge.proxy_restore.lock().unwrap().is_none());
 }
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn system_proxy_managed_bypass_and_manual_edit_preservation() {
+    let (mut h, bridge, _) = connect_with_funded_credential();
+    {
+        let mut cfg = bridge.system_proxy.lock().unwrap();
+        cfg.bypass = "localhost;*.corp.internal".into();
+    }
+
+    enable_system_proxy(&mut h);
+    let os = bridge.system_proxy.lock().unwrap().clone();
+    assert_eq!(os.bypass, "localhost;*.corp.internal;127.0.0.1;::1;*.local");
+    let snapshot = bridge.proxy_restore.lock().unwrap().clone().unwrap();
+    assert_eq!(snapshot.version, 2);
+    assert_eq!(snapshot.original.bypass, "localhost;*.corp.internal");
+    assert_eq!(snapshot.effective_bypass, os.bypass);
+    assert_eq!(snapshot.managed_bypass, "127.0.0.1;::1;*.local");
+
+    // User edits the bypass list while our loopback is enabled (S14): disable
+    // must restore the proxy switch without overwriting the user's edit.
+    {
+        let mut cfg = bridge.system_proxy.lock().unwrap();
+        cfg.bypass = format!("{};*.user-added", os.bypass);
+    }
+    h.update(Msg::ConsumerSystemProxyDisable);
+    flush(&mut h);
+    let restored = bridge.system_proxy.lock().unwrap().clone();
+    assert!(!restored.enabled);
+    assert_eq!(
+        restored.bypass,
+        "localhost;*.corp.internal;127.0.0.1;::1;*.local;*.user-added"
+    );
+    assert!(h
+        .app()
+        .consumer_notice
+        .as_deref()
+        .unwrap_or_default()
+        .contains("保留您手动调整的代理例外"));
+    assert!(bridge.proxy_restore.lock().unwrap().is_none());
+
+    // With no manual edits, disable restores the exact effective bypass.
+    enable_system_proxy(&mut h);
+    let before = bridge.system_proxy.lock().unwrap().clone();
+    h.update(Msg::ConsumerSystemProxyDisable);
+    flush(&mut h);
+    assert_eq!(bridge.system_proxy.lock().unwrap().bypass, before.bypass);
+    assert!(!bridge.system_proxy.lock().unwrap().enabled);
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn system_proxy_crash_restore_preserves_user_bypass_edits() {
+    let (mut h, bridge, _) = connect_with_funded_credential();
+    enable_system_proxy(&mut h);
+    let os = bridge.system_proxy.lock().unwrap().clone();
+    {
+        let mut cfg = bridge.system_proxy.lock().unwrap();
+        cfg.bypass = format!("{};*.user-added", os.bypass);
+    }
+    std::mem::forget(h);
+
+    let mut recovered = Model::with_bridge(bridge.clone());
+    recovered.bootstrap();
+    let restored = bridge.system_proxy.lock().unwrap().clone();
+    assert!(!restored.enabled);
+    assert_eq!(restored.bypass, format!("{};*.user-added", os.bypass));
+    assert!(bridge.proxy_restore.lock().unwrap().is_none());
+}

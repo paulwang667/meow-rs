@@ -16,6 +16,65 @@ use crate::bridge::{save_json_private, Bridge};
 use crate::local_proxy::{LocalProxyForwarder, ProxyCredentials};
 use crate::types::{ConnectionView, ConsumerState};
 
+/// Loopback and local-network destinations that must never be sent to the
+/// remote consumer proxy. Applied on top of (never replacing) user bypass
+/// entries; see `docs/specs/desktop-consumer-mode-phase3-design.md` §5.2.
+pub const MANAGED_BYPASS: &[&str] = &["localhost", "127.0.0.1", "::1", "*.local"];
+
+/// Normalize a semicolon-separated bypass string into trimmed, deduplicated,
+/// case-insensitive entries while preserving the original order.
+fn normalized_bypass_entries(bypass: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in bypass.split(';') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(entry))
+        {
+            out.push(entry.to_owned());
+        }
+    }
+    out
+}
+
+/// Merge client-managed bypass entries with the user's original list without
+/// removing or rewriting any user entry. Canonical form is `;`-separated.
+pub fn merge_bypass(user_bypass: &str, managed: &[&str]) -> String {
+    let mut out = normalized_bypass_entries(user_bypass);
+    for entry in managed {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(entry))
+        {
+            out.push((*entry).to_owned());
+        }
+    }
+    out.join(";")
+}
+
+/// The subset of `MANAGED_BYPASS` not already present in the user's bypass.
+/// Recorded in the restore snapshot so we can tell what we added.
+pub fn managed_bypass_for(user_bypass: &str) -> String {
+    let user = normalized_bypass_entries(user_bypass);
+    let added: Vec<&str> = MANAGED_BYPASS
+        .iter()
+        .copied()
+        .filter(|entry| !user.iter().any(|u| u.eq_ignore_ascii_case(entry)))
+        .collect();
+    added.join(";")
+}
+
+fn same_bypass(left: &str, right: &str) -> bool {
+    normalized_bypass_entries(left) == normalized_bypass_entries(right)
+}
+
 /// Snapshot of the OS HTTP/HTTPS proxy configuration we are allowed to touch.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -23,7 +82,8 @@ pub struct SystemProxyConfig {
     pub enabled: bool,
     pub host: String,
     pub port: u16,
-    /// Windows `ProxyOverride`; macOS leaves user-defined bypass domains alone.
+    /// Canonical `;`-separated bypass list (Windows `ProxyOverride`, macOS
+    /// `-getproxybypassdomains` joined with `;`).
     pub bypass: String,
 }
 
@@ -35,6 +95,11 @@ pub struct ProxyRestoreSnapshot {
     pub original: SystemProxyConfig,
     pub local_host: String,
     pub local_port: u16,
+    /// Entries added by the client on top of `original.bypass` (v2).
+    pub managed_bypass: String,
+    /// Full bypass written to the OS when the snapshot was taken (v2).
+    /// Used to detect user edits made while the proxy was enabled.
+    pub effective_bypass: String,
     pub written_ts_ms: u64,
     pub pid: u32,
 }
@@ -42,10 +107,12 @@ pub struct ProxyRestoreSnapshot {
 impl Default for ProxyRestoreSnapshot {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: 2,
             original: SystemProxyConfig::default(),
             local_host: "127.0.0.1".into(),
             local_port: 0,
+            managed_bypass: String::new(),
+            effective_bypass: String::new(),
             written_ts_ms: 0,
             pid: 0,
         }
@@ -54,8 +121,12 @@ impl Default for ProxyRestoreSnapshot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreAction {
-    /// Current OS proxy still points at our loopback forwarder; restore now.
+    /// Current OS proxy still points at our loopback forwarder and the bypass
+    /// list is untouched; restore the original settings including bypass.
     Restore,
+    /// Still our loopback, but the user edited the bypass list in the meantime:
+    /// restore the proxy switch/host/port while preserving their bypass edits.
+    RestorePreserveBypass,
     /// OS proxy already equals the original settings; only clear the snapshot.
     AlreadyRestored,
     /// Another program took over the OS proxy; do not overwrite it.
@@ -66,6 +137,7 @@ pub enum RestoreAction {
 pub enum RestoreOutcome {
     NoSnapshot,
     Restored,
+    RestoredPreservingBypass,
     AlreadyRestored,
     OwnedByOther,
 }
@@ -109,8 +181,23 @@ pub fn restore_action(
         && current.host.eq_ignore_ascii_case(&snapshot.local_host)
         && current.port == snapshot.local_port
     {
-        RestoreAction::Restore
-    } else if current == &snapshot.original {
+        // v1 snapshots did not manage bypass; their expected bypass equals the
+        // original one. v2 records the exact list written to the OS.
+        let expected = if snapshot.version >= 2 {
+            snapshot.effective_bypass.as_str()
+        } else {
+            snapshot.original.bypass.as_str()
+        };
+        if same_bypass(&current.bypass, expected) {
+            RestoreAction::Restore
+        } else {
+            RestoreAction::RestorePreserveBypass
+        }
+    } else if current.enabled == snapshot.original.enabled
+        && current.host.eq_ignore_ascii_case(&snapshot.original.host)
+        && current.port == snapshot.original.port
+        && same_bypass(&current.bypass, &snapshot.original.bypass)
+    {
         RestoreAction::AlreadyRestored
     } else {
         RestoreAction::OwnedByOther
@@ -120,7 +207,7 @@ pub fn restore_action(
 pub fn load_restore_snapshot() -> Option<ProxyRestoreSnapshot> {
     let bytes = std::fs::read(restore_path()).ok()?;
     let snapshot: ProxyRestoreSnapshot = serde_json::from_slice(&bytes).ok()?;
-    (snapshot.version == 1).then_some(snapshot)
+    (snapshot.version == 1 || snapshot.version == 2).then_some(snapshot)
 }
 
 pub fn save_restore_snapshot(snapshot: &ProxyRestoreSnapshot) -> Result<(), String> {
@@ -139,9 +226,12 @@ pub fn new_snapshot(
     original: SystemProxyConfig,
     local_host: &str,
     local_port: u16,
+    effective_bypass: &str,
 ) -> ProxyRestoreSnapshot {
     ProxyRestoreSnapshot {
-        version: 1,
+        version: 2,
+        managed_bypass: managed_bypass_for(&original.bypass),
+        effective_bypass: effective_bypass.to_owned(),
         original,
         local_host: local_host.to_owned(),
         local_port,
@@ -170,6 +260,16 @@ pub fn restore_system_proxy_snapshot(bridge: &dyn Bridge) -> Result<RestoreOutco
         RestoreAction::Restore => {
             bridge.write_system_proxy(&snapshot.original)?;
             RestoreOutcome::Restored
+        }
+        RestoreAction::RestorePreserveBypass => {
+            // The user edited the bypass list while our loopback was enabled.
+            // Restore our proxy switch/host/port but never overwrite their edits.
+            let mut target = snapshot.original.clone();
+            if let Ok(value) = &current {
+                target.bypass = value.bypass.clone();
+            }
+            bridge.write_system_proxy(&target)?;
+            RestoreOutcome::RestoredPreservingBypass
         }
         RestoreAction::AlreadyRestored => RestoreOutcome::AlreadyRestored,
         RestoreAction::OwnedByOther => RestoreOutcome::OwnedByOther,
@@ -256,13 +356,14 @@ pub fn enable(
         return Err(conflict_message(&current));
     }
 
-    let snapshot = new_snapshot(current.clone(), &local_host, local_port);
+    let effective_bypass = merge_bypass(&current.bypass, MANAGED_BYPASS);
+    let snapshot = new_snapshot(current.clone(), &local_host, local_port, &effective_bypass);
     bridge.save_proxy_restore(&snapshot)?;
     let desired = SystemProxyConfig {
         enabled: true,
         host: local_host.clone(),
         port: local_port,
-        bypass: current.bypass.clone(),
+        bypass: effective_bypass,
     };
     if let Err(err) = bridge.write_system_proxy(&desired) {
         let _ = bridge.clear_proxy_restore();
@@ -384,10 +485,25 @@ mod macos {
         cfg
     }
 
+    fn parse_bypass(text: &str) -> String {
+        let entries: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| {
+                !line.is_empty()
+                    && !line.to_ascii_lowercase().contains("there aren't any")
+                    && !line.to_ascii_lowercase().contains("bypass domains")
+                    && !line.contains(char::is_whitespace)
+            })
+            .collect();
+        entries.join(";")
+    }
+
     pub fn read() -> Result<SystemProxyConfig, String> {
         let service = active_service()?;
         let web = parse_proxy(&run(&["-getwebproxy", &service])?);
         let secure = parse_proxy(&run(&["-getsecurewebproxy", &service])?);
+        let bypass = parse_bypass(&run(&["-getproxybypassdomains", &service])?);
         // Both HTTP and HTTPS proxies are managed together; if the user has
         // divergent settings, report them as occupied rather than guessing.
         if web.enabled != secure.enabled
@@ -401,10 +517,10 @@ mod macos {
                     web.host
                 },
                 port: if web.port != 0 { web.port } else { secure.port },
-                bypass: String::new(),
+                bypass,
             });
         }
-        Ok(web)
+        Ok(SystemProxyConfig { bypass, ..web })
     }
 
     pub fn write(config: &SystemProxyConfig) -> Result<(), String> {
@@ -415,11 +531,39 @@ mod macos {
             ("Off", String::new())
         };
         if config.enabled {
+            // Widen bypass before enabling the proxy so local/private traffic
+            // is never briefly routed to the remote consumer entry.
+            let mut args = vec!["-setproxybypassdomains", service.as_str()];
+            let entries = normalized_bypass_entries(&config.bypass);
+            if entries.is_empty() {
+                args.push("");
+            } else {
+                args.extend(entries.iter().map(String::as_str));
+            }
+            run(&args)?;
             run(&["-setwebproxy", &service, host, &port])?;
             run(&["-setsecurewebproxy", &service, host, &port])?;
         } else {
             run(&["-setwebproxy", &service, "Off"])?;
             run(&["-setsecurewebproxy", &service, "Off"])?;
+            // Skip the bypass write when it is already unchanged to avoid an
+            // unnecessary macOS authorization prompt on restore.
+            let current_bypass = run(&["-getproxybypassdomains", &service])
+                .ok()
+                .map(|text| parse_bypass(&text));
+            if current_bypass
+                .as_deref()
+                .is_none_or(|value| !same_bypass(value, &config.bypass))
+            {
+                let mut args = vec!["-setproxybypassdomains", service.as_str()];
+                let entries = normalized_bypass_entries(&config.bypass);
+                if entries.is_empty() {
+                    args.push("");
+                } else {
+                    args.extend(entries.iter().map(String::as_str));
+                }
+                run(&args)?;
+            }
         }
         Ok(())
     }
@@ -506,10 +650,10 @@ mod windows {
             .map_err(|e| format!("无法写入 ProxyEnable：{e}"))?;
         key.set_value("ProxyServer", &server)
             .map_err(|e| format!("无法写入 ProxyServer：{e}"))?;
-        if !config.bypass.is_empty() {
-            key.set_value("ProxyOverride", &config.bypass)
-                .map_err(|e| format!("无法写入 ProxyOverride：{e}"))?;
-        }
+        // Always write ProxyOverride, including the empty string: leaving a
+        // stale value would keep our managed bypass entries after restore.
+        key.set_value("ProxyOverride", &config.bypass)
+            .map_err(|e| format!("无法写入 ProxyOverride：{e}"))?;
         unsafe {
             InternetSetOptionW(
                 ptr::null_mut(),
@@ -548,20 +692,41 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_roundtrips_all_fields() {
+    fn merge_bypass_preserves_user_entries_and_deduplicates() {
+        let merged = merge_bypass("localhost; *.corp.internal ;localhost;", MANAGED_BYPASS);
+        assert_eq!(merged, "localhost;*.corp.internal;127.0.0.1;::1;*.local");
+        assert_eq!(
+            managed_bypass_for("localhost;*.corp.internal"),
+            "127.0.0.1;::1;*.local"
+        );
+        assert_eq!(managed_bypass_for(&merged), "");
+    }
+
+    #[test]
+    fn snapshot_roundtrips_all_fields_and_v1_stays_compatible() {
         let original = SystemProxyConfig {
             enabled: true,
             host: "10.0.0.1".into(),
             port: 3128,
             bypass: "localhost;*.internal".into(),
         };
-        let snapshot = new_snapshot(original.clone(), "127.0.0.1", 54321);
+        let effective = merge_bypass(&original.bypass, MANAGED_BYPASS);
+        let snapshot = new_snapshot(original.clone(), "127.0.0.1", 54321, &effective);
         let value = serde_json::to_vec(&snapshot).unwrap();
         let decoded: ProxyRestoreSnapshot = serde_json::from_slice(&value).unwrap();
         assert_eq!(decoded, snapshot);
+        assert_eq!(decoded.version, 2);
         assert_eq!(decoded.original, original);
+        assert_eq!(decoded.effective_bypass, effective);
+        assert_eq!(decoded.managed_bypass, "127.0.0.1;::1;*.local");
         assert_eq!(decoded.local_port, 54321);
         assert_eq!(decoded.pid, std::process::id());
+
+        let v1 = br#"{"version":1,"original":{"enabled":false,"host":"","port":0,"bypass":"localhost"},"local_host":"127.0.0.1","local_port":54321,"written_ts_ms":1,"pid":1}"#;
+        let legacy: ProxyRestoreSnapshot = serde_json::from_slice(v1).unwrap();
+        assert_eq!(legacy.version, 1);
+        assert_eq!(legacy.managed_bypass, "");
+        assert_eq!(legacy.effective_bypass, "");
     }
 
     #[test]
@@ -572,12 +737,13 @@ mod tests {
             port: 0,
             bypass: String::new(),
         };
-        let snapshot = new_snapshot(original.clone(), "127.0.0.1", 54321);
+        let effective = merge_bypass(&original.bypass, MANAGED_BYPASS);
+        let snapshot = new_snapshot(original.clone(), "127.0.0.1", 54321, &effective);
         let ours = SystemProxyConfig {
             enabled: true,
             host: "127.0.0.1".into(),
             port: 54321,
-            bypass: String::new(),
+            bypass: effective.clone(),
         };
         assert_eq!(restore_action(&ours, &snapshot), RestoreAction::Restore);
         assert_eq!(
@@ -588,11 +754,33 @@ mod tests {
             enabled: true,
             host: "127.0.0.1".into(),
             port: 7890,
-            bypass: String::new(),
+            bypass: effective,
         };
         assert_eq!(
             restore_action(&other, &snapshot),
             RestoreAction::OwnedByOther
+        );
+    }
+
+    #[test]
+    fn restore_action_preserves_user_bypass_edits() {
+        let original = SystemProxyConfig {
+            enabled: false,
+            host: String::new(),
+            port: 0,
+            bypass: "localhost;*.corp.internal".into(),
+        };
+        let effective = merge_bypass(&original.bypass, MANAGED_BYPASS);
+        let snapshot = new_snapshot(original.clone(), "127.0.0.1", 54321, &effective);
+        let edited = SystemProxyConfig {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port: 54321,
+            bypass: format!("{effective};*.user-added"),
+        };
+        assert_eq!(
+            restore_action(&edited, &snapshot),
+            RestoreAction::RestorePreserveBypass
         );
     }
 
