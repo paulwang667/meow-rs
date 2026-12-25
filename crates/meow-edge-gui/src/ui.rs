@@ -1,11 +1,14 @@
 //! Elm-shaped `Model` / `Msg` / `App` for the fenestra control panel.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fenestra::prelude::*;
 
 use crate::bridge::{Bridge, RealBridge};
+use crate::local_proxy::{LocalProxyForwarder, ProxyCredentials};
+use crate::system_proxy::{self, RestoreOutcome};
 use crate::types::{
     ConnectionView, ConsumerState, DeviceSessionView, IssuedCredential, JoinTerms, LocalConfig,
     Screen, UsageView, WalletInfo,
@@ -30,6 +33,7 @@ pub enum Busy {
     Revoke,
     Pairing,
     Consumer,
+    SystemProxy,
 }
 
 #[derive(Clone)]
@@ -101,6 +105,13 @@ pub enum Msg {
     ConsumerStateCleared(Result<(), String>),
     ConsumerCopyClash,
     ConsumerClashCopied(Result<(), String>),
+    // --- Desktop consumer mode (phase 2: system proxy switch) ---
+    ConsumerSystemProxyPrompt,
+    ConsumerSystemProxyCancel,
+    ConsumerSystemProxyEnable,
+    ConsumerSystemProxyEnabled(Result<system_proxy::EnabledProxy, String>),
+    ConsumerSystemProxyDisable,
+    ConsumerSystemProxyDisabled(Result<RestoreOutcome, String>),
     OpenPortal,
 }
 
@@ -186,6 +197,14 @@ pub struct Model {
     pub consumer_error: Option<String>,
     pub consumer_notice: Option<String>,
     pub clash_copied: bool,
+    /// Whether the OS HTTP/HTTPS proxy currently points at our loopback forwarder.
+    pub system_proxy_enabled: bool,
+    /// Inline confirmation before taking over OS proxy settings.
+    pub confirm_system_proxy: bool,
+    /// Loopback address of the active local HTTP proxy forwarder.
+    pub local_proxy_addr: Option<SocketAddr>,
+    /// Owns the loopback forwarder while the OS proxy is enabled.
+    pub local_proxy: Option<Arc<LocalProxyForwarder>>,
 }
 
 impl Default for Model {
@@ -249,10 +268,30 @@ impl Model {
             consumer_error: None,
             consumer_notice: None,
             clash_copied: false,
+            system_proxy_enabled: false,
+            confirm_system_proxy: false,
+            local_proxy_addr: None,
+            local_proxy: None,
         }
     }
 
     pub fn bootstrap(&mut self) {
+        // A leftover 0600 restore snapshot means the previous run may have
+        // exited abnormally while the OS proxy was enabled. Restore it before
+        // showing any UI, without overwriting a proxy owned by another app.
+        if self.bridge.load_proxy_restore().is_some() {
+            match system_proxy::restore_system_proxy_snapshot(self.bridge.as_ref()) {
+                Ok(RestoreOutcome::Restored) => {
+                    self.consumer_notice =
+                        Some("检测到上次可能异常退出，已自动还原系统代理设置。".into());
+                }
+                Ok(RestoreOutcome::OwnedByOther) => {
+                    self.consumer_notice =
+                        Some("系统代理已被其他软件接管，已清理本机还原快照。".into());
+                }
+                _ => {}
+            }
+        }
         if let Some(cfg) = self.bridge.load_config() {
             self.controller_url = cfg.controller_url.clone();
             self.config = Some(cfg);
@@ -483,10 +522,18 @@ impl Model {
         {
             self.clear_consumer_session();
             self.consumer_error = None;
-            return self.consumer_session_cmd();
+            let disable = self.system_proxy_disable_cmd();
+            return Cmd::batch([disable, self.consumer_session_cmd()]);
         }
         self.consumer_error = Some(err);
         Cmd::none()
+    }
+
+    fn system_proxy_disable_cmd(&self) -> Cmd<Msg> {
+        let bridge = Arc::clone(&self.bridge);
+        Cmd::task(move || {
+            Msg::ConsumerSystemProxyDisabled(system_proxy::disable_system_proxy(bridge.as_ref()))
+        })
     }
 
     fn consumer_guard(&mut self) -> bool {
@@ -497,6 +544,17 @@ impl Model {
         self.consumer_notice = None;
         self.clash_copied = false;
         true
+    }
+}
+
+impl Drop for Model {
+    fn drop(&mut self) {
+        // Window close (`CloseRequested`) drops the runner and hence the
+        // model; restore the OS proxy before releasing the loopback forwarder.
+        if self.system_proxy_enabled || self.bridge.load_proxy_restore().is_some() {
+            let _ = system_proxy::restore_system_proxy_snapshot(self.bridge.as_ref());
+        }
+        self.local_proxy.take();
     }
 }
 
@@ -888,8 +946,15 @@ impl Model {
                 if matches!(self.screen, Screen::Details | Screen::Connect) {
                     self.pairing_code = None;
                     self.pairing_copied = false;
+                    self.confirm_system_proxy = false;
                     self.show(Screen::Main);
-                    self.refresh_cmd()
+                    let disable = self
+                        .system_proxy_enabled
+                        .then(|| self.system_proxy_disable_cmd());
+                    match disable {
+                        Some(cmd) => Cmd::batch([cmd, self.refresh_cmd()]),
+                        None => self.refresh_cmd(),
+                    }
                 } else {
                     Cmd::none()
                 }
@@ -925,7 +990,13 @@ impl Model {
                 };
                 self.action_error = None;
                 self.busy = Some(Busy::Revoke);
-                self.spawn(move |bridge| bridge.revoke(&cfg), Msg::OptOutDone)
+                self.spawn(
+                    move |bridge| {
+                        let _ = system_proxy::disable_system_proxy(bridge.as_ref());
+                        bridge.revoke(&cfg)
+                    },
+                    Msg::OptOutDone,
+                )
             }
             Msg::OptOutDone(Ok(())) => {
                 self.busy = None;
@@ -951,6 +1022,10 @@ impl Model {
                 self.pairing_code = None;
                 self.pairing_copied = false;
                 self.consumer_state = None;
+                self.system_proxy_enabled = false;
+                self.confirm_system_proxy = false;
+                self.local_proxy_addr = None;
+                self.local_proxy = None;
                 let clear_cmd = self.spawn(
                     |bridge| bridge.clear_consumer_state(),
                     |_| Msg::ConsumerStateCleared(Ok(())),
@@ -1043,6 +1118,7 @@ impl Model {
                 self.consumer_notice = None;
                 self.consumer_terms_required = None;
                 self.clash_copied = false;
+                self.confirm_system_proxy = false;
                 self.consumer_state = self.bridge.load_consumer_state();
                 self.show(Screen::Connect);
                 let session_cmd = self.consumer_session_cmd();
@@ -1201,11 +1277,36 @@ impl Model {
             Msg::ConsumerCredentialIssued(Ok((_, state))) => {
                 self.busy = None;
                 if state.has_secret() {
+                    let mut rotated = None;
+                    if let (Some(forwarder), Some(conn)) = (&self.local_proxy, &self.connection) {
+                        let endpoint = if state.endpoint.is_empty() {
+                            conn.endpoint.as_str()
+                        } else {
+                            state.endpoint.as_str()
+                        };
+                        let port = if state.port == 0 {
+                            conn.port
+                        } else {
+                            state.port
+                        };
+                        rotated = Some(forwarder.update_credentials(ProxyCredentials {
+                            endpoint: endpoint.to_owned(),
+                            port,
+                            proxy_user: state.proxy_user.clone(),
+                            proxy_pass: state.proxy_pass.clone(),
+                        }));
+                    }
                     self.consumer_state = Some(state);
                     self.consumer_notice = Some(
                         "新密码已安全保存到本机；点击「复制连接配置」即可更新你的代理客户端。"
                             .into(),
                     );
+                    if rotated.is_some_and(|result| result.is_err()) {
+                        return Cmd::batch([
+                            self.system_proxy_disable_cmd(),
+                            self.consumer_data_cmd(),
+                        ]);
+                    }
                 } else {
                     self.consumer_error = Some("签发响应缺少一次性密码，请轮换凭证重试。".into());
                 }
@@ -1239,7 +1340,13 @@ impl Model {
                 self.busy = None;
                 self.consumer_state = None;
                 self.consumer_notice = Some("消费凭证已吊销，本机保存的密码已清除。".into());
-                self.consumer_data_cmd()
+                let disable = self
+                    .system_proxy_enabled
+                    .then(|| self.system_proxy_disable_cmd());
+                match disable {
+                    Some(cmd) => Cmd::batch([cmd, self.consumer_data_cmd()]),
+                    None => self.consumer_data_cmd(),
+                }
             }
             Msg::ConsumerCredentialChanged(Err(err)) => {
                 self.busy = None;
@@ -1268,6 +1375,113 @@ impl Model {
             }
             Msg::ConsumerClashCopied(Err(_)) => {
                 self.consumer_error = Some("复制失败，请检查系统剪贴板权限。".into());
+                Cmd::none()
+            }
+            Msg::ConsumerSystemProxyPrompt => {
+                if !self.consumer_guard() {
+                    return Cmd::none();
+                }
+                if !system_proxy::supported() {
+                    let endpoint = self
+                        .connection
+                        .as_ref()
+                        .map(|c| c.endpoint.as_str())
+                        .unwrap_or("<YOUR_ENDPOINT>");
+                    let port = self.connection.as_ref().map_or(443, |c| c.port);
+                    self.consumer_error = Some(system_proxy::manual_instructions(endpoint, port));
+                    return Cmd::none();
+                }
+                let Some(state) = self.consumer_state.as_ref().filter(|s| s.has_secret()) else {
+                    self.consumer_error = Some("请先签发消费凭证，再开启系统代理。".into());
+                    return Cmd::none();
+                };
+                let Some(conn) = self.connection.as_ref() else {
+                    self.consumer_error = Some("正在读取连接配置，请稍后再试。".into());
+                    return Cmd::none();
+                };
+                let available = conn
+                    .credentials
+                    .iter()
+                    .find(|cred| cred.credential_hash == state.credential_hash)
+                    .map(|cred| cred.available_points)
+                    .unwrap_or(0);
+                if available <= 0 {
+                    self.consumer_error =
+                        Some("消费凭证可用积分不足，请先划转额度再开启系统代理。".into());
+                    return Cmd::none();
+                }
+                self.confirm_system_proxy = true;
+                Cmd::none()
+            }
+            Msg::ConsumerSystemProxyCancel => {
+                self.confirm_system_proxy = false;
+                Cmd::none()
+            }
+            Msg::ConsumerSystemProxyEnable => {
+                self.confirm_system_proxy = false;
+                if !self.consumer_guard() {
+                    return Cmd::none();
+                }
+                let Some(state) = self.consumer_state.clone().filter(|s| s.has_secret()) else {
+                    self.consumer_error = Some("请先签发消费凭证，再开启系统代理。".into());
+                    return Cmd::none();
+                };
+                let Some(conn) = self.connection.clone() else {
+                    self.consumer_error = Some("正在读取连接配置，请稍后再试。".into());
+                    return Cmd::none();
+                };
+                self.busy = Some(Busy::SystemProxy);
+                self.spawn(
+                    move |bridge| system_proxy::enable(bridge.as_ref(), &state, &conn),
+                    Msg::ConsumerSystemProxyEnabled,
+                )
+            }
+            Msg::ConsumerSystemProxyEnabled(Ok(enabled)) => {
+                self.busy = None;
+                self.system_proxy_enabled = true;
+                self.confirm_system_proxy = false;
+                self.local_proxy_addr = Some(enabled.forwarder.addr());
+                self.local_proxy = Some(enabled.forwarder);
+                if let Some(state) = self.consumer_state.as_mut() {
+                    state.system_proxy_enabled = true;
+                }
+                self.consumer_notice = Some(
+                    "系统代理已开启，浏览器将走本机转发；切换回贡献模式或退出时会自动还原。".into(),
+                );
+                self.consumer_data_cmd()
+            }
+            Msg::ConsumerSystemProxyEnabled(Err(err)) => {
+                self.busy = None;
+                self.consumer_error = Some(err);
+                Cmd::none()
+            }
+            Msg::ConsumerSystemProxyDisable => {
+                if self.busy.is_some() {
+                    return Cmd::none();
+                }
+                self.busy = Some(Busy::SystemProxy);
+                self.system_proxy_disable_cmd()
+            }
+            Msg::ConsumerSystemProxyDisabled(Ok(outcome)) => {
+                self.busy = None;
+                self.system_proxy_enabled = false;
+                self.confirm_system_proxy = false;
+                self.local_proxy_addr = None;
+                self.local_proxy = None;
+                self.consumer_notice = Some(match outcome {
+                    RestoreOutcome::NoSnapshot => "系统代理已断开。".into(),
+                    RestoreOutcome::Restored | RestoreOutcome::AlreadyRestored => {
+                        "系统代理已断开，原设置已还原。".into()
+                    }
+                    RestoreOutcome::OwnedByOther => {
+                        "系统代理已被其他软件接管，本机转发已停止，未覆盖对方设置。".into()
+                    }
+                });
+                Cmd::none()
+            }
+            Msg::ConsumerSystemProxyDisabled(Err(err)) => {
+                self.busy = None;
+                self.consumer_error = Some(err);
                 Cmd::none()
             }
             Msg::OpenPortal => {
@@ -1299,7 +1513,10 @@ impl Model {
                 self.window_visible = false;
                 Cmd::none()
             }
-            Msg::TrayQuit => std::process::exit(0),
+            Msg::TrayQuit => {
+                let _ = system_proxy::disable_system_proxy(self.bridge.as_ref());
+                std::process::exit(0)
+            }
         }
     }
 
@@ -1333,32 +1550,35 @@ impl Model {
             .into(),
             toggle_enabled,
             hide_enabled: self.window_visible,
+            system_proxy_enabled: self.system_proxy_enabled,
         }
     }
 
     /// Plain-language state row for the tray (never exposes identifiers).
     fn tray_status_line(&self) -> String {
-        if self.config.is_none() {
-            return "尚未入网".into();
-        }
-        if let Some(status) = &self.edge_status {
+        let base = if self.config.is_none() {
+            "尚未入网".into()
+        } else if let Some(status) = &self.edge_status {
             if !status.running {
-                return "后台服务已停止".into();
+                "后台服务已停止".into()
+            } else if status.paused {
+                "已暂停".into()
+            } else if status.connected {
+                "运行中 · 正在贡献".into()
+            } else {
+                "运行中 · 正在连接".into()
             }
-            if status.paused {
-                return "已暂停".into();
-            }
-            if status.connected {
-                return "运行中 · 正在贡献".into();
-            }
-            return "运行中 · 正在连接".into();
+        } else if self.waiting_service {
+            "正在启动服务…".into()
+        } else if !self.status_checked {
+            "正在检查状态…".into()
+        } else {
+            "后台服务未运行".into()
+        };
+        if self.system_proxy_enabled {
+            format!("{base} · 系统代理已开启")
+        } else {
+            base
         }
-        if self.waiting_service {
-            return "正在启动服务…".into();
-        }
-        if !self.status_checked {
-            return "正在检查状态…".into();
-        }
-        "后台服务未运行".into()
     }
 }

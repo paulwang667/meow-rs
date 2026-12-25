@@ -17,6 +17,7 @@ const ID_STATUS: &str = "meow-tray-status";
 const ID_SHOW: &str = "meow-tray-show";
 const ID_HIDE: &str = "meow-tray-hide";
 const ID_TOGGLE: &str = "meow-tray-toggle";
+const ID_PROXY: &str = "meow-tray-proxy";
 const ID_QUIT: &str = "meow-tray-quit";
 
 /// Everything the tray menu mirrors from the app model.
@@ -30,6 +31,8 @@ pub struct TrayState {
     pub toggle_enabled: bool,
     /// Enabled only while the main window is visible.
     pub hide_enabled: bool,
+    /// Whether the OS proxy is currently enabled (drives the tray indicator).
+    pub system_proxy_enabled: bool,
 }
 
 /// Translate a tray menu id into the app message it dispatches.
@@ -38,6 +41,7 @@ pub fn menu_message(id: &str) -> Option<Msg> {
         ID_SHOW => Some(Msg::TrayShow),
         ID_HIDE => Some(Msg::TrayHide),
         ID_TOGGLE => Some(Msg::TogglePause),
+        ID_PROXY => Some(Msg::ConsumerSystemProxyDisable),
         ID_QUIT => Some(Msg::TrayQuit),
         _ => None,
     }
@@ -60,6 +64,7 @@ mod platform {
         icon: TrayIcon,
         status: MenuItem,
         toggle: MenuItem,
+        proxy: MenuItem,
         hide: MenuItem,
     }
 
@@ -101,6 +106,7 @@ mod platform {
         let show = MenuItem::with_id(ID_SHOW, "打开主界面", true, None);
         let hide = MenuItem::with_id(ID_HIDE, "隐藏到托盘", state.hide_enabled, None);
         let toggle = MenuItem::with_id(ID_TOGGLE, &state.toggle_label, state.toggle_enabled, None);
+        let proxy = MenuItem::with_id(ID_PROXY, "断开系统代理", state.system_proxy_enabled, None);
         let quit = MenuItem::with_id(ID_QUIT, "退出控制台", true, None);
 
         let menu = Menu::new();
@@ -110,6 +116,7 @@ mod platform {
             &show,
             &hide,
             &toggle,
+            &proxy,
             &PredefinedMenuItem::separator(),
             &quit,
         ])
@@ -130,6 +137,7 @@ mod platform {
                 icon: tray,
                 status,
                 toggle,
+                proxy,
                 hide,
             });
         });
@@ -146,6 +154,7 @@ mod platform {
             rt.status.set_text(&state.status);
             rt.toggle.set_text(&state.toggle_label);
             rt.toggle.set_enabled(state.toggle_enabled);
+            rt.proxy.set_enabled(state.system_proxy_enabled);
             rt.hide.set_enabled(state.hide_enabled);
             let _ = rt
                 .icon
@@ -178,6 +187,10 @@ mod tests {
         assert!(matches!(menu_message(ID_SHOW), Some(Msg::TrayShow)));
         assert!(matches!(menu_message(ID_HIDE), Some(Msg::TrayHide)));
         assert!(matches!(menu_message(ID_TOGGLE), Some(Msg::TogglePause)));
+        assert!(matches!(
+            menu_message(ID_PROXY),
+            Some(Msg::ConsumerSystemProxyDisable)
+        ));
         assert!(matches!(menu_message(ID_QUIT), Some(Msg::TrayQuit)));
         assert!(menu_message(ID_STATUS).is_none(), "status row is inert");
         assert!(menu_message("something-else").is_none());

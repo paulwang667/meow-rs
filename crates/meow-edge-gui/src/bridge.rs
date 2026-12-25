@@ -14,6 +14,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::prefs::{self, UiPrefs};
+use crate::system_proxy::{self, ProxyRestoreSnapshot, SystemProxyConfig};
 use crate::types::{
     ConnectionView, ConsumerState, DeviceSessionView, IssuedCredential, JoinTerms, LocalConfig,
     UsageView, WalletInfo,
@@ -100,6 +101,12 @@ pub trait Bridge: Send + Sync {
     fn load_consumer_state(&self) -> Option<ConsumerState>;
     fn save_consumer_state(&self, state: &ConsumerState) -> Result<(), String>;
     fn clear_consumer_state(&self) -> Result<(), String>;
+    /// OS proxy inspection / mutation and 0600 restore snapshot persistence.
+    fn read_system_proxy(&self) -> Result<SystemProxyConfig, String>;
+    fn write_system_proxy(&self, config: &SystemProxyConfig) -> Result<(), String>;
+    fn load_proxy_restore(&self) -> Option<ProxyRestoreSnapshot>;
+    fn save_proxy_restore(&self, snapshot: &ProxyRestoreSnapshot) -> Result<(), String>;
+    fn clear_proxy_restore(&self) -> Result<(), String>;
     /// Last chosen colour mode, if the user has picked one before.
     fn load_dark_mode(&self) -> Option<bool> {
         None
@@ -184,7 +191,7 @@ fn delete_json<T: DeserializeOwned>(url: &str, bearer: Option<&str>) -> Result<T
     serde_json::from_value(body).map_err(|_| "积分响应解析失败".to_owned())
 }
 
-fn save_json_private<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+pub(crate) fn save_json_private<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| format!("cannot create config dir: {e}"))?;
         #[cfg(unix)]
@@ -647,6 +654,26 @@ impl Bridge for RealBridge {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(format!("清除本地消费凭证失败：{err}")),
         }
+    }
+
+    fn read_system_proxy(&self) -> Result<SystemProxyConfig, String> {
+        system_proxy::read_system_proxy()
+    }
+
+    fn write_system_proxy(&self, config: &SystemProxyConfig) -> Result<(), String> {
+        system_proxy::write_system_proxy(config)
+    }
+
+    fn load_proxy_restore(&self) -> Option<ProxyRestoreSnapshot> {
+        system_proxy::load_restore_snapshot()
+    }
+
+    fn save_proxy_restore(&self, snapshot: &ProxyRestoreSnapshot) -> Result<(), String> {
+        system_proxy::save_restore_snapshot(snapshot)
+    }
+
+    fn clear_proxy_restore(&self) -> Result<(), String> {
+        system_proxy::clear_restore_snapshot()
     }
 
     fn load_dark_mode(&self) -> Option<bool> {

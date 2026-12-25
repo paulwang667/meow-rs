@@ -1,6 +1,6 @@
 # 喵节点桌面客户端「消费模式」设计规格（方案 B）
 
-- 状态：Implemented（阶段 1；第 11 节三项决策均按建议通过，阶段 2 未实现）
+- 状态：Implemented（阶段 1 + 阶段 2 系统代理开关；第 11 节三项决策均按建议通过，真机放行待物理验证）
 - 日期：2026-12-25
 - 适用包：`meow-edge-gui` + `meow-billing` + `meow-controller`
 - 上游规格：`docs/specs/account-system-design.md`、`docs/specs/consumption-loop-design.md`
@@ -241,25 +241,26 @@ fn clear_consumer_state(&self) -> Result<(), String>;
                   设备凭证被撤销 -----------> [消费模式锁定，提示在 /portal 重新配对]
 ```
 
-## 7. 阶段 2：系统代理开关（可选，需拍板）
+## 7. 阶段 2：系统代理开关（已实施）
 
-仅当第 11 节决策 1 放行后实施，且先 macOS / Windows，Linux 默认不自动改系统代理。
+决策 1 已放行，先 macOS / Windows，Linux 默认不自动改系统代理。
 
 ### 7.1 行为契约
 
-- **默认关闭**；用户点击「开启系统代理」前弹出明确说明：将修改本机 HTTP/HTTPS 代理设置、不会影响其他设备、可随时一键还原，并需用户二次确认。
+- **默认关闭**；用户点击「开启系统代理」前展示明确说明：将修改本机 HTTP/HTTPS 代理设置、不会影响其他设备、可随时一键还原，并需用户点击「确认开启」二次确认。
 - **前置检查**：确保已有 `proxy_pass` 落盘与 `available_points > 0`；检查当前系统代理设置，若已被其他软件占用则**拒绝覆盖**并提示冲突，除非用户先自行关闭对方。
-- **还原快照**：修改前先写 `~/.meow/proxy-restore.json`（0600），记录原 `enabled` / `host` / `port` / `bypass` 与写入时间、进程 PID。
-- **启动时崩溃恢复**：若上次快照存在且 `system_proxy_enabled == true`，说明上次可能异常退出，先按快照还原再询问用户是否重新开启。
-- **还原时机**：用户点「断开」、切换回贡献模式、点「退出并撤销授权」、进程收到 SIGINT/SIGTERM、检测到消费凭证被吊销或 `403 insufficient_scope` / `401 unauthorized` 时，自动还原快照。
-- **不申请管理员权限、不改路由器、不装 TUN/虚拟网卡**；若平台要求提权（如部分 macOS `networksetup` 场景），弹出系统原生授权说明，拒绝则保持未开启并给出手动代理配置指引。
+- **本地回环转发器**：系统代理设置本身在 Windows 不能携带账密、在 macOS 会把明文密码写入系统网络配置。因此客户端在 `127.0.0.1:<ephemeral port>` 启动轻量 HTTP 代理转发器，自动注入 `Proxy-Authorization: Basic <base64(proxy_user:proxy_pass)>` 并剥离客户端伪造的同名请求头，再转发至 `billing.consumption.portal_endpoint:portal_port`。系统代理只指向该回环端口，**明文密码不进入系统设置、不进日志**；密码轮换时只更新转发器内存凭据，不中断系统代理。
+- **还原快照**：修改前先写 `~/.meow/proxy-restore.json`（0600），记录原 `enabled` / `host` / `port` / `bypass`、本机回环 `local_host` / `local_port`、写入时间与进程 PID。还原前先比对当前系统代理：仍指向本机回环才写回原值；已被其他软件接管则只清理快照、不覆盖对方设置。
+- **启动时崩溃恢复**：若上次快照存在，说明上次可能异常退出，`Model::bootstrap()` 先按快照还原，并在连接模式显示「已自动还原系统代理设置」提示。
+- **还原时机**：用户点「断开」、切换回贡献模式、点「退出并撤销授权」、窗口关闭（`Drop for Model`）、托盘「退出控制台」、进程收到 SIGINT/SIGTERM（`ctrlc` 钩子）、检测到消费凭证被吊销或 `401 unauthorized` / `403 insufficient_scope` 时，自动还原快照并停止本机转发器。
+- **不申请管理员权限、不改路由器、不装 TUN/虚拟网卡**；若平台要求提权（如部分 macOS `networksetup` 场景），返回系统原生授权说明，拒绝则保持未开启并给出手动代理配置指引。
 
 ### 7.2 平台落点
 
 | 平台 | 写入方式 | 特殊约束 |
 |---|---|---|
-| macOS | `networksetup -setwebproxy` / `-setsecurewebproxy` 作用于当前活动网络服务；同样命令还原 | 活动服务识别、Wi-Fi/有线切换、可能触发系统授权；需 UP-01 真机验证 |
-| Windows | `HKCU\...\Internet Settings` 的 `ProxyEnable` / `ProxyServer` + `InternetSetOption` 通知 | 仅当前用户，不改 HKLM；需处理代理例外列表 |
+| macOS | `networksetup -setwebproxy` / `-setsecurewebproxy` 作用于当前活动网络服务，指向本机回环；同样命令还原 | 活动服务识别、Wi-Fi/有线切换、可能触发系统授权；需 UP-01 真机验证 |
+| Windows | `HKCU\...\Internet Settings` 的 `ProxyEnable` / `ProxyServer` + `InternetSetOptionW` 通知，指向本机回环 | 仅当前用户，不改 HKLM；保留原 `ProxyOverride`；需真机验证 |
 | Linux | 默认**不自动写入**；提供 GNOME/KDE 手动指引与 Clash 片段导出 | 桌面环境碎片化，避免做不可靠的全局猜测 |
 
 ## 8. 安全、隐私与合规
@@ -297,25 +298,29 @@ fn clear_consumer_state(&self) -> Result<(), String>;
 | S8 | 条款升级后再次打开消费模式 | `device-session` 返回 `must_accept_terms: true` 与 `terms:accept` 单一作用域 → 应用内确认 → 重新交换恢复；未确认前其他接口全被拒 |
 | S9 | 阶段 2：开启系统代理 → 异常退出 → 重启 | 自动按快照还原，不残留系统代理设置 |
 | S10 | 阶段 2：已有第三方系统代理时点「开启」 | 拒绝覆盖并提示冲突，原代理不变 |
+| S11 | 阶段 2：二次确认后开启系统代理 | 系统代理指向 `127.0.0.1:<临时端口>`；转发器自动注入 Basic 认证；系统设置和日志中无明文密码 |
+| S12 | 阶段 2：轮换密码 / 吊销凭证 / 切回贡献模式 / 退出撤销授权 | 轮换只更新内存凭据不断开；吊销、切模式与退出撤销均自动还原系统代理并清理快照 |
 
 ### 10.2 自动化测试
 
 - `crates/meow-billing/tests/account_api.rs`：新增 S1/S2/S4/S5/S6/S7/S8 的 Rust 集成测试，覆盖作用域白名单、设备撤销联动、条款门禁、审计无明文。
-- `crates/meow-edge-gui/tests/shell.rs` 或新增 `consumer_mode_test.rs`：离线 `MockBridge` 覆盖状态机、划转幂等键、一次性密码不渲染、清除本地状态。
-- 真机验证（UP-01~04 增补 macOS / Windows 的 S3、S9、S10 与权限提示）。
+- `crates/meow-edge-gui/src/local_proxy.rs`：请求头改写、剥离伪造认证头、Basic 注入、真实 loopback→上游转发、Debug 脱敏。
+- `crates/meow-edge-gui/src/system_proxy.rs`：冲突检测、0600 快照往返、还原动作区分（本机/原值/他人接管）、提示文案无凭据。
+- `crates/meow-edge-gui/tests/shell.rs`：`FakeBridge` 离线覆盖 S9–S12 的二次确认、取消、开启、冲突拒绝、崩溃恢复、轮换不断开、吊销/切模式/退出撤销自动还原与托盘状态。
+- 真机验证（UP-01~04 增补 macOS / Windows 的 S3、S9、S10、S11 与系统权限提示）。
 
 ## 11. 实施分期与待拍板决策
 
 | 决策 | 选项与建议 |
 |---|---|
-| 1. 是否允许客户端修改系统代理设置 | **建议阶段 2 再做**，且默认关闭 + 冲突检测 + 还原快照；阶段 1 完全不碰系统代理 |
-| 2. 贡献端与消费端同包共存，还是拆两个官方客户端 | **建议同包共存**（复用已签名分发与设备凭证，零新增信任成本）；阶段 1 即按模式切换设计 |
-| 3. 是否启用 `dev-` → 受限 `acc-` 令牌交换 | **建议启用**，按 §4 白名单与分表存储实现，避免静默提权到全权会话 |
+| 1. 是否允许客户端修改系统代理设置 | **已放行**，默认关闭 + 二次确认 + 冲突检测 + 0600 还原快照 + 本地回环认证转发 |
+| 2. 贡献端与消费端同包共存，还是拆两个官方客户端 | **已定同包共存**（复用已签名分发与设备凭证，零新增信任成本） |
+| 3. 是否启用 `dev-` → 受限 `acc-` 令牌交换 | **已启用**，按 §4 白名单与分表存储实现，避免静默提权到全权会话 |
 
 分期：
 
-- **阶段 1（推荐先做）**：§4 受限令牌交换 + §5 本地 0600 凭证 + §6 GUI 消费分区 + §10 自动化测试；不碰系统代理。
-- **阶段 2（决策 1 放行后）**：§7 macOS/Windows 系统代理开关、崩溃恢复与真机验证；可选 OS Keychain 加固。
+- **阶段 1（已实施）**：§4 受限令牌交换 + §5 本地 0600 凭证 + §6 GUI 消费分区 + §10 自动化测试；不碰系统代理。
+- **阶段 2（系统代理开关已实施）**：§7 macOS/Windows 系统代理开关、本地回环认证转发、崩溃退出还原与托盘指示；真机验证（UP-01~04）与可选 OS Keychain 加固待物理放行。
 - **阶段 3（视数据再定）**：是否引入分流规则/TUN，或拆出独立消费客户端。
 
 ## 12. 与其他规格的关系

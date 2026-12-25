@@ -834,20 +834,25 @@ fn details_view(m: &Model) -> Element<Msg> {
     col().w_full().max_w(PAGE_MAX_W).gap(SP3).children(children)
 }
 
-/// Desktop consumer mode (phase 1): quota transfer, one-time credential
-/// management, connection snippet export and daily usage. Phase 1 never
-/// touches OS proxy settings or installs a TUN adapter.
+/// Desktop consumer mode: quota transfer, one-time credential management,
+/// optional OS proxy switch (with loopback auth forwarding) and daily usage.
+/// Never installs a TUN adapter or requests router/admin changes.
 fn connect_view(m: &Model) -> Element<Msg> {
     let blocked = m.busy.is_some();
     let conn = m.connection.as_ref();
     let usage = m.usage.as_ref();
     let local = m.consumer_state.as_ref();
     let configured = conn.is_some_and(|c| c.configured && c.consumption_enabled);
+    let endpoint = conn
+        .map(|c| c.endpoint.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<YOUR_ENDPOINT>");
+    let port = conn.map_or(443, |c| c.port);
 
     let mut children: Vec<Element<Msg>> = vec![
         page_title("连接模式").autofocus(),
         secondary_text(
-            "把贡献积分划转为消费额度，签发本机凭证后即可使用。密码只保存在本机 0600 配置文件，不会修改系统代理或读取浏览记录。",
+            "把贡献积分划转为消费额度，签发本机凭证后即可使用。密码只保存在本机 0600 配置文件；系统代理默认关闭，不会读取浏览记录或安装虚拟网卡。",
         ),
     ];
 
@@ -875,10 +880,6 @@ fn connect_view(m: &Model) -> Element<Msg> {
         children.push(success_banner(notice));
     }
 
-    let endpoint = conn
-        .map(|c| c.endpoint.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("<YOUR_ENDPOINT>");
     let status = if !configured {
         "暂未开放消费"
     } else if local.is_some_and(|s| s.has_secret()) {
@@ -896,7 +897,7 @@ fn connect_view(m: &Model) -> Element<Msg> {
             detail_row(
                 "入口",
                 DetailValue::Text(if configured {
-                    format!("{endpoint}:{}", conn.map_or(443, |c| c.port))
+                    format!("{endpoint}:{port}")
                 } else {
                     "—".into()
                 }),
@@ -905,8 +906,71 @@ fn connect_view(m: &Model) -> Element<Msg> {
                 "本机代理用户名",
                 DetailValue::Text(credential_label.unwrap_or_else(|| "尚未保存".into())),
             ),
+            detail_row(
+                "系统代理",
+                DetailValue::Text(if m.system_proxy_enabled {
+                    m.local_proxy_addr
+                        .map(|addr| format!("已开启 · {addr}（本机转发）"))
+                        .unwrap_or_else(|| "已开启".into())
+                } else {
+                    "未开启".into()
+                }),
+            ),
         ],
     ));
+
+    let mut proxy_rows: Vec<Element<Msg>> = vec![];
+    if !crate::system_proxy::supported() {
+        proxy_rows.push(secondary_text(&crate::system_proxy::manual_instructions(
+            endpoint, port,
+        )));
+    } else if m.confirm_system_proxy {
+        proxy_rows.push(state_panel(
+            PanelTone::Accent,
+            icons::info::<Msg>(),
+            "开启系统代理前请确认",
+            "将修改本机 HTTP/HTTPS 代理设置，仅影响当前设备，可随时一键还原；不会申请管理员权限、不改路由器、不装 TUN。若系统弹出授权提示，请自行决定是否允许。",
+            None,
+        ));
+        proxy_rows.push(
+            row().gap(SP2).children([
+                Element::<Msg>::from(
+                    icon_action(icons::check::<Msg>(), "确认开启")
+                        .variant(ButtonVariant::Primary)
+                        .loading(m.busy == Some(Busy::SystemProxy))
+                        .disabled(blocked)
+                        .on_click(Msg::ConsumerSystemProxyEnable),
+                ),
+                Element::<Msg>::from(
+                    icon_action(icons::x::<Msg>(), "取消")
+                        .variant(ButtonVariant::Secondary)
+                        .disabled(blocked)
+                        .on_click(Msg::ConsumerSystemProxyCancel),
+                ),
+            ]),
+        );
+    } else if m.system_proxy_enabled {
+        proxy_rows.push(secondary_text(
+            "系统代理已指向本机转发端口，代理密码不会写入系统设置；切换回贡献模式、吊销凭证或退出时会自动还原。",
+        ));
+        proxy_rows.push(Element::<Msg>::from(
+            icon_action(icons::x::<Msg>(), "断开系统代理")
+                .variant(ButtonVariant::Secondary)
+                .disabled(blocked)
+                .on_click(Msg::ConsumerSystemProxyDisable),
+        ));
+    } else {
+        proxy_rows.push(secondary_text(
+            "默认关闭。开启后将通过本机回环端口自动完成代理认证，方便浏览器直接使用；不修改路由器、不安装虚拟网卡。",
+        ));
+        proxy_rows.push(Element::<Msg>::from(
+            icon_action(icons::link::<Msg>(), "开启系统代理")
+                .variant(ButtonVariant::Secondary)
+                .disabled(blocked || !configured || !local.is_some_and(|s| s.has_secret()))
+                .on_click(Msg::ConsumerSystemProxyPrompt),
+        ));
+    }
+    children.push(section("系统代理", proxy_rows));
 
     let available = m.wallet_loaded.then_some(m.wallet.available);
     let consumer_available = conn

@@ -7,6 +7,7 @@ use std::time::Duration;
 use fenestra::prelude::*;
 use fenestra::shell::Harness;
 use meow_edge_gui::bridge::Bridge;
+use meow_edge_gui::system_proxy::{ProxyRestoreSnapshot, SystemProxyConfig};
 use meow_edge_gui::types::{
     ConnectionView, ConsumerState, CredentialView, DeviceSessionView, IssuedCredential, JoinTerms,
     LocalConfig, Screen, UsageDay, UsageView, WalletInfo,
@@ -42,6 +43,8 @@ struct FakeBridge {
     consumer_revokes: Mutex<Vec<String>>,
     accept_terms_calls: AtomicUsize,
     platform_terms_version: Mutex<String>,
+    system_proxy: Mutex<SystemProxyConfig>,
+    proxy_restore: Mutex<Option<ProxyRestoreSnapshot>>,
 }
 
 impl Default for FakeBridge {
@@ -71,6 +74,8 @@ impl Default for FakeBridge {
             consumer_revokes: Mutex::new(Vec::new()),
             accept_terms_calls: AtomicUsize::new(0),
             platform_terms_version: Mutex::new("platform-v1".into()),
+            system_proxy: Mutex::new(SystemProxyConfig::default()),
+            proxy_restore: Mutex::new(None),
         }
     }
 }
@@ -392,6 +397,29 @@ impl Bridge for FakeBridge {
 
     fn clear_consumer_state(&self) -> Result<(), String> {
         *self.consumer_state.lock().unwrap() = None;
+        Ok(())
+    }
+
+    fn read_system_proxy(&self) -> Result<SystemProxyConfig, String> {
+        Ok(self.system_proxy.lock().unwrap().clone())
+    }
+
+    fn write_system_proxy(&self, config: &SystemProxyConfig) -> Result<(), String> {
+        *self.system_proxy.lock().unwrap() = config.clone();
+        Ok(())
+    }
+
+    fn load_proxy_restore(&self) -> Option<ProxyRestoreSnapshot> {
+        self.proxy_restore.lock().unwrap().clone()
+    }
+
+    fn save_proxy_restore(&self, snapshot: &ProxyRestoreSnapshot) -> Result<(), String> {
+        *self.proxy_restore.lock().unwrap() = Some(snapshot.clone());
+        Ok(())
+    }
+
+    fn clear_proxy_restore(&self) -> Result<(), String> {
+        *self.proxy_restore.lock().unwrap() = None;
         Ok(())
     }
 }
@@ -2130,4 +2158,189 @@ fn consumer_mode_terms_gate_revocation_and_revoke_credential() {
     assert!(h.app().consumer_state.is_none());
     assert!(bridge.consumer_state.lock().unwrap().is_none());
     assert!(has(&h, "消费凭证已吊销"));
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn connect_with_funded_credential() -> (Harness<Model>, Arc<FakeBridge>, String) {
+    let (mut h, bridge) = focused_joined_harness();
+    h.update(Msg::GoConnect);
+    flush(&mut h);
+    h.update(Msg::ConsumerIssueCredential);
+    flush(&mut h);
+    let hash = h
+        .app()
+        .consumer_state
+        .as_ref()
+        .unwrap()
+        .credential_hash
+        .clone();
+    for cred in bridge.consumer_credentials.lock().unwrap().iter_mut() {
+        if cred.credential_hash == hash {
+            cred.available_points = 100;
+        }
+    }
+    h.update(Msg::ConsumerRefresh);
+    flush(&mut h);
+    (h, bridge, hash)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn enable_system_proxy(h: &mut Harness<Model>) {
+    h.update(Msg::ConsumerSystemProxyPrompt);
+    flush(h);
+    assert!(h.app().confirm_system_proxy);
+    assert!(has(h, "开启系统代理前请确认"));
+    h.update(Msg::ConsumerSystemProxyEnable);
+    flush(h);
+    assert!(h.app().system_proxy_enabled);
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn system_proxy_confirmation_toggle_crash_restore_and_conflict() {
+    let (mut h, bridge, _) = connect_with_funded_credential();
+    assert!(!h.app().system_proxy_enabled);
+    assert!(has(&h, "开启系统代理"));
+
+    // Confirmation can be dismissed without touching OS settings.
+    h.update(Msg::ConsumerSystemProxyPrompt);
+    flush(&mut h);
+    assert!(h.app().confirm_system_proxy);
+    h.update(Msg::ConsumerSystemProxyCancel);
+    flush(&mut h);
+    assert!(!h.app().confirm_system_proxy);
+    assert!(!bridge.system_proxy.lock().unwrap().enabled);
+
+    enable_system_proxy(&mut h);
+    let local_addr = h.app().local_proxy_addr.unwrap();
+    assert_eq!(local_addr.ip().to_string(), "127.0.0.1");
+    let os_proxy = bridge.system_proxy.lock().unwrap().clone();
+    assert!(os_proxy.enabled);
+    assert_eq!(os_proxy.host, "127.0.0.1");
+    assert_eq!(os_proxy.port, local_addr.port());
+    let snapshot = bridge.proxy_restore.lock().unwrap().clone().unwrap();
+    assert!(!snapshot.original.enabled);
+    assert_eq!(snapshot.local_port, local_addr.port());
+    assert!(
+        bridge
+            .consumer_state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .system_proxy_enabled
+    );
+    assert!(h.app().tray_state().system_proxy_enabled);
+    assert!(h.app().tray_state().status.contains("系统代理已开启"));
+    assert!(has(&h, "断开系统代理"));
+
+    // Conflict: an existing third-party OS proxy is never overwritten.
+    // Deliberately tested before abnormal-exit recovery, which simulates a
+    // brand-new process with a fresh Model.
+    h.update(Msg::ConsumerSystemProxyDisable);
+    flush(&mut h);
+    assert!(!h.app().system_proxy_enabled);
+    let occupied = SystemProxyConfig {
+        enabled: true,
+        host: "proxy.corp.local".into(),
+        port: 8080,
+        bypass: String::new(),
+    };
+    *bridge.system_proxy.lock().unwrap() = occupied.clone();
+    h.update(Msg::ConsumerSystemProxyPrompt);
+    flush(&mut h);
+    h.update(Msg::ConsumerSystemProxyEnable);
+    flush(&mut h);
+    assert!(!h.app().system_proxy_enabled);
+    assert!(h
+        .app()
+        .consumer_error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("已占用系统代理"));
+    assert_eq!(*bridge.system_proxy.lock().unwrap(), occupied);
+    assert!(bridge.proxy_restore.lock().unwrap().is_none());
+
+    // Opt-out restores the OS proxy before revoking the device credential.
+    *bridge.system_proxy.lock().unwrap() = SystemProxyConfig::default();
+    enable_system_proxy(&mut h);
+    h.update(Msg::OptOut);
+    flush(&mut h);
+    h.update(Msg::ConfirmOptOut);
+    flush(&mut h);
+    assert!(bridge.revoked.load(Ordering::SeqCst));
+    assert!(!h.app().system_proxy_enabled);
+    assert!(!bridge.system_proxy.lock().unwrap().enabled);
+    assert!(bridge.proxy_restore.lock().unwrap().is_none());
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn system_proxy_crash_restores_from_snapshot_on_startup() {
+    let (mut h, bridge, _) = connect_with_funded_credential();
+    enable_system_proxy(&mut h);
+    let local_addr = h.app().local_proxy_addr.unwrap();
+    assert!(bridge.system_proxy.lock().unwrap().enabled);
+    // Simulate an abnormal exit that never ran `Drop for Model`.
+    std::mem::forget(h);
+
+    // Abnormal exit: a fresh model restores from the 0600 snapshot on startup.
+    let mut recovered = Model::with_bridge(bridge.clone());
+    recovered.bootstrap();
+    assert!(!bridge.system_proxy.lock().unwrap().enabled);
+    assert!(bridge.proxy_restore.lock().unwrap().is_none());
+    assert!(
+        !bridge
+            .consumer_state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .system_proxy_enabled
+    );
+    assert!(recovered
+        .consumer_notice
+        .as_deref()
+        .unwrap_or_default()
+        .contains("已自动还原"));
+    // The snapshot must have pointed at our loopback port before restoration.
+    assert_ne!(local_addr.port(), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn system_proxy_rotates_in_place_and_restores_on_revoke_or_mode_switch() {
+    let (mut h, bridge, hash) = connect_with_funded_credential();
+    enable_system_proxy(&mut h);
+    let addr = h.app().local_proxy_addr.unwrap();
+
+    // Rotation keeps the OS proxy enabled and updates the in-memory forwarder.
+    h.update(Msg::ConsumerRotateCredential(hash.clone()));
+    flush(&mut h);
+    assert!(h.app().system_proxy_enabled);
+    assert_eq!(h.app().local_proxy_addr, Some(addr));
+    assert!(bridge.system_proxy.lock().unwrap().enabled);
+
+    // Revoking the credential restores the OS proxy automatically.
+    h.update(Msg::ConsumerRevokeCredential(hash));
+    flush(&mut h);
+    assert!(!h.app().system_proxy_enabled);
+    assert!(!bridge.system_proxy.lock().unwrap().enabled);
+    assert!(bridge.proxy_restore.lock().unwrap().is_none());
+
+    // Switching back to contribution mode also restores automatically.
+    h.update(Msg::ConsumerIssueCredential);
+    flush(&mut h);
+    for cred in bridge.consumer_credentials.lock().unwrap().iter_mut() {
+        cred.available_points = 100;
+    }
+    h.update(Msg::ConsumerRefresh);
+    flush(&mut h);
+    enable_system_proxy(&mut h);
+    h.update(Msg::GoMain);
+    flush(&mut h);
+    assert_eq!(h.app().screen, Screen::Main);
+    assert!(!h.app().system_proxy_enabled);
+    assert!(!bridge.system_proxy.lock().unwrap().enabled);
+    assert!(bridge.proxy_restore.lock().unwrap().is_none());
 }
