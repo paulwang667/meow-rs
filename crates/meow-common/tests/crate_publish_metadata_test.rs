@@ -28,9 +28,13 @@ const PUBLISHABLE: &[&str] = &[
     "meow-listener",
     "meow-api",
     "meow-app",
+    "meow-iroh",
+    "meow-billing",
+    "meow-control-plane",
+    "meow-controller",
 ];
 
-const UNPUBLISHED: &[&str] = &["meow-bench", "meow-cli"];
+const UNPUBLISHED: &[&str] = &["meow-bench", "meow-cli", "meow-edge-gui"];
 
 fn workspace_root() -> PathBuf {
     let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

@@ -383,3 +383,4 @@ meow-listener = { path = "crates/meow-listener", version = "0.30.0", default-fea
 # own builds and test targets.
 meow-api = { path = "crates/meow-api", version = "0.30.0", default-features = false }
 meow-config = { path = "crates/meow-config", version = "0.30.0", default-features = false }
+meow-control-plane = { path = "crates/meow-control-plane", version = "0.30.0" }
