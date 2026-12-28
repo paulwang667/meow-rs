@@ -85,6 +85,10 @@ pub fn view(m: &Model) -> Element<Msg> {
     root
 }
 
+/// Borderless window title bar: the whole strip drags the window, while the
+/// traffic lights and the theme button keep their own presses. The glass fill
+/// lets the ambient backdrop show through so the chrome reads as one surface
+/// with the body rather than a separate system frame.
 fn top_bar(m: &Model) -> Element<Msg> {
     let (toggle_icon, toggle_label) = if m.dark_mode {
         (icons::sun::<Msg>(), "切换浅色模式")
@@ -93,16 +97,41 @@ fn top_bar(m: &Model) -> Element<Msg> {
     };
     row()
         .id("top-bar")
+        .drag_region()
         .w_full()
         .h(TOP_BAR_H)
-        .px(SP5)
+        .px(SP4)
         .items_center()
         .justify_between()
         .shrink0()
         .themed(|t, s| glass_chrome(t, s).border_bottom(1.0, t.border_subtle))
         .children([
-            brand::lockup::<Msg>(),
-            row().gap(SP2).items_center().children([
+            row().gap(SP3).items_center().shrink0().children([
+                traffic_light(TrafficLight::CLOSE),
+                traffic_light(TrafficLight::MINIMIZE),
+                traffic_light(TrafficLight::ZOOM),
+                brand::lockup::<Msg>(),
+            ]),
+            // A quiet live status capsule in the centre of the bar: the app's
+            // own personality, always reflecting the real service state.
+            row()
+                .grow()
+                .items_center()
+                .justify_center()
+                .children([row()
+                    .gap(SP2)
+                    .items_center()
+                    .label("窗口状态")
+                    .children([
+                        div()
+                            .w(6.0)
+                            .h(6.0)
+                            .rounded_full()
+                            .shrink0()
+                            .themed(|t, s| s.bg(t.accent)),
+                        secondary_text(window_status(m)),
+                    ])]),
+            row().gap(SP2).items_center().shrink0().children([
                 Element::<Msg>::from(
                     icon_button(toggle_icon)
                         .size(ControlSize::Sm)
@@ -118,6 +147,93 @@ fn top_bar(m: &Model) -> Element<Msg> {
                 },
             ]),
         ])
+}
+
+/// Short, real-time state shown in the title bar. Deliberately distinct from
+/// the main screen's headline so assistive queries for the page title stay
+/// unambiguous.
+fn window_status(m: &Model) -> &'static str {
+    match m.screen {
+        Screen::Join => "准备加入",
+        Screen::Consent => "阅读约定",
+        _ => match status_of(m).1 {
+            Status::Success => "正在贡献",
+            Status::Warning => "已暂停",
+            Status::Danger => "已停止",
+            _ => "正在连接",
+        },
+    }
+}
+
+/// A macOS window control: fill, rim and glyph colours are the platform's
+/// own, not theme tokens — the lights read the same in either theme.
+struct TrafficLight {
+    fill: u32,
+    rim: u32,
+    glyph: u32,
+    control: WindowControl,
+    label: &'static str,
+}
+
+impl TrafficLight {
+    const CLOSE: Self = Self {
+        fill: 0xFF5F57,
+        rim: 0xE0443E,
+        glyph: 0x4C0000,
+        control: WindowControl::Close,
+        label: "关闭窗口",
+    };
+    const MINIMIZE: Self = Self {
+        fill: 0xFEBC2E,
+        rim: 0xDEA123,
+        glyph: 0x5A3B00,
+        control: WindowControl::Minimize,
+        label: "最小化窗口",
+    };
+    const ZOOM: Self = Self {
+        fill: 0x28C840,
+        rim: 0x1AAB29,
+        glyph: 0x004D11,
+        control: WindowControl::Maximize,
+        label: "最大化窗口",
+    };
+}
+
+fn light_rgb(c: u32) -> Color {
+    Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
+/// One light: the runner performs its OS action on press (`window_control`).
+/// The glyph (×, −, □) appears while the pointer is over it.
+fn traffic_light(light: TrafficLight) -> Element<Msg> {
+    let glyph: Element<Msg> = match light.control {
+        WindowControl::Close => icons::x::<Msg>().w(7.0).h(7.0),
+        WindowControl::Minimize => icons::minus::<Msg>().w(7.0).h(7.0),
+        WindowControl::Maximize => div().w(5.0).h(5.0).rounded(1.0),
+    };
+    let glyph_color = light_rgb(light.glyph);
+    div()
+        .w(11.0)
+        .h(11.0)
+        .rounded_full()
+        .bg(light_rgb(light.fill))
+        .border(1.0, light_rgb(light.rim))
+        .opacity(0.9)
+        .hover(|s| s.opacity(1.0))
+        .cursor(Cursor::Pointer)
+        .semantics(Semantics::Button)
+        .label(light.label)
+        .window_control(light.control)
+        .child(
+            div()
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .opacity(0.0)
+                .hover(|s| s.opacity(1.0))
+                .child(glyph.themed(move |_, s| s.color(glyph_color))),
+        )
 }
 
 fn footer(m: &Model) -> Element<Msg> {

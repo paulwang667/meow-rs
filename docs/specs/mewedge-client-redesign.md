@@ -45,6 +45,15 @@
 - 密度：主界面主卡占据剩余宽度、次卡固定 140px（约 1.7:1 权重），避免三等分卡片；100px 内完成主要信息获取。
 - 动效：切屏 4px 淡入上升（`PAGE_ENTER_RISE`），遵守 reduced motion。
 
+## 4.1 无边框窗口壳（已落地）
+
+参考 `wechat-ui/native` 的无边框实现，原生端以 `WindowOptions::borderless()` 去掉系统标题栏与外框，由客户端自绘 46px 玻璃标题栏（`design::TOP_BAR_H`）：
+
+- 整条标题栏是 `.drag_region()`，空白处、品牌 lockup 与状态胶囊均可拖动窗口；窗口主体与其他控件不抢占拖拽。
+- 左侧为 macOS 风格三色灯（`#ff5f57` / `#febc2e` / `#28c840`），悬停显示 `× / − / □`，通过 `WindowControl::{Close, Minimize, Maximize}` 触发真实的关闭、最小化、缩放；与标题栏其他区域一样遵守无障碍语义（按钮名「关闭窗口 / 最小化窗口 / 最大化窗口」）。
+- 左侧紧跟品牌 lockup，中间是实时状态胶囊（圆点 + 「正在贡献 / 正在连接 / 已暂停 / 已停止 / 准备加入 / 阅读约定」），右侧保留深浅色切换与更新时效；玻璃标题栏叠在环境光之上，与内容成为一体，而非独立的系统外框。
+- 无头回归：`tests/shell.rs` 覆盖 `window_options().borderless`、标题栏拖拽区、三色灯 `window_control_at` 命中、最小尺寸 `680×480` 下的三段不重叠。
+
 ## 5. SVG 图标体系
 
 客户端使用 fenestra vendored Lucide 子集（24×24、圆头描边、跟随主题色），高保真稿另绘制了同规格的语义图标用于设计评审：
@@ -74,5 +83,6 @@
 - `atmosphere.rs`：`ambient_backdrop()` 双点环境光 + `hero_art()` 星座插画卡片（620×132 设计网格，5 个节点与 2 个轨道环，主题色透明度分层）。
 - `design.rs`：`refined_theme` / `glass_chrome` / `card_style` / `accent_panel` / `icon_action` 统一视觉语言。
 - `icons.rs`：Lucide 语义图标薄封装，缺失图标在测试中直接 panic。
-- `views.rs`：入网品牌 tile + 精简文案；同意页 3 条图标化卡片；主界面标题随状态变化 + 主卡突出；消费页精简副标题与系统代理说明。
-- `tests/shell.rs`：40 项无头测试全通过（含环境光与星座节点像素断言），并生成 30+ 深浅色渲染快照用于视觉复核。
+- `views.rs`：无边框自绘标题栏（交通灯 + 拖动区 + 实时状态胶囊）；入网品牌 tile + 精简文案；同意页 3 条图标化卡片；主界面标题随状态变化 + 主卡突出；消费页精简副标题与系统代理说明。
+- `lib.rs`：`window_options()` 启用 `.borderless()` 并暴露给回归测试。
+- `tests/shell.rs`：44 项 shell 测试全通过（含环境光、星座节点、7 日趋势线与无边框标题栏/交通灯断言），并生成 30+ 深浅色渲染快照用于视觉复核。

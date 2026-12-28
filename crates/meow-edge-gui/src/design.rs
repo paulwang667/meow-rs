@@ -8,10 +8,11 @@ use fenestra::prelude::*;
 
 /// Centred reading width of the panel body.
 pub const PAGE_MAX_W: f32 = 720.0;
-/// Height of the fixed top bar. The content column reserves this so the bar
-/// can sit after the content in tree order (and therefore in the Tab order)
-/// while still painting at the top of the window.
-pub const TOP_BAR_H: f32 = 48.0;
+/// Height of the fixed borderless title bar (matches the 46px glass bar in
+/// the redesign comp). The content column reserves this so the bar can sit
+/// after the content in tree order (and therefore in the Tab order) while
+/// still painting at the top of the window.
+pub const TOP_BAR_H: f32 = 46.0;
 /// Height of the fixed footer bar. Content reserves both bars so it can flow
 /// beneath the translucent chrome while staying reachable at rest.
 pub const FOOTER_H: f32 = 46.0;

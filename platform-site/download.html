@@ -136,7 +136,7 @@
           <h2 class="title">确认安装包来自 MewEdge</h2>
         </div>
         <div class="card reveal" style="padding:24px">
-          <p><strong>灰度内测包说明：</strong>上方 macOS arm64 内测包未经 Ed25519 发布签名，也未做 Apple Developer ID 公证，仅供联调；安装前请核对 SHA-256 <code>62349cc66ee459195f3c749598eb40bedafadeb3ff808040941e43051f22a21f</code>（亦见同目录 <code>.sha256</code>）。正式安装包按下方签名流程校验。</p>
+          <p><strong>灰度内测包说明：</strong>上方 macOS arm64 内测包未经 Ed25519 发布签名，也未做 Apple Developer ID 公证，仅供联调；安装前请核对 SHA-256 <code>939e48aaec7132d15a0c7a8ec5201405f92d61377a6d8c50fd20665f806ba189</code>（亦见同目录 <code>.sha256</code>）。正式安装包按下方签名流程校验。</p>
           <p>每个正式发布都附带 <code>release-manifest.json</code>（含各平台安装包的 SHA-256 与大小）与 <code>release-manifest.sig</code>（Ed25519 签名）。客户端内置固定公钥，不信任随包附带的公钥文件；请核对公钥指纹一致后再安装：</p>
           <p class="mono" style="word-break:break-all">f14119d33a3d454b2bf7714c8749fd1779fb0aa58bf132c414e60bfccf555573</p>
           <p>在 macOS / Linux 上，把公钥保存为 <code>release-public-key.pem</code> 后运行：</p>

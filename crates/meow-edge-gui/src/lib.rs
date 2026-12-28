@@ -18,15 +18,22 @@ pub mod views;
 use fenestra::prelude::WindowOptions;
 use ui::Model;
 
+/// Borderless window options: the panel draws its own draggable title bar
+/// (`views::top_bar`) with working close / minimize / zoom controls, matching
+/// the macOS window shell in the redesign comp and the wechat-ui native app.
+pub fn window_options() -> WindowOptions {
+    let (icon_w, icon_h, icon_rgba) = brand::app_icon(64);
+    WindowOptions::titled(format!("{} · {}", brand::NAME, brand::TAGLINE))
+        .borderless()
+        .with_size(860.0, 700.0)
+        .with_min_size(680.0, 480.0)
+        .with_icon(icon_w, icon_h, icon_rgba)
+}
+
 /// Open the desktop control panel.
 pub fn run() {
     install_shutdown_restore();
-    let (icon_w, icon_h, icon_rgba) = brand::app_icon(64);
-    let options = WindowOptions::titled(format!("{} · {}", brand::NAME, brand::TAGLINE))
-        .with_size(860.0, 700.0)
-        .with_min_size(680.0, 480.0)
-        .with_icon(icon_w, icon_h, icon_rgba);
-    fenestra::run(Model::new(), options);
+    fenestra::run(Model::new(), window_options());
 }
 
 /// Restore the OS proxy on SIGINT/SIGTERM/CTRL_CLOSE_EVENT. Window close and

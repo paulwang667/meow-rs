@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use fenestra::prelude::*;
 use fenestra::shell::Harness;
+use kurbo::Point;
 use meow_edge_gui::bridge::Bridge;
 use meow_edge_gui::system_proxy::{ProxyRestoreSnapshot, SystemProxyConfig};
 use meow_edge_gui::types::{
@@ -2674,4 +2675,73 @@ fn seven_day_trend_fails_quietly_and_throttles_polling() {
     h.update(Msg::Refresh);
     flush(&mut h);
     assert_eq!(bridge.statements_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn borderless_title_bar_drags_the_window_around_its_controls() {
+    assert!(
+        meow_edge_gui::window_options().borderless,
+        "the app opens without OS decorations"
+    );
+    for size in [(860, 700), (680, 480)] {
+        let h = Harness::new(joined_model(false), design::app_theme(false), size);
+        let frame = h.frame();
+        let bar = h.get(&by::id("top-bar")).rect;
+        assert!(
+            bar.x0 == 0.0 && bar.y0 == 0.0 && (bar.x1 - f64::from(size.0)).abs() < 0.5,
+            "{size:?}: the title bar spans the top of the window"
+        );
+        assert!((bar.height() - f64::from(design::TOP_BAR_H)).abs() < 0.5);
+
+        // The whole strip is a drag handle except for its interactive children.
+        let lockup = h.get(&by::id("brand-lockup")).rect;
+        let status = h.get(&by::label("窗口状态")).rect;
+        let toggle = h.get(&by::role(Semantics::Button).name("切换深色模式")).rect;
+        let gap = Point::new((lockup.x1 + status.x0) / 2.0, bar.center().y);
+        assert!(frame.drag_region_at(gap), "{size:?}: empty bar drags");
+        assert!(frame.drag_region_at(lockup.center()), "{size:?}: brand drags");
+        assert!(frame.drag_region_at(status.center()), "{size:?}: status drags");
+        assert!(
+            !frame.drag_region_at(toggle.center()),
+            "{size:?}: theme button keeps its press"
+        );
+        let body = Point::new(f64::from(size.0) / 2.0, f64::from(size.1) / 2.0);
+        assert!(
+            !frame.drag_region_at(body),
+            "{size:?}: the window body is not a handle"
+        );
+        assert!(
+            lockup.x1 < status.x0 && status.x1 < toggle.x0,
+            "{size:?}: title bar groups collide: lockup={lockup:?} status={status:?} toggle={toggle:?}"
+        );
+    }
+}
+
+#[test]
+fn traffic_lights_drive_close_minimize_and_zoom() {
+    for size in [(860, 700), (680, 480)] {
+        let h = Harness::new(joined_model(false), design::app_theme(false), size);
+        let frame = h.frame();
+        let bar = h.get(&by::id("top-bar")).rect;
+        for (name, control) in [
+            ("关闭窗口", WindowControl::Close),
+            ("最小化窗口", WindowControl::Minimize),
+            ("最大化窗口", WindowControl::Maximize),
+        ] {
+            let light = h.get(&by::role(Semantics::Button).name(name)).rect;
+            assert!(
+                light.y0 >= bar.y0 && light.y1 <= bar.y1,
+                "{size:?}: {name} sits in the title bar"
+            );
+            assert_eq!(
+                frame.window_control_at(light.center()),
+                Some(control),
+                "{size:?}: {name}"
+            );
+            assert!(
+                !frame.drag_region_at(light.center()),
+                "{size:?}: {name} does not drag"
+            );
+        }
+    }
 }
