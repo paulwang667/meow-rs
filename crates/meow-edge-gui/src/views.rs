@@ -5,6 +5,7 @@
 //! shown because they are what the user is agreeing to.
 
 use fenestra::prelude::*;
+use kurbo::{BezPath, Circle, Rect, Shape};
 
 use crate::atmosphere;
 use crate::brand;
@@ -26,15 +27,21 @@ pub fn view(m: &Model) -> Element<Msg> {
     // Each screen has its own stable id so switching screens plays the short
     // fade-and-rise entrance; a rebuild within the same screen keeps its id and
     // does not replay it. Under reduced motion the entrance snaps instantly.
+    // The body centres itself within the full-width content column, leaving
+    // the scrollbar to live on the window frame rather than the reading column.
     let body = body
         .id(m.screen.element_id())
-        .enter_from(0.0, 1.0, 0.0, PAGE_ENTER_RISE);
+        .enter_from(0.0, 1.0, 0.0, PAGE_ENTER_RISE)
+        .w_full()
+        .max_w(PAGE_MAX_W)
+        .self_center();
     // The sparse main screen is centred vertically when it fits, while the
     // min-height wrapper still lets it scroll from the top at small sizes.
     let content = if matches!(m.screen, Screen::Details | Screen::Connect) {
         // The dense details page always starts at the top and scrolls.
         col()
             .w_full()
+            .px(PAGE_GUTTER)
             .pt(TOP_BAR_H + PAGE_PAD_Y)
             .pb(FOOTER_H + PAGE_PAD_Y)
             .children([body])
@@ -45,14 +52,18 @@ pub fn view(m: &Model) -> Element<Msg> {
         col()
             .w_full()
             .min_h(Length::Pct(100.0))
+            .px(PAGE_GUTTER)
             .pt(TOP_BAR_H + PAGE_PAD_Y)
             .pb(FOOTER_H + PAGE_PAD_Y)
             .children([spacer(), body, spacer()])
     };
+    // The scroll container spans the full window width: fenestra paints its
+    // rounded, theme-tinted scrollbar on the container's right edge, so it
+    // hugs the window frame instead of the centred content column, and the
+    // frosted bars drawn on top clip it cleanly to the space between them.
     let scroller = col()
         .id("content-scroll")
         .w_full()
-        .max_w(PAGE_MAX_W)
         .h_full()
         .scroll_y()
         .scroll_to(m.nav_seq, 0.0)
@@ -64,15 +75,9 @@ pub fn view(m: &Model) -> Element<Msg> {
         .themed(|t, s| s.bg(t.bg))
         .children([
             atmosphere::ambient_backdrop::<Msg>(),
-            // The scroller fills the window so content flows beneath both
-            // frosted bars; the bars paint last (and sit last in Tab order).
-            row()
-                .w_full()
-                .grow()
-                .justify_center()
-                .overflow_hidden()
-                .px(PAGE_GUTTER)
-                .children([scroller]),
+            // The scroller fills the frame between the two frosted bars; the
+            // bars paint last (and sit last in Tab order).
+            scroller,
             footer(m).absolute().bottom(0.0).left(0.0),
             // The bar paints over the reserved strip but sits last in tree
             // order, so Tab reaches the screen's own controls before the theme
@@ -106,7 +111,7 @@ fn top_bar(m: &Model) -> Element<Msg> {
         .shrink0()
         .themed(|t, s| glass_chrome(t, s).border_bottom(1.0, t.border_subtle))
         .children([
-            row().gap(SP3).items_center().shrink0().children([
+            row().gap(TRAFFIC_LIGHT_GAP).items_center().shrink0().children([
                 traffic_light(TrafficLight::CLOSE),
                 traffic_light(TrafficLight::MINIMIZE),
                 traffic_light(TrafficLight::ZOOM),
@@ -138,15 +143,67 @@ fn top_bar(m: &Model) -> Element<Msg> {
                         .label(toggle_label)
                         .on_click(Msg::ToggleTheme),
                 ),
-                if matches!(m.screen, Screen::Main | Screen::Details) {
-                    secondary_text(&update_age_label(m))
-                } else if m.screen == Screen::Connect {
-                    secondary_text("连接模式")
-                } else {
-                    div()
-                },
+                sync_badge(m),
             ]),
         ])
+}
+
+/// Fixed width of the title bar's sync slot. A constant width prevents the
+/// centred status capsule and the theme button from shifting when the badge
+/// changes state.
+const SYNC_BADGE_W: f32 = 88.0;
+/// Consider the data stale only after repeated 3s polls have failed.
+const SYNC_STALE_SECS: u32 = 30;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncTone {
+    Quiet,
+    Warning,
+    Hidden,
+}
+
+/// A semantic sync indicator instead of a per-second countdown. The 1s clock
+/// still ages `update_age_secs` for polling/staleness, but the label only
+/// changes on a genuine state transition (synced → stale → synced), so normal
+/// ticks cause neither text churn nor layout motion.
+fn sync_badge(m: &Model) -> Element<Msg> {
+    let (label, tone): (&'static str, SyncTone) = match m.screen {
+        Screen::Main | Screen::Details => match m.update_age_secs {
+            None => ("同步中…", SyncTone::Quiet),
+            Some(age) if age >= SYNC_STALE_SECS => ("同步延迟", SyncTone::Warning),
+            Some(_) => ("已同步", SyncTone::Quiet),
+        },
+        Screen::Connect => ("连接模式", SyncTone::Quiet),
+        _ => ("", SyncTone::Hidden),
+    };
+    let dot: Element<Msg> = div()
+        .w(6.0)
+        .h(6.0)
+        .rounded_full()
+        .shrink0()
+        .themed(move |t, s| match tone {
+            SyncTone::Warning => s.bg(t.warning.solid),
+            _ => s.bg(t.accent),
+        });
+    let text_el: Element<Msg> = text(label.to_owned())
+        .size(TextSize::Sm)
+        .weight(Weight::Medium)
+        .themed(move |t, s| match tone {
+            SyncTone::Warning => s.color(t.warning.text),
+            _ => s.color(secondary_ink(t)),
+        });
+    row()
+        .w(SYNC_BADGE_W)
+        .gap(SP2)
+        .items_center()
+        .justify_end()
+        .shrink0()
+        .label("同步状态")
+        .children(if tone == SyncTone::Hidden {
+            vec![]
+        } else {
+            vec![dot, text_el]
+        })
 }
 
 /// Short, real-time state shown in the title bar. Deliberately distinct from
@@ -164,6 +221,10 @@ fn window_status(m: &Model) -> &'static str {
         },
     }
 }
+
+/// Native macOS traffic-light metrics: 12px opaque circles at 8px spacing.
+const TRAFFIC_LIGHT_EDGE: f32 = 12.0;
+const TRAFFIC_LIGHT_GAP: f32 = 8.0;
 
 /// A macOS window control: fill, rim and glyph colours are the platform's
 /// own, not theme tokens — the lights read the same in either theme.
@@ -203,37 +264,72 @@ fn light_rgb(c: u32) -> Color {
     Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
+/// Pixel-aligned hover glyphs drawn at the circle's own 12px grid. Scaling a
+/// 24px Lucide stroke icon down to 7px left a ~0.5px line that looked blurry;
+/// native glyphs are ~1.25px solid strokes on a 5px span.
+fn traffic_glyph_path(control: WindowControl) -> BezPath {
+    let mut p = BezPath::new();
+    match control {
+        WindowControl::Close => {
+            p.move_to((3.6, 3.6));
+            p.line_to((8.4, 8.4));
+            p.move_to((8.4, 3.6));
+            p.line_to((3.6, 8.4));
+        }
+        WindowControl::Minimize => {
+            p.move_to((3.2, 6.0));
+            p.line_to((8.8, 6.0));
+        }
+        WindowControl::Maximize => {
+            p.extend(Rect::new(3.4, 3.4, 8.6, 8.6).to_path(0.1));
+        }
+    }
+    p
+}
+
 /// One light: the runner performs its OS action on press (`window_control`).
-/// The glyph (×, −, □) appears while the pointer is over it.
+/// The glyph (×, −, □) appears while the pointer is over it. The circle and
+/// its 1px rim are vector paths rather than a rounded-rect + CSS border so
+/// the edge stays crisp at native 12px, like an AppKit window control.
 fn traffic_light(light: TrafficLight) -> Element<Msg> {
-    let glyph: Element<Msg> = match light.control {
-        WindowControl::Close => icons::x::<Msg>().w(7.0).h(7.0),
-        WindowControl::Minimize => icons::minus::<Msg>().w(7.0).h(7.0),
-        WindowControl::Maximize => div().w(5.0).h(5.0).rounded(1.0),
-    };
-    let glyph_color = light_rgb(light.glyph);
+    let box_size = (TRAFFIC_LIGHT_EDGE as f64, TRAFFIC_LIGHT_EDGE as f64);
+    let center = TRAFFIC_LIGHT_EDGE as f64 / 2.0;
+    let mut disc = BezPath::new();
+    disc.extend(Circle::new((center, center), 5.45).to_path(0.1));
+    let mut rim = BezPath::new();
+    rim.extend(Circle::new((center, center), 5.5).to_path(0.1));
+    let glyph = path(traffic_glyph_path(light.control), box_size, Some(1.25))
+        .color(light_rgb(light.glyph));
     div()
-        .w(11.0)
-        .h(11.0)
-        .rounded_full()
-        .bg(light_rgb(light.fill))
-        .border(1.0, light_rgb(light.rim))
-        .opacity(0.9)
-        .hover(|s| s.opacity(1.0))
+        .w(TRAFFIC_LIGHT_EDGE)
+        .h(TRAFFIC_LIGHT_EDGE)
         .cursor(Cursor::Pointer)
         .semantics(Semantics::Button)
         .label(light.label)
         .window_control(light.control)
-        .child(
+        .children([
+            path(disc, box_size, None)
+                .absolute()
+                .top(0.0)
+                .left(0.0)
+                .color(light_rgb(light.fill)),
+            path(rim, box_size, Some(1.0))
+                .absolute()
+                .top(0.0)
+                .left(0.0)
+                .color(light_rgb(light.rim)),
             div()
+                .absolute()
+                .top(0.0)
+                .left(0.0)
                 .w_full()
                 .h_full()
                 .items_center()
                 .justify_center()
                 .opacity(0.0)
                 .hover(|s| s.opacity(1.0))
-                .child(glyph.themed(move |_, s| s.color(glyph_color))),
-        )
+                .child(glyph),
+        ])
 }
 
 fn footer(m: &Model) -> Element<Msg> {
@@ -1735,15 +1831,6 @@ fn secondary_text(body: &str) -> Element<Msg> {
         .size(TextSize::Sm)
         .weight(Weight::Medium)
         .themed(|t, s| s.color(secondary_ink(t)))
-}
-
-/// Relative freshness of the numbers on screen, driven by the 1s clock tick
-/// and reset whenever a status/wallet fetch resolves.
-fn update_age_label(m: &Model) -> String {
-    match m.update_age_secs {
-        Some(age) => format!("更新于 {age} 秒前"),
-        None => "正在更新…".into(),
-    }
 }
 
 fn field(label: &str, control: Element<Msg>) -> Element<Msg> {

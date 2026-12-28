@@ -824,22 +824,44 @@ fn bootstrap_reads_existing_edge_config_and_shows_wallet() {
 }
 
 #[test]
-fn top_bar_shows_relative_update_time_instead_of_a_refresh_button() {
+fn top_bar_sync_badge_is_semantic_and_never_shifts_layout() {
     let mut h = Harness::new(joined_model(false), design::app_theme(false), (860, 700));
-    assert!(has(&h, "更新于 0 秒前"));
+    assert!(has(&h, "已同步"));
     assert!(!has(&h, "刷新"));
-    h.update(Msg::Tick);
-    h.update(Msg::Tick);
-    assert!(has(&h, "更新于 2 秒前"));
-    // A completed poll resets the freshness clock; failures count as an
-    // attempt too so the label never claims stale data is current.
+    assert!(!has(&h, "更新于"));
+    let slot = h.get(&by::label("同步状态")).rect;
+    let capsule = h.get(&by::label("窗口状态")).rect;
+    let toggle = h.get(&by::role(Semantics::Button).name("切换深色模式")).rect;
+
+    // Normal 1s ticks must not change the label or nudge any title bar group.
+    for _ in 0..12 {
+        h.update(Msg::Tick);
+    }
+    assert!(has(&h, "已同步"));
+    assert_eq!(h.get(&by::label("同步状态")).rect, slot);
+    assert_eq!(h.get(&by::label("窗口状态")).rect, capsule);
+    assert_eq!(
+        h.get(&by::role(Semantics::Button).name("切换深色模式")).rect,
+        toggle
+    );
+
+    // Only a genuine staleness transition changes the copy, inside the same
+    // fixed-width slot; a completed poll clears it again.
+    for _ in 0..20 {
+        h.update(Msg::Tick);
+    }
+    assert!(has(&h, "同步延迟"));
+    assert_eq!(h.get(&by::label("同步状态")).rect, slot);
+    assert_eq!(h.get(&by::label("窗口状态")).rect, capsule);
     h.update(Msg::WalletFailed("timeout".into()));
-    assert!(has(&h, "更新于 0 秒前"));
+    assert!(has(&h, "已同步"));
     h.update(Msg::Tick);
     h.update(Msg::StatusFetched(Some(sample_status())));
-    assert!(has(&h, "更新于 0 秒前"));
+    assert!(has(&h, "已同步"));
+    assert_eq!(h.get(&by::label("同步状态")).rect, slot);
 
-    // The clock and the 3s poll both run on Main/Details only.
+    // The clock and the 3s poll both run on Main/Details only; the slot keeps
+    // its width on other screens too so the centre capsule never drifts.
     let subs = h.app().subscriptions();
     let periods: Vec<Duration> = subs.iter().map(|s| s.period()).collect();
     assert_eq!(
@@ -848,12 +870,14 @@ fn top_bar_shows_relative_update_time_instead_of_a_refresh_button() {
     );
     h.update(Msg::GoJoin);
     assert!(h.app().subscriptions().is_empty());
+    assert_eq!(h.get(&by::label("同步状态")).rect.width(), slot.width());
+    assert_eq!(h.get(&by::label("窗口状态")).rect, capsule);
 
-    // Before the first refresh resolves the top bar says it is updating.
+    // Before the first refresh resolves the top bar says it is syncing.
     let mut loading = Model::with_bridge(Arc::new(FakeBridge::with_joined()));
     loading.bootstrap();
     let h = Harness::new(loading, design::app_theme(false), (860, 700));
-    assert!(has(&h, "正在更新…"));
+    assert!(has(&h, "同步中…"));
     assert!(!has(&h, "更新于"));
 }
 
@@ -1585,6 +1609,63 @@ fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
 
 fn luma(px: [u8; 3]) -> f32 {
     0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2])
+}
+
+#[test]
+fn macos_app_icon_exports_a_complete_iconset() {
+    // macOS masks app icons with its own squircle, so the raster is full-bleed
+    // and the white connected-nodes mark is enlarged for 16px legibility.
+    let (w, h, rgba) = brand::macos_app_icon(64);
+    assert_eq!((w, h), (64, 64));
+    assert!(rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|p| p[3] == 255), "full-bleed icon has no transparent corners");
+    let ink = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 235 && p[1] > 235 && p[2] > 235)
+        .count();
+    assert!(ink > 300, "the white mark is painted ({ink} px)");
+
+    let dir = std::env::temp_dir().join(format!("meow-edge-{}.iconset", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    brand::export_iconset(&dir).unwrap();
+    let names = [
+        ("icon_16x16.png", 16),
+        ("icon_16x16@2x.png", 32),
+        ("icon_32x32.png", 32),
+        ("icon_32x32@2x.png", 64),
+        ("icon_128x128.png", 128),
+        ("icon_128x128@2x.png", 256),
+        ("icon_256x256.png", 256),
+        ("icon_256x256@2x.png", 512),
+        ("icon_512x512.png", 512),
+        ("icon_512x512@2x.png", 1024),
+    ];
+    for (name, edge) in names {
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "{name} is a PNG");
+        assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), edge);
+        assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), edge);
+    }
+
+    // On macOS, iconutil turns the iconset into a real .icns resource.
+    if cfg!(target_os = "macos") {
+        let icns = dir.with_extension("icns");
+        let status = std::process::Command::new("iconutil")
+            .args(["-c", "icns", "-o"])
+            .arg(&icns)
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "iconutil produced an .icns");
+        assert_eq!(&std::fs::read(&icns).unwrap()[..4], b"icns");
+        let _ = std::fs::remove_file(&icns);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2743,5 +2824,79 @@ fn traffic_lights_drive_close_minimize_and_zoom() {
                 "{size:?}: {name} does not drag"
             );
         }
+    }
+
+    // Native 12px opaque circles at 8px spacing: no 0.9 wash-out over the
+    // frosted bar, and crisp vector hover glyphs instead of a downscaled 24px
+    // stroke icon.
+    let mut h = Harness::new(joined_model(false), design::app_theme(false), (860, 700));
+    let specs = [
+        ("关闭窗口", [255u8, 95, 87]),
+        ("最小化窗口", [254, 188, 46]),
+        ("最大化窗口", [40, 200, 64]),
+    ];
+    let lights: Vec<_> = specs
+        .iter()
+        .map(|(name, _)| h.get(&by::role(Semantics::Button).name(*name)).rect)
+        .collect();
+    for light in &lights {
+        assert!(
+            (light.width() - 12.0).abs() < 0.5 && (light.height() - 12.0).abs() < 0.5,
+            "native 12px traffic light: {light:?}"
+        );
+    }
+    assert!((lights[1].x0 - lights[0].x1 - 8.0).abs() < 0.5);
+    assert!((lights[2].x0 - lights[1].x1 - 8.0).abs() < 0.5);
+
+    let img = h.render();
+    let rgba = img.as_raw();
+    let w = img.width();
+    for (light, (_, rgb)) in lights.iter().zip(specs) {
+        let p = pixel(rgba, w, light.center().x as u32, light.center().y as u32);
+        assert_eq!(p[3], 255, "opaque native fill");
+        assert_eq!([p[0], p[1], p[2]], rgb, "unwashed platform colour");
+    }
+
+    h.hover(&by::label("关闭窗口"));
+    let img = h.render();
+    let rgba = img.as_raw();
+    let cx = lights[0].center().x as i32;
+    let cy = lights[0].center().y as i32;
+    let dark = (-3..=3)
+        .flat_map(|dy| (-3..=3).map(move |dx| (dx, dy)))
+        .filter(|&(dx, dy)| {
+            let p = pixel(rgba, w, (cx + dx) as u32, (cy + dy) as u32);
+            p[0] < 160 && p[1] < 80 && p[2] < 80
+        })
+        .count();
+    assert!(dark >= 8, "crisp hover cross ({dark} dark px)");
+}
+
+#[test]
+fn scrollbar_lives_on_the_window_frame_while_content_stays_centred() {
+    for size in [(860, 700), (680, 480)] {
+        let h = Harness::new(joined_model(false), design::app_theme(false), size);
+        let scroll = h.get(&by::id("content-scroll")).rect;
+        assert!(
+            scroll.x0.abs() < 0.5 && (scroll.x1 - f64::from(size.0)).abs() < 0.5,
+            "{size:?}: scroll container spans the window frame: {scroll:?}"
+        );
+        assert!(
+            scroll.y0.abs() < 0.5 && (scroll.y1 - f64::from(size.1)).abs() < 0.5,
+            "{size:?}: scroll container spans the window height: {scroll:?}"
+        );
+        let body = h.get(&by::id("screen-main")).rect;
+        assert!(
+            body.width() <= f64::from(design::PAGE_MAX_W) + 0.5,
+            "{size:?}: body stays within the reading width: {body:?}"
+        );
+        assert!(
+            (body.center().x - f64::from(size.0) / 2.0).abs() < 1.0,
+            "{size:?}: body stays horizontally centred: {body:?}"
+        );
+        assert!(
+            scroll.x1 - body.x1 >= 16.0,
+            "{size:?}: frame scrollbar clears the reading column"
+        );
     }
 }

@@ -44,14 +44,16 @@
 - 字体：系统无衬线；数字与地址 `tabular()`；主指标 39px（`TextSize::Xl3`）。
 - 密度：主界面主卡占据剩余宽度、次卡固定 140px（约 1.7:1 权重），避免三等分卡片；100px 内完成主要信息获取。
 - 动效：切屏 4px 淡入上升（`PAGE_ENTER_RISE`），遵守 reduced motion。
+- 滚动条：滚动容器横跨整个窗口框架（`content-scroll`），正文仍以 `PAGE_MAX_W` 居中，因此 fenestra 内置的 6px 圆角滚动条贴窗口右缘、与阅读列留出 `PAGE_GUTTER` 呼吸空间，并由上下玻璃栏自然裁切在两栏之间；滚动条颜色继承 `theme.text_subtle × 0.6`（灰绿、随深浅色自适应），滚动时出现、静止后淡出。fenestra 暂不提供逐容器滚动条宽度/颜色定制，若要常驻细轨或品牌色需扩展框架渲染层。
 
 ## 4.1 无边框窗口壳（已落地）
 
 参考 `wechat-ui/native` 的无边框实现，原生端以 `WindowOptions::borderless()` 去掉系统标题栏与外框，由客户端自绘 46px 玻璃标题栏（`design::TOP_BAR_H`）：
 
 - 整条标题栏是 `.drag_region()`，空白处、品牌 lockup 与状态胶囊均可拖动窗口；窗口主体与其他控件不抢占拖拽。
-- 左侧为 macOS 风格三色灯（`#ff5f57` / `#febc2e` / `#28c840`），悬停显示 `× / − / □`，通过 `WindowControl::{Close, Minimize, Maximize}` 触发真实的关闭、最小化、缩放；与标题栏其他区域一样遵守无障碍语义（按钮名「关闭窗口 / 最小化窗口 / 最大化窗口」）。
-- 左侧紧跟品牌 lockup，中间是实时状态胶囊（圆点 + 「正在贡献 / 正在连接 / 已暂停 / 已停止 / 准备加入 / 阅读约定」），右侧保留深浅色切换与更新时效；玻璃标题栏叠在环境光之上，与内容成为一体，而非独立的系统外框。
+- 左侧为 macOS 原生规格三色灯：12px 不透明矢量圆、8px 间距、1px 平台描边（`#ff5f57`/`#e0443e`、`#febc2e`/`#dea123`、`#28c840`/`#1aab29`），悬停显示 1.25px 像素对齐矢量 `× / − / □`（不用缩小的 24px Lucide 描边图标，避免发虚），通过 `WindowControl::{Close, Minimize, Maximize}` 触发真实的关闭、最小化、缩放；与标题栏其他区域一样遵守无障碍语义（按钮名「关闭窗口 / 最小化窗口 / 最大化窗口」）。
+- 左侧紧跟品牌 lockup，中间是实时状态胶囊（圆点 + 「正在贡献 / 正在连接 / 已暂停 / 已停止 / 准备加入 / 阅读约定」），右侧保留深浅色切换与固定宽度（88px）的语义化同步槽位（「同步中… / 已同步 / 同步延迟」）；玻璃标题栏叠在环境光之上，与内容成为一体，而非独立的系统外框。
+- 同步槽位不显示逐秒倒计时：1s 时钟仍累计 `update_age_secs` 供轮询与陈旧判定，但文案只在状态跃迁（正常 → 超过 30 秒未刷新 → 恢复）时变化，槽位宽度恒定，因此不会造成标题栏文字抖动或中间胶囊位移。
 - 无头回归：`tests/shell.rs` 覆盖 `window_options().borderless`、标题栏拖拽区、三色灯 `window_control_at` 命中、最小尺寸 `680×480` 下的三段不重叠。
 
 ## 5. SVG 图标体系
@@ -79,7 +81,7 @@
 
 ## 8. 落地清单
 
-- `brand.rs`：`NAME = "MewEdge"`，`TAGLINE = "闲置网络贡献"`，`tile()` 渐变节点图标 + `app_icon()` 4×4 超采样原生图标。
+- `brand.rs`：`NAME = "MewEdge"`，`TAGLINE = "闲置网络贡献"`，`tile()` 渐变节点图标 + `app_icon()` 4×4 超采样原生图标；`macos_app_icon()` / `export_iconset()` 导出满幅 1024px macOS 应用图标，`package-gui.sh` 经 `iconutil` 生成 `AppIcon.icns` 并写入 `CFBundleIconFile`，Finder / Dock / 启动台均显示品牌图标。
 - `atmosphere.rs`：`ambient_backdrop()` 双点环境光 + `hero_art()` 星座插画卡片（620×132 设计网格，5 个节点与 2 个轨道环，主题色透明度分层）。
 - `design.rs`：`refined_theme` / `glass_chrome` / `card_style` / `accent_panel` / `icon_action` 统一视觉语言。
 - `icons.rs`：Lucide 语义图标薄封装，缺失图标在测试中直接 panic。

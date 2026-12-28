@@ -33,6 +33,7 @@ done
 [[ -n "$OUT_DIR" ]] || { echo "--out-dir <dir> is required" >&2; exit 2; }
 [[ "$(uname -s)" == "Darwin" ]] || { echo "macOS .app/.dmg packaging requires Darwin" >&2; exit 2; }
 command -v hdiutil >/dev/null || { echo "hdiutil is required" >&2; exit 1; }
+command -v iconutil >/dev/null || { echo "iconutil is required" >&2; exit 1; }
 
 if [[ -z "$VERSION" ]]; then
   VERSION="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
@@ -69,11 +70,22 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleVersion</key><string>${VERSION}</string>
+  <key>CFBundleIconFile</key><string>AppIcon.icns</string>
+  <key>CFBundleIconName</key><string>AppIcon</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
 PLIST
+
+# Generate a standard macOS .icns from the same brand mark the GUI draws, so
+# Finder, Dock and Launchpad show the app icon instead of a generic placeholder.
+# This must happen before codesign so the resource is sealed into the bundle.
+ICONSET="$OUT_DIR/.app.iconset"
+rm -rf "$ICONSET"
+"$BINARY" --export-iconset "$ICONSET"
+iconutil -c icns -o "$APP/Contents/Resources/AppIcon.icns" "$ICONSET"
+rm -rf "$ICONSET"
 
 # Always sign the bundle itself: rustc emits a linker-signed adhoc Mach-O whose
 # CodeDirectory has "Info.plist=not bound, Sealed Resources=none". Dropping that
@@ -98,6 +110,7 @@ STAGE="$OUT_DIR/.dmg-stage"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/${APP_NAME}.app"
+cp "$APP/Contents/Resources/AppIcon.icns" "$STAGE/.VolumeIcon.icns"
 ln -s /Applications "$STAGE/Applications"
 cat > "$STAGE/README.txt" <<EOF
 ${APP_NAME} ${VERSION} — macOS ${ARCH} canary build
@@ -110,8 +123,23 @@ If macOS says "cannot be opened because the developer cannot be verified":
 Service platform: https://cp.ai4opc.com.cn
 This is an ad-hoc signed canary build, not a notarized official release.
 EOF
-hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$OUT_DIR/$DMG_NAME" >/dev/null
+# Create a writable image first so FinderInfo (custom volume icon) can be
+# enabled on the volume, then convert to the compressed UDZO we ship.
+DMG_RW="$OUT_DIR/.${DMG_NAME%.dmg}.udrw.dmg"
+hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDRW "$DMG_RW" >/dev/null
 rm -rf "$STAGE"
+if command -v SetFile >/dev/null; then
+  MOUNT="$(mktemp -d "${TMPDIR:-/tmp}/meow-edge-dmg.XXXXXX")"
+  if hdiutil attach -nobrowse -noautoopen -mountpoint "$MOUNT" "$DMG_RW" >/dev/null 2>&1; then
+    SetFile -a C "$MOUNT" || echo "WARN: could not enable custom volume icon" >&2
+    hdiutil detach -quiet "$MOUNT" >/dev/null 2>&1 || true
+  else
+    echo "WARN: could not mount dmg to enable custom volume icon" >&2
+  fi
+  rmdir "$MOUNT" 2>/dev/null || true
+fi
+hdiutil convert "$DMG_RW" -format UDZO -o "$OUT_DIR/$DMG_NAME" >/dev/null
+rm -f "$DMG_RW"
 shasum -a 256 "$OUT_DIR/$DMG_NAME" > "$OUT_DIR/$DMG_NAME.sha256"
 
 if [[ -n "${MEOW_RELEASE_SIGNING_KEY:-}" ]]; then

@@ -4852,6 +4852,7 @@ dependencies = [
  "fenestra",
  "kurbo",
  "meow-iroh",
+ "png",
  "reqwest",
  "serde",
  "serde_json",

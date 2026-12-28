@@ -190,6 +190,100 @@ pub fn tray_glyph(edge: u32) -> (u32, u32, Vec<u8>) {
     (n, n, rgba)
 }
 
+/// Standard macOS `.iconset` entries consumed by `iconutil -c icns`.
+const MACOS_ICONSET: &[(&str, u32)] = &[
+    ("icon_16x16.png", 16),
+    ("icon_16x16@2x.png", 32),
+    ("icon_32x32.png", 32),
+    ("icon_32x32@2x.png", 64),
+    ("icon_128x128.png", 128),
+    ("icon_128x128@2x.png", 256),
+    ("icon_256x256.png", 256),
+    ("icon_256x256@2x.png", 512),
+    ("icon_512x512.png", 512),
+    ("icon_512x512@2x.png", 1024),
+];
+
+/// Full-bleed macOS app icon as straight-alpha RGBA8 at `edge` px.
+///
+/// Unlike [`app_icon`] (a rounded tile for the window/taskbar), macOS applies
+/// its own squircle mask to app icons, so the background fills the entire
+/// square and the white connected-nodes mark is enlarged to stay legible at
+/// 16px in Finder, Dock and Launchpad.
+pub fn macos_app_icon(edge: u32) -> (u32, u32, Vec<u8>) {
+    let n = edge.max(1);
+    let theme = Theme::from_accent(BRAND_HUE, Mode::Light);
+    let from = rgb(theme.accents.step(8));
+    let to = rgb(theme.accents.step(10));
+    let ink = rgb(theme.on_accent);
+    let nodes = [
+        (47.0_f32, 17.0_f32),
+        (17.0_f32, 32.0_f32),
+        (47.0_f32, 47.0_f32),
+    ];
+    let node_r = 7.2_f32;
+    let link_r = 3.0_f32;
+    let subsamples = 4_u32;
+    let total = (subsamples * subsamples) as f32;
+    let mut rgba = vec![0_u8; (n as usize) * (n as usize) * 4];
+
+    for py in 0..n {
+        for px in 0..n {
+            let mut sum = [0.0_f32; 3];
+            for sy in 0..subsamples {
+                for sx in 0..subsamples {
+                    let x = (px as f32 + (sx as f32 + 0.5) / subsamples as f32) / n as f32 * 64.0;
+                    let y = (py as f32 + (sy as f32 + 0.5) / subsamples as f32) / n as f32 * 64.0;
+                    let in_glyph = nodes
+                        .iter()
+                        .any(|&(nx, ny)| (x - nx).powi(2) + (y - ny).powi(2) <= node_r * node_r)
+                        || segment_distance(x, y, nodes[1], nodes[0]) <= link_r
+                        || segment_distance(x, y, nodes[1], nodes[2]) <= link_r;
+                    let colour = if in_glyph {
+                        ink
+                    } else {
+                        let t = ((x + y) / 128.0).clamp(0.0, 1.0);
+                        [
+                            from[0] + (to[0] - from[0]) * t,
+                            from[1] + (to[1] - from[1]) * t,
+                            from[2] + (to[2] - from[2]) * t,
+                        ]
+                    };
+                    for (slot, channel) in sum.iter_mut().zip(colour) {
+                        *slot += channel;
+                    }
+                }
+            }
+            let idx = ((py as usize) * (n as usize) + (px as usize)) * 4;
+            for (slot, channel) in rgba[idx..idx + 3].iter_mut().zip(sum) {
+                *slot = ((channel / total) * 255.0).round() as u8;
+            }
+            rgba[idx + 3] = 255;
+        }
+    }
+    (n, n, rgba)
+}
+
+/// Write one icon raster as a PNG (used by the macOS packaging pipeline).
+pub fn write_icon_png(path: &std::path::Path, edge: u32) -> std::io::Result<()> {
+    let (w, h, rgba) = macos_app_icon(edge);
+    let file = std::fs::File::create(path)?;
+    let mut encoder = png::Encoder::new(file, w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(std::io::Error::other)?;
+    writer.write_image_data(&rgba).map_err(std::io::Error::other)
+}
+
+/// Export a complete `.iconset` directory for `iconutil -c icns`.
+pub fn export_iconset(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for &(name, edge) in MACOS_ICONSET {
+        write_icon_png(&dir.join(name), edge)?;
+    }
+    Ok(())
+}
+
 fn segment_distance(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
     let (ax, ay) = a;
     let (bx, by) = b;
