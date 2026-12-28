@@ -10,7 +10,7 @@ use meow_edge_gui::bridge::Bridge;
 use meow_edge_gui::system_proxy::{ProxyRestoreSnapshot, SystemProxyConfig};
 use meow_edge_gui::types::{
     ConnectionView, ConsumerState, CredentialView, DeviceSessionView, IssuedCredential, JoinTerms,
-    LocalConfig, RoutingMode, Screen, UsageDay, UsageView, WalletInfo,
+    LocalConfig, RoutingMode, Screen, StatementDay, StatementView, UsageDay, UsageView, WalletInfo,
 };
 use meow_edge_gui::ui::{Busy, Model, Msg};
 use meow_edge_gui::{brand, design};
@@ -21,6 +21,9 @@ const INVITE_URL: &str = "https://cp.example.com/join/inv-0123456789abcdef012345
 struct FakeBridge {
     config: Mutex<Option<LocalConfig>>,
     wallet: Mutex<WalletInfo>,
+    statements: Mutex<Option<StatementView>>,
+    statements_calls: AtomicUsize,
+    statements_error: Mutex<Option<String>>,
     status: Mutex<Option<meow_iroh::EdgeStatus>>,
     commands: Mutex<Vec<meow_iroh::ControlCommand>>,
     revoked: AtomicBool,
@@ -52,6 +55,9 @@ impl Default for FakeBridge {
         Self {
             config: Mutex::new(None),
             wallet: Mutex::new(WalletInfo::default()),
+            statements: Mutex::new(None),
+            statements_calls: AtomicUsize::new(0),
+            statements_error: Mutex::new(None),
             status: Mutex::new(None),
             commands: Mutex::new(Vec::new()),
             revoked: AtomicBool::new(false),
@@ -149,6 +155,21 @@ impl Bridge for FakeBridge {
 
     fn fetch_wallet(&self, _: &LocalConfig) -> Result<WalletInfo, String> {
         Ok(self.wallet.lock().unwrap().clone())
+    }
+
+    fn fetch_statements(
+        &self,
+        _: &LocalConfig,
+        _: Option<&str>,
+    ) -> Result<(StatementView, String), String> {
+        self.statements_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(err) = self.statements_error.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok((
+            self.statements.lock().unwrap().clone().unwrap_or_default(),
+            "acc-fake-statements".into(),
+        ))
     }
 
     fn read_status(&self) -> Option<meow_iroh::EdgeStatus> {
@@ -273,7 +294,7 @@ impl Bridge for FakeBridge {
             configured: true,
             consumption_enabled: true,
             clash_template:
-                "proxies:\n  - name: 喵节点-消费\n    type: http\n    password: <proxy_pass>\n"
+                "proxies:\n  - name: MewEdge-消费\n    type: http\n    password: <proxy_pass>\n"
                     .into(),
             credentials: self.consumer_credentials.lock().unwrap().clone(),
             notice: "明文代理密码仅在签发或轮换时显示一次。".into(),
@@ -714,16 +735,16 @@ fn join_consent_main_and_opt_out_flow() {
     let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
 
     assert!(h
-        .query(&by::label_contains("把闲置网络变成有用的连接"))
+        .query(&by::label_contains("粘贴邀请码，开始使用"))
         .is_some());
     // The empty-field helper explains both accepted forms up front.
-    assert!(has(&h, "粘贴完整链接会自动识别平台地址"));
+    assert!(has(&h, "粘贴完整链接会自动识别服务平台"));
     h.update(Msg::InviteInput(INVITE_URL.into()));
-    assert!(has(&h, "下一步：阅读并同意"));
+    assert!(has(&h, "继续"));
 
     h.update(Msg::GoConsent);
     assert!(h
-        .query(&by::label_contains("开始之前，用一分钟了解"))
+        .query(&by::label_contains("三条说明，一分钟读完"))
         .is_some());
     assert!(has(&h, "同意并开启"));
     assert!(h
@@ -780,7 +801,7 @@ fn join_consent_main_and_opt_out_flow() {
     assert!(bridge.revoked.load(Ordering::SeqCst));
     assert!(has(&h, "已退出并撤销授权"));
     assert!(h
-        .query(&by::label_contains("把闲置网络变成有用的连接"))
+        .query(&by::label_contains("粘贴邀请码，开始使用"))
         .is_some());
     assert!(live_nodes(&h) > 0);
 }
@@ -841,7 +862,7 @@ fn main_layout_balances_whitespace_and_never_clips_when_scrolled() {
     let h = Harness::new(joined_model(false), theme.clone(), (860, 700));
     let top = h.get(&by::id("top-bar")).rect;
     let footer = h.get(&by::id("footer")).rect;
-    let title = h.get(&by::label("运行概览")).rect;
+    let title = h.get(&by::label("贡献中")).rect;
     let details = h.get(&by::role(Semantics::Button).name("查看明细")).rect;
     let top_gap = title.y0 - top.y1;
     let bottom_gap = footer.y0 - details.y1;
@@ -855,7 +876,7 @@ fn main_layout_balances_whitespace_and_never_clips_when_scrolled() {
     // of being pushed behind it by the centring wrapper.
     let h = Harness::new(joined_model(false), theme, (680, 480));
     let top = h.get(&by::id("top-bar")).rect;
-    let title = h.get(&by::label("运行概览")).rect;
+    let title = h.get(&by::label("贡献中")).rect;
     assert!(
         title.y0 >= top.y1 + 12.0,
         "title clipped at min size: y0={} top y1={}",
@@ -963,7 +984,7 @@ fn join_errors_are_shown_in_plain_language() {
     h.update(Msg::AcceptAndJoin);
     assert!(h.run_effects() > 0);
     assert!(h
-        .query(&by::label_contains("开始之前，用一分钟了解"))
+        .query(&by::label_contains("三条说明，一分钟读完"))
         .is_some());
     assert!(has(&h, "邀请码已失效"));
     assert!(h.app().join_error.is_some());
@@ -1392,7 +1413,7 @@ fn main_without_service_disables_switch_and_offers_start() {
 }
 
 #[test]
-fn layout_is_centred_pinned_to_bottom_and_equal_width() {
+fn layout_is_centred_pinned_to_bottom_and_emphasises_primary() {
     let h = Harness::new(joined_model(false), design::app_theme(false), (860, 700));
 
     // Content column is capped at 720px and centred in the 860px window.
@@ -1407,22 +1428,18 @@ fn layout_is_centred_pinned_to_bottom_and_equal_width() {
         footer.width()
     );
     assert!((footer.y1 - 700.0).abs() < 0.6, "footer y1={}", footer.y1);
-    let privacy = h.get(&by::label_contains("不扫描局域网")).rect;
+    let privacy = h.get(&by::label_contains("不读取本机内容")).rect;
     assert!(privacy.y0 > 620.0, "privacy y0={}", privacy.y0);
 
-    // The three stat cards share the content width equally.
+    // The primary available-points card takes the surplus width while the two
+    // secondary cards stay compact, so one number reads as the focal anchor.
     let first = h.get(&by::label("可用积分")).rect.x0;
     let second = h.get(&by::label("明日可用")).rect.x0;
     let third = h.get(&by::label("今日贡献")).rect.x0;
     let gap_a = second - first;
     let gap_b = third - second;
-    assert!(gap_a > 200.0, "card step too small: {gap_a}");
-    // Sub-pixel card widths round to whole pixels, so allow a 1px step drift.
-    assert!(
-        (gap_a - gap_b).abs() < 1.5,
-        "steps differ: {gap_a} vs {gap_b}"
-    );
-    assert!(third < 640.0, "third card overflows content width: {third}");
+    assert!(gap_a > gap_b + 120.0, "primary card not emphasised: {gap_a} vs {gap_b}");
+    assert!(third < 700.0, "third card overflows content width: {third}");
 
     // At the minimum window size the content keeps a 24px gutter.
     let h = Harness::new(joined_model(false), design::app_theme(false), (680, 480));
@@ -1435,8 +1452,9 @@ fn layout_is_centred_pinned_to_bottom_and_equal_width() {
         footer.y1
     );
     let third = h.get(&by::label("今日贡献")).rect.x0;
-    // (632 - 2*16) / 3 = 200px cards: third card starts at 456, label at 476.
-    assert!((third - 476.0).abs() < 2.0, "min third label x0={third}");
+    // Primary card takes the surplus, secondary cards stay 140px wide, so the
+    // third label starts around 536px inside the 680px window.
+    assert!((third - 536.0).abs() < 2.0, "min third label x0={third}");
 }
 
 #[test]
@@ -2509,4 +2527,151 @@ fn system_proxy_direct_suffix_hot_swaps_without_disconnect() {
     h.update(Msg::ConsumerSystemProxyDisable);
     flush(&mut h);
     assert!(!bridge.system_proxy.lock().unwrap().enabled);
+}
+
+#[test]
+fn ambient_glow_and_constellation_nodes_are_rendered() {
+    // The join screen paints a two-point ambient glow behind the window and a
+    // vector constellation in the hero card. Both are theme-driven, so verify
+    // the rendered pixels rather than only the element tree.
+    let mut h = Harness::new(
+        Model::with_bridge(Arc::new(FakeBridge::default())),
+        design::app_theme(false),
+        (860, 700),
+    );
+    h.set_system_fonts(true);
+    let img = h.render();
+    let rgba = img.as_raw();
+    let w = img.width();
+    let green_bias = |x, y| {
+        let p = pixel(rgba, w, x, y);
+        i32::from(p[1]) - i32::from(p[0])
+    };
+    assert!(
+        green_bias(100, 100) > green_bias(430, 350) + 2,
+        "top-left ambient glow should tint the page ({}) vs centre ({})",
+        green_bias(100, 100),
+        green_bias(430, 350)
+    );
+    assert!(
+        green_bias(760, 620) > green_bias(430, 350) + 1,
+        "bottom-right ambient glow should tint the page ({}) vs centre ({})",
+        green_bias(760, 620),
+        green_bias(430, 350)
+    );
+    // Accent-green constellation dots sit in the hero's right half; the brand
+    // tile and primary button are outside this band.
+    let nodes = (500..760)
+        .flat_map(|x| (190..300).map(move |y| (x, y)))
+        .filter(|&(x, y)| {
+            let p = pixel(rgba, w, x, y);
+            i32::from(p[1]) > i32::from(p[0]) + 30
+                && i32::from(p[1]) > i32::from(p[2]) + 15
+        })
+        .count();
+    assert!(nodes > 60, "constellation nodes should paint ({nodes} px)");
+}
+
+/// `YYYY-MM-DD` for a UTC day offset from today (negative = past days).
+fn utc_date_offset(offset_days: i64) -> String {
+    let days = meow_edge_gui::types::utc_today_days() + offset_days;
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + i64::from(m <= 2);
+    format!("{y:04}-{:02}-{:02}", m, d)
+}
+
+fn sample_statements() -> StatementView {
+    StatementView {
+        days: 7,
+        periods: [2, 5, 3, 9, 6, 12, 18]
+            .into_iter()
+            .enumerate()
+            .map(|(i, contributed)| StatementDay {
+                date: utc_date_offset(i as i64 - 6),
+                contributed,
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn seven_day_trend_uses_daily_statements_and_paints_sparkline() {
+    let bridge = Arc::new(FakeBridge::with_joined());
+    *bridge.statements.lock().unwrap() = Some(sample_statements());
+    let mut h = Harness::new(
+        Model::with_bridge(bridge.clone()),
+        design::app_theme(false),
+        (860, 700),
+    );
+    h.set_system_fonts(true);
+    assert!(has(&h, "近 7 日趋势 · 仅你可见"));
+    assert!(h.app().statements.is_none());
+    let before = h.get(&by::role(Semantics::Button).name("查看明细")).rect;
+
+    h.update(Msg::Refresh);
+    flush(&mut h);
+    assert_eq!(bridge.statements_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        h.app()
+            .statements
+            .as_ref()
+            .unwrap()
+            .seven_day_total(meow_edge_gui::types::utc_today_days()),
+        55
+    );
+    let after = h.get(&by::role(Semantics::Button).name("查看明细")).rect;
+    assert!(
+        (after.y0 - before.y0).abs() < 1.0,
+        "trend arrival shifted layout: {before:?} -> {after:?}"
+    );
+
+    // Verify the actual vector curve pixels next to the primary metric.
+    let cap = h.get(&by::label("近 7 日趋势 · 仅你可见")).rect;
+    let img = h.render();
+    let rgba = img.as_raw();
+    let w = img.width();
+    let x_start = (cap.x1 as u32).saturating_sub(148);
+    let x_end = (cap.x1 as u32 + 2).min(w);
+    let y_start = (cap.y1 as u32 + 1).min(img.height() - 1);
+    let y_end = (y_start + 28).min(img.height());
+    let accent = (x_start..x_end)
+        .flat_map(|x| (y_start..y_end).map(move |y| (x, y)))
+        .filter(|&(x, y)| {
+            let p = pixel(rgba, w, x, y);
+            i32::from(p[1]) > i32::from(p[0]) + 30 && i32::from(p[1]) > i32::from(p[2]) + 15
+        })
+        .count();
+    assert!(accent > 40, "7-day trend curve should paint ({accent} px)");
+}
+
+#[test]
+fn seven_day_trend_fails_quietly_and_throttles_polling() {
+    let bridge = Arc::new(FakeBridge::with_joined());
+    *bridge.statements_error.lock().unwrap() = Some("HTTP 403 insufficient_scope".into());
+    let mut h = Harness::new(
+        Model::with_bridge(bridge.clone()),
+        design::app_theme(false),
+        (860, 700),
+    );
+    h.update(Msg::Refresh);
+    flush(&mut h);
+    assert_eq!(bridge.statements_calls.load(Ordering::SeqCst), 1);
+    assert!(h.app().statements.is_none());
+    assert!(h.app().statements_token.is_none());
+    assert!(!has(&h, "设备授权已失效"));
+    assert!(!has(&h, "平台请求未成功"));
+    assert!(has(&h, "近 7 日趋势 · 仅你可见"));
+
+    // 30-second poll window suppresses duplicate requests on 3s status ticks.
+    h.update(Msg::Refresh);
+    flush(&mut h);
+    assert_eq!(bridge.statements_calls.load(Ordering::SeqCst), 1);
 }

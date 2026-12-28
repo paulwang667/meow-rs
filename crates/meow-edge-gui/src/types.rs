@@ -117,6 +117,28 @@ mod tests {
         let reloaded: ConsumerState = serde_json::from_str(&encoded).unwrap();
         assert_eq!(reloaded, updated);
     }
+
+    #[test]
+    fn statement_periods_expand_into_seven_utc_days_without_inventing_history() {
+        // 2026-12-28 is day 20815 since the epoch.
+        let today = parse_utc_date_days("2026-12-28").unwrap();
+        assert_eq!(today, 20815);
+        let view: StatementView = serde_json::from_str(
+            r#"{
+                "days": 7,
+                "periods": [
+                    {"date": "2026-12-22", "contributed": 99, "consumed": 3},
+                    {"date": "2026-12-26", "contributed": 12},
+                    {"date": "2026-12-28", "contributed": 18},
+                    {"date": "bad-date", "contributed": 7}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(view.seven_day_series(today), [99, 0, 0, 0, 12, 0, 18]);
+        assert_eq!(view.seven_day_total(today), 129);
+        assert_eq!(StatementView::default().seven_day_series(today), [0; 7]);
+    }
 }
 
 /// Read-only wallet summary returned by `GET /api/v1/billing/wallet/summary`.
@@ -130,6 +152,77 @@ pub struct WalletInfo {
     pub hold: i64,
     pub pending: i64,
     pub available: i64,
+}
+
+/// One UTC-day settlement period from `GET /api/v1/account/statements?days=7`.
+/// Only the contribution field is consumed here; the endpoint returns more
+/// fields which serde ignores.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatementDay {
+    pub date: String,
+    pub contributed: i64,
+}
+
+/// Daily contribution history used by the main screen's 7-day trend line.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatementView {
+    pub days: u32,
+    pub periods: Vec<StatementDay>,
+}
+
+/// Days since 1970-01-01 for a `YYYY-MM-DD` UTC date.
+fn parse_utc_date_days(date: &str) -> Option<i64> {
+    let mut parts = date.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146097 + doe - 719468)
+}
+
+/// Today's UTC day number (days since 1970-01-01).
+pub fn utc_today_days() -> i64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    secs.div_euclid(86_400)
+}
+
+impl StatementView {
+    /// Expand the sparse settlement periods into seven UTC days ending at
+    /// `today_days` (index 0 = six days ago, index 6 = today). Missing days
+    /// stay zero: no contribution is ever invented for the chart.
+    pub fn seven_day_series(&self, today_days: i64) -> [i64; 7] {
+        let mut series = [0i64; 7];
+        for period in &self.periods {
+            let Some(day) = parse_utc_date_days(&period.date) else {
+                continue;
+            };
+            let offset = today_days - day;
+            if (0..7).contains(&offset) {
+                let idx = (6 - offset) as usize;
+                series[idx] = series[idx].saturating_add(period.contributed.max(0));
+            }
+        }
+        series
+    }
+
+    pub fn seven_day_total(&self, today_days: i64) -> i64 {
+        self.seven_day_series(today_days)
+            .into_iter()
+            .fold(0i64, i64::saturating_add)
+    }
 }
 
 /// Short-lived, scope-restricted `acc-` session derived from `dev-` via

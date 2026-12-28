@@ -1,4 +1,4 @@
-# 喵节点消费闭环设计规格（P0 + P1）
+# MewEdge 消费闭环设计规格（P0 + P1）
 
 Status: Accepted — P0-1/P0-2/P0-3 与 P1 已实施，可调项配置化（2026-12-24）
 Date: 2026-12-24
@@ -207,7 +207,7 @@ pub fn transfer(
 
 ```yaml
 proxies:
-  - name: "喵节点-消费"
+  - name: "MewEdge-消费"
     type: http
     server: "<platform-endpoint>"
     port: <port>

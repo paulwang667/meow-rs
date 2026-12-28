@@ -3,9 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>下载与安装 — 喵节点</title>
-<meta name="description" content="下载喵节点桌面客户端：支持 macOS、Windows 与 Linux。当前为邀请内测阶段，安装包按邀请发放；三步完成入网，无需管理员权限，可随时暂停或退出。">
+<title>下载与安装 — MewEdge</title>
+<meta name="description" content="下载 MewEdge 桌面客户端：支持 macOS、Windows 与 Linux。当前为邀请内测阶段，安装包按邀请发放；三步完成入网，无需管理员权限，可随时暂停或退出。">
 <meta name="theme-color" content="#0e8a54">
+<link rel="canonical" href="https://www.ai4opc.com.cn/download.html">
+<meta property="og:url" content="https://www.ai4opc.com.cn/download.html">
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
 <link rel="stylesheet" href="styles.css">
 <script>
@@ -26,7 +28,7 @@
 
 <header class="site-header">
   <div class="container nav">
-    <a class="brand" href="index.html" aria-label="喵节点首页">
+    <a class="brand" href="index.html" aria-label="MewEdge 首页">
       <svg class="mark" viewBox="0 0 64 64" aria-hidden="true">
         <defs>
           <linearGradient id="mg-nav-d" x1="0" y1="0" x2="1" y2="1">
@@ -37,7 +39,7 @@
         <path d="M21 32 43 19M21 32l22 13" stroke="#fff" stroke-width="4.6" stroke-linecap="round" fill="none"/>
         <circle cx="43" cy="19" r="5.8" fill="#fff"/><circle cx="21" cy="32" r="5.8" fill="#fff"/><circle cx="43" cy="45" r="5.8" fill="#fff"/>
       </svg>
-      <span>喵节点</span>
+      <span>MewEdge</span>
       <span class="brand-divider" aria-hidden="true"></span>
       <span class="brand-tag">闲置算力贡献</span>
     </a>
@@ -73,7 +75,7 @@
     <div class="container">
       <div class="banner" role="status">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
-        <div><strong>当前为邀请内测阶段。</strong>桌面客户端安装包尚未开放公开下载，会按邀请发放；下方是各平台的安装与入网流程，供提前了解。如已收到邀请，可直接打开邀请链接查看入网指引。</div>
+        <div><strong>当前为灰度内测阶段。</strong>macOS arm64 已提供 MewEdge 内测安装包（仅做 ad-hoc 签名，仅供联调，不作为正式发布）；Windows 与 Linux 安装包准备中。安装后填写服务平台 <code>https://cp.ai4opc.com.cn</code> 并粘贴邀请码即可入网。</div>
       </div>
 
       <div class="platforms">
@@ -82,15 +84,17 @@
             <span class="platform-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 3.5c.9-.9 2.3-.9 3.2 0s.9 2.3 0 3.2l-5.4 5.4-3.2-3.2Z"/><path d="M11.1 8.9 4 16v4h4l7.1-7.1"/></svg>
             </span>
-            <span class="badge badge-muted">按邀请发放</span>
+            <span class="badge badge-muted">灰度内测 · 未签名</span>
           </div>
           <h2>macOS</h2>
           <ol>
-            <li>获取喵节点 <code>.dmg</code> 安装包并打开</li>
-            <li>把「喵节点」拖入「应用程序」并启动</li>
-            <li>粘贴邀请码或邀请链接，同意并开启</li>
+            <li>下载 <code>.dmg</code> 并双击打开，把窗口里的 <code>MewEdge.app</code> 拖到旁边的 <code>Applications</code> 快捷方式</li>
+            <li>若 macOS 提示「无法验证开发者」：在「应用程序」中<strong>右键点击 MewEdge → 打开</strong>，再点弹窗里的「打开」；或在终端执行 <code>xattr -dr com.apple.quarantine "/Applications/MewEdge.app"</code> 后双击启动</li>
+            <li>启动后填写服务平台 <code>https://cp.ai4opc.com.cn</code></li>
+            <li>粘贴邀请码或完整邀请链接，同意并开启</li>
           </ol>
-          <div class="plat-status"><i aria-hidden="true"></i>安装包准备中，内测用户将通过邀请获取</div>
+          <p><a class="btn btn-primary btn-sm" href="canary/MewEdge-0.30.0-macos-arm64-canary.dmg">下载 MewEdge macOS arm64 内测包 (.dmg)</a> <a class="btn btn-ghost btn-sm" href="canary/MewEdge-0.30.0-macos-arm64-canary.dmg.sha256">SHA-256</a></p>
+          <div class="plat-status"><i aria-hidden="true"></i>含桌面控制台与后台服务；仅做 ad-hoc bundle 签名、无 Apple Developer ID，仅供联调；正式发布以 Ed25519 签名清单与开发者签名为准</div>
         </article>
 
         <article class="platform reveal">
@@ -102,7 +106,7 @@
           </div>
           <h2>Windows</h2>
           <ol>
-            <li>获取喵节点 <code>.exe</code> 安装包并双击</li>
+            <li>获取 MewEdge <code>.exe</code> 安装包并双击</li>
             <li>按向导完成安装，无需管理员权限</li>
             <li>粘贴邀请码或邀请链接，同意并开启</li>
           </ol>
@@ -118,7 +122,7 @@
           </div>
           <h2>Linux</h2>
           <ol>
-            <li>获取喵节点 <code>.deb</code> 安装包</li>
+            <li>获取 MewEdge <code>.deb</code> 安装包</li>
             <li>用包管理器安装，普通用户权限即可</li>
             <li>粘贴邀请码或邀请链接，同意并开启</li>
           </ol>
@@ -129,9 +133,10 @@
       <section class="section" id="verify">
         <div class="section-head reveal" style="margin-bottom:24px">
           <div class="eyebrow">安装前校验</div>
-          <h2 class="title">确认安装包来自喵节点</h2>
+          <h2 class="title">确认安装包来自 MewEdge</h2>
         </div>
         <div class="card reveal" style="padding:24px">
+          <p><strong>灰度内测包说明：</strong>上方 macOS arm64 内测包未经 Ed25519 发布签名，也未做 Apple Developer ID 公证，仅供联调；安装前请核对 SHA-256 <code>62349cc66ee459195f3c749598eb40bedafadeb3ff808040941e43051f22a21f</code>（亦见同目录 <code>.sha256</code>）。正式安装包按下方签名流程校验。</p>
           <p>每个正式发布都附带 <code>release-manifest.json</code>（含各平台安装包的 SHA-256 与大小）与 <code>release-manifest.sig</code>（Ed25519 签名）。客户端内置固定公钥，不信任随包附带的公钥文件；请核对公钥指纹一致后再安装：</p>
           <p class="mono" style="word-break:break-all">f14119d33a3d454b2bf7714c8749fd1779fb0aa58bf132c414e60bfccf555573</p>
           <p>在 macOS / Linux 上，把公钥保存为 <code>release-public-key.pem</code> 后运行：</p>
@@ -175,7 +180,7 @@ sha256sum &lt;安装包文件名&gt;</code></pre>
           <div class="section-head">
             <div class="eyebrow">安装前请确认</div>
             <h2 class="title">适合什么样的环境</h2>
-            <p class="lede">喵节点只共享闲置网络资源，不会自动修改你的系统代理、路由或防火墙设置。</p>
+            <p class="lede">MewEdge 只共享闲置网络资源，不会自动修改你的系统代理、路由或防火墙设置。</p>
           </div>
           <div>
             <ul class="check-list" style="display:grid;gap:12px">
@@ -215,7 +220,7 @@ sha256sum &lt;安装包文件名&gt;</code></pre>
   <div class="container">
     <div class="footer-grid">
       <div class="footer-brand">
-        <a class="brand" href="index.html" aria-label="喵节点首页">
+        <a class="brand" href="index.html" aria-label="MewEdge 首页">
           <svg class="mark" viewBox="0 0 64 64" aria-hidden="true">
             <defs>
               <linearGradient id="mg-foot-d" x1="0" y1="0" x2="1" y2="1">
@@ -226,7 +231,7 @@ sha256sum &lt;安装包文件名&gt;</code></pre>
             <path d="M21 32 43 19M21 32l22 13" stroke="#fff" stroke-width="4.6" stroke-linecap="round" fill="none"/>
             <circle cx="43" cy="19" r="5.8" fill="#fff"/><circle cx="21" cy="32" r="5.8" fill="#fff"/><circle cx="43" cy="45" r="5.8" fill="#fff"/>
           </svg>
-          <span>喵节点</span>
+          <span>MewEdge</span>
         </a>
         <p>闲置算力贡献平台。先从闲置网络开始，未来接入 AI 算力贡献。</p>
       </div>
@@ -256,7 +261,7 @@ sha256sum &lt;安装包文件名&gt;</code></pre>
       </div>
     </div>
     <div class="footer-bottom">
-      <span>© <span data-year>2026</span> 喵节点</span>
+      <span>© <span data-year>2026</span> MewEdge</span>
       <span class="foot-privacy">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
         不扫描局域网 · 不读取本机浏览记录 · 积分仅限平台内使用

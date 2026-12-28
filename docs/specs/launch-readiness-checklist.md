@@ -113,7 +113,7 @@ Status: 汇总清单，2026-12-22
 
 ## 八、平台化生产闭环（P0 / P1 / P2）
 
-以下为「喵节点」平台化后的消费闭环与生产配套状态；设计见 `docs/specs/consumption-loop-design.md`，运维见 `docs/runbooks/billing.md`、`docs/runbooks/release-signing.md`、`docs/runbooks/backup-restore.md`。
+以下为 MewEdge 平台化后的消费闭环与生产配套状态；设计见 `docs/specs/consumption-loop-design.md`，运维见 `docs/runbooks/billing.md`、`docs/runbooks/release-signing.md`、`docs/runbooks/backup-restore.md`。
 
 - [x] **P0 消费闭环**：P0-1 消费凭证接入网关鉴权（双摘要、ingest 授权同步、入站验密、权威 `credential_hash`、轮换/吊销与 C6 二次校验）、P0-2 账本原子划转、P0-3 连接配置与按日用量接口及 `/portal` 界面（`ced9812c` 前的 `277db8d1`、`ced9812c`）。
 - [x] **P1 运营与体验闭环**：站内通知与订阅偏好、用户侧 UTC 日对账与争议窗口、版本化条款/积分规则/公告发布与过渡期、自助邀请限额与防刷，以及 `/portal` 九分区与 `/console` 条款与公告分区（`ced9812c`）。
@@ -126,3 +126,4 @@ Status: 汇总清单，2026-12-22
   3. 在官网各页补 `canonical`/`og:url` 绝对地址，替换 `terms.html` 第 10 节运营主体、统一社会信用代码/备案、客服与投诉邮箱并完成法务复核；
   4. 执行一次真实环境备份恢复演练与首个带签名 Release 发布；
   5. 完成 UP-01~04 真机与长稳验证（见 §一）。
+  执行口径与 fail-closed 预检见 `docs/runbooks/production-release-gate.md` 与 `scripts/release/production-preflight.sh`；桌面消费模式 G1 真机见 `docs/runbooks/g1-consumer-gate.md`。

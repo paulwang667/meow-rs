@@ -12,7 +12,7 @@ test('inline script parses', () => {
 });
 
 test('shell ships six complementary panels and a pairing gate without OTP or password inputs', () => {
-  assert.match(html, /<title>喵节点 · 贡献者门户<\/title>/);
+  assert.match(html, /<title>MewEdge · 贡献者门户<\/title>/);
   for (const tab of ['pair', 'ledger', 'eligibility', 'devices', 'account', 'appeals']) {
     assert.match(html, new RegExp(`data-tab="${tab}"`), `missing tab ${tab}`);
     assert.match(html, new RegExp(`id="panel-${tab}"`), `missing panel ${tab}`);

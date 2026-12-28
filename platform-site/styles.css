@@ -1,4 +1,4 @@
-/* 喵节点 platform site — shared styles.
+/* MewEdge platform site — shared styles.
    No build step, no external assets. Brand accent follows the desktop app's
    hue-150 green ramp; light/dark are driven by [data-theme] on <html>. */
 

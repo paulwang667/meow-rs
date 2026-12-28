@@ -1,6 +1,6 @@
 # 三平台安装包签名与校验运维指南（P2-1）
 
-适用范围：喵节点桌面客户端 macOS / Windows / Linux 发布包，以及随发布产出的 OpenWrt `ipk` / `apk`。签名只覆盖发布产物清单，不代替 macOS 公证与 Windows Authenticode；两者可并存。
+适用范围：MewEdge 桌面客户端 macOS / Windows / Linux 发布包，以及随发布产出的 OpenWrt `ipk` / `apk`。签名只覆盖发布产物清单，不代替 macOS 公证与 Windows Authenticode；两者可并存。
 
 ## 1. 密钥管理
 

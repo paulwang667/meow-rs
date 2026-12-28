@@ -4850,6 +4850,7 @@ dependencies = [
  "base64 0.22.1",
  "ctrlc",
  "fenestra",
+ "kurbo",
  "meow-iroh",
  "reqwest",
  "serde",

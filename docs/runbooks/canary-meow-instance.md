@@ -1,6 +1,6 @@
 # 灰度 meow 实例配置方案（ ubuntu@43.160.212.118 ）
 
-适用范围：在已有生产业务的 `VM-0-11-ubuntu`（Ubuntu 26.04 LTS，2 vCPU / 955 MiB / 39 GiB）上新增**独立隔离的 meow 灰度实例**，用于验证「喵节点」消费闭环与网关链路，不改动现有 `meow.service`（7890/1053）、`nginx`（80/443）、`gateway.service`、`supply-server.service`、`live-agent-*`、`postgresql@18-main`。
+适用范围：在已有生产业务的 `VM-0-11-ubuntu`（Ubuntu 26.04 LTS，2 vCPU / 955 MiB / 39 GiB）上新增**独立隔离的 meow 灰度实例**，用于验证 MewEdge 消费闭环与网关链路，不改动现有 `meow.service`（7890/1053）、`nginx`（80/443）、`gateway.service`、`supply-server.service`、`live-agent-*`、`postgresql@18-main`。
 
 本方案是**灰度部署配置**，不是生产放行。真实 FQDN/TLS、发布签名密钥、64-hex `self_invite_gateway_id`、备份口令、官网主体/备案与 G1 真机验收仍按 `docs/runbooks/production-release-gate.md` 与 `docs/runbooks/g1-consumer-gate.md` 单独完成。
 
@@ -154,7 +154,9 @@ sudo install -d -m 0750 -o root -g meow-canary /etc/meow-canary
 sudo install -d -m 0750 -o meow-canary -g meow-canary /var/lib/meow-canary
 sudo install -d -m 0755 -o root -g root /opt/meow-canary
 sudo install -m 0555 -o root -g root /opt/meow/meow /opt/meow-canary/meow
-# 写入 §2 配置并替换 secret，再写入 §4 meow.env（填入真实控制面地址）
+# 写入 §2 配置并替换 secret，再写入 §4 meow.env（首行须含 HOME=/var/lib/meow-canary）
+sudo install -d -m 0700 -o meow-canary -g meow-canary \
+  /var/lib/meow-canary/.config /var/lib/meow-canary/.cache
 sudo chmod 0640 /etc/meow-canary/config.yaml /etc/meow-canary/meow.env
 sudo install -d -m 0700 -o meow-canary -g meow-canary /etc/meow-canary/secrets
 sudo install -m 0600 -o meow-canary -g meow-canary \
@@ -205,9 +207,42 @@ sudo userdel meow-canary
 
 | 灰度阶段已完成 | 生产放行仍需（`production-release-gate.md`） |
 |---|---|
-| 独立 meow 实例与端口隔离、systemd 加固 | 「喵节点」真实 FQDN 与 TLS/mTLS 证书（现有 certbot 证书属其他业务） |
+| 独立 meow 实例与端口隔离、systemd 加固 | MewEdge 真实 FQDN 与 TLS/mTLS 证书（现有 certbot 证书属其他业务） |
 | 回环 + SSH 隧道，零公网代理暴露 | `MEOW_RELEASE_SIGNING_KEY` 匹配内置公钥 `f14119d3…555573` |
 | 消费计费 fail-closed 与授权同步验证 | 64-hex `self_invite_gateway_id`、`MEOW_BACKUP_PASSPHRASE` |
 | 不触碰现有支付/网关/数据库业务 | 官网 `canonical`/`og:url`、主体/备案/投诉邮箱与法务复核；首个带签名 Release；真实环境备份恢复演练；G1 真机记录 |
 
 另需单独整改的服务器安全项：`PermitRootLogin yes`、`X11Forwarding yes`、22 对 Anywhere 开放、`ubuntu ALL=(ALL) NOPASSWD:ALL`、无 fail2ban；以及现有 `/opt/meow/meow` 属主 `ubuntu` 可写的问题。
+
+---
+
+## 8. 2026-12-25 实际部署与验证记录
+
+### 8.1 实测发现（需写入正式部署步骤）
+
+1. **`HOME` 必须重定向**：`useradd --system --no-create-home` 创建的 `meow-canary` 无 `/home/meow-canary`，而单元启用了 `ProtectHome=true`。首次启动出现 `logbook`、`traffic ledger`、`geodata` 下载与 `meow-cli controllers publish` 的 `Permission denied` 警告。修复方式：`meow.env` 首行加 `HOME=/var/lib/meow-canary`，并预建 `/var/lib/meow-canary/.config`、`/var/lib/meow-canary/.cache`（0700 `meow-canary`）；重启后 `Country.mmdb` 正常下载（7,663,924 bytes），无新增权限错误。
+2. **现有二进制版本边界**：`/opt/meow/meow` 为 `v0.30.0`，`strings` 确认**不含** `MEOW_BILLING_*` 环境变量，因此当前灰度实例只能作为**纯 DIRECT 基线实例**，§5 的消费闭环 407 / `Capture` / 吊销验证暂不可执行。需先将当前 HEAD 交叉编译为 `x86_64-unknown-linux-gnu` 并替换 `/opt/meow-canary/meow`（保持 root:root 0555），再启用 §4 计费变量做消费闭环灰度。
+
+### 8.2 验证结果
+
+| 项 | 实测 |
+|---|---|
+| 配置校验 `meow -t` | `Configuration test passed`（mode=rule, rules=1） |
+| 服务状态 | `meow-canary.service` active；加固项 `NoNewPrivileges=yes`、`ProtectSystem=strict`、`UMask=0077`、`ReadWritePaths=/var/lib/meow-canary` |
+| 监听 | `127.0.0.1:17890` / `127.0.0.1:11053` / `127.0.0.1:19090`，进程 `meow-canary`，RSS ≈ 19 MiB |
+| 文件权限 | `config.yaml` 与 `meow.env` 0640 `root:meow-canary`；二进制 0555 `root:root`；状态目录 0750 `meow-canary` |
+| DIRECT 基线 | 服务器本机 `curl -x http://127.0.0.1:17890 https://www.gstatic.com/generate_204` → `204` |
+| SSH 隧道基线 | `ssh -N -L 17890:127.0.0.1:17890` 后本机 curl → `204`（0.81s） |
+| REST API | 未带认证 `/version` → `401`；带 secret → `200 {"version":"v0.30.0","meta":true}` |
+| 隔离性 | UFW 仍仅放行 22/80/443；无新增非回环监听；`meow`、`nginx`、`gateway`、`supply-server`、`postgresql@18-main` 全部 active |
+| 消费闭环 407 / Capture / 吊销 | **BLOCKED**：现有 v0.30.0 二进制无 `MEOW_BILLING_*`，控制面 `/etc/meow-controller` 尚未部署 |
+
+未记录、未回显任何 secret 明文；服务当前保持运行，回滚命令见 §6。
+
+### 8.3 新版二进制替换（为生产控制面准备）
+
+- 本机以 `x86_64-unknown-linux-musl` 交叉编译当前 HEAD 的 `meow`、`meow-controller`、`meow-cp-agent` 成功（静态 PIE，需从目标机只读拷贝 `/usr/include/{linux,asm,asm-generic}` 及 `x86_64-linux-gnu/asm` 供 BoringSSL 与 bindgen 使用，并设置 `BINDGEN_EXTRA_CLANG_ARGS="--target=x86_64-unknown-linux-musl --sysroot=<musl-sysroot> -I<headers>"`）。
+- 上传至服务器：`/opt/meow-canary/meow` 已替换为新版（旧 `v0.30.0` 备份为 `/opt/meow-canary/meow-v0.30.0`，回滚直接 `install -m 0555 -o root -g root /opt/meow-canary/meow-v0.30.0 /opt/meow-canary/meow && systemctl restart meow-canary`）；`/opt/meow-control/{meow-controller,meow-cp-agent}` 为 0555 `root:root`，尚未启动。
+- 新版 `strings /opt/meow-canary/meow` 确认包含完整 `MEOW_BILLING_*`；重启后 `-t` 通过、`/version` 200、DIRECT 204、无错误日志，RSS ≈ 30 MiB。
+- 消费闭环 407 / Capture / 吊销仍为 **BLOCKED**：`MEOW_BILLING_ENDPOINT` 未设置、`/etc/meow-controller` 未部署、9092 mTLS 未放行，且正式生产 FQDN/TLS、签名私钥、64-hex gateway id、备份口令、官网主体/备案与 G1 真机记录仍缺。
+- 可复现交叉编译已固化为 `scripts/release/cross-build-linux-musl.sh`，外置盘依赖归档位于 `/Volumes/ext-data/meow-cross-deps/`（`linux-headers/`、`linux-headers.tar.gz`、`dependencies.json`）；脚本 `--no-build` 环境检查与 `--out-dir` 全量构建均已端到端验证通过。

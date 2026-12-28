@@ -17,7 +17,7 @@ use crate::prefs::{self, UiPrefs};
 use crate::system_proxy::{self, ProxyRestoreSnapshot, SystemProxyConfig};
 use crate::types::{
     ConnectionView, ConsumerState, DeviceSessionView, IssuedCredential, JoinTerms, LocalConfig,
-    UsageView, WalletInfo,
+    StatementView, UsageView, WalletInfo,
 };
 
 /// How long a pause/resume command waits for the edge agent to acknowledge
@@ -29,6 +29,14 @@ const CONTROL_ACK_POLL: Duration = Duration::from_millis(100);
 pub trait Bridge: Send + Sync {
     fn load_config(&self) -> Option<LocalConfig>;
     fn fetch_wallet(&self, cfg: &LocalConfig) -> Result<WalletInfo, String>;
+    /// Daily contribution periods for the 7-day trend line. `token` is an
+    /// optional cached `acc-` session; the bridge mints one via `dev-` when
+    /// absent, and always returns the token it used so the caller can cache it.
+    fn fetch_statements(
+        &self,
+        cfg: &LocalConfig,
+        token: Option<&str>,
+    ) -> Result<(StatementView, String), String>;
     fn read_status(&self) -> Option<meow_iroh::EdgeStatus>;
     /// Send a control command; pause/resume wait for the status snapshot to
     /// reflect the change so the UI does not snap back for one poll cycle.
@@ -351,6 +359,23 @@ impl Bridge for RealBridge {
         }
         resp.json::<WalletInfo>()
             .map_err(|e| format!("积分响应解析失败：{e}"))
+    }
+
+    fn fetch_statements(
+        &self,
+        cfg: &LocalConfig,
+        token: Option<&str>,
+    ) -> Result<(StatementView, String), String> {
+        let access_token = match token.filter(|t| t.starts_with("acc-")) {
+            Some(t) => t.to_owned(),
+            None => self.exchange_device_session(cfg)?.access_token,
+        };
+        let url = format!(
+            "{}/api/v1/account/statements?days=7",
+            cfg.controller_url.trim_end_matches('/')
+        );
+        let view: StatementView = get_json(&url, Some(&access_token))?;
+        Ok((view, access_token))
     }
 
     fn read_status(&self) -> Option<meow_iroh::EdgeStatus> {

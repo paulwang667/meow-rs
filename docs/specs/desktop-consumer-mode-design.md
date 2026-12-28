@@ -1,4 +1,4 @@
-# 喵节点桌面客户端「消费模式」设计规格（方案 B）
+# MewEdge 桌面客户端「消费模式」设计规格（方案 B）
 
 - 状态：Implemented（阶段 1 + 阶段 2 系统代理开关；第 11 节三项决策均按建议通过，真机放行待物理验证）
 - 日期：2026-12-25
@@ -9,7 +9,7 @@
 
 ### 1.1 目标
 
-在现有「喵节点桌面客户端」内增加**轻量消费模式**：用户无需另装 Clash/Mihomo 或手工抄写代理账密，即可在同一个已签名、已入网的客户端里完成「查看可用积分 → 划转额度 → 签发/轮换消费凭证 → 一键连接/断开 → 查看用量」。
+在现有「MewEdge 桌面客户端」内增加**轻量消费模式**：用户无需另装 Clash/Mihomo 或手工抄写代理账密，即可在同一个已签名、已入网的客户端里完成「查看可用积分 → 划转额度 → 签发/轮换消费凭证 → 一键连接/断开 → 查看用量」。
 
 ### 1.2 方案 B 的边界
 
@@ -172,7 +172,7 @@ pub struct DeviceSession {
   "credential_hash": "cred_<36 hex>",
   "proxy_user": "cred_<36 hex>",
   "proxy_pass": "ps_<32 hex>",
-  "endpoint": "proxy.miaonode.example",
+  "endpoint": "edge.miaonode.example",
   "port": 443,
   "issued_ts_ms": 1766600000000,
   "system_proxy_enabled": false

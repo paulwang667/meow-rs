@@ -11,7 +11,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Pinned Ed25519 verifying key for 喵节点 platform releases (32 raw bytes hex).
+/// Pinned Ed25519 verifying key for MewEdge platform releases (32 raw bytes hex).
 /// Rotate together with `MEOW_RELEASE_SIGNING_KEY` in CI using a signed release.
 pub const PINNED_RELEASE_PUBLIC_KEY_HEX: &str =
     "f14119d33a3d454b2bf7714c8749fd1779fb0aa58bf132c414e60bfccf555573";

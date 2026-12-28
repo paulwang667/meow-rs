@@ -74,7 +74,7 @@
       "max_per_tx": 10000,
       "max_per_day": 50000,
       "fee_bps": 0,
-      "portal_endpoint": "proxy.miaonode.example",
+      "portal_endpoint": "edge.miaonode.example",
       "portal_port": 443
     },
     "experience": {

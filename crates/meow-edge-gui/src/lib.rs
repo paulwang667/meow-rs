@@ -1,6 +1,7 @@
 //! Pure-Rust desktop control panel for residential edge contributors,
 //! built on the fenestra native GUI framework.
 
+pub mod atmosphere;
 pub mod brand;
 pub mod bridge;
 pub mod clipboard;

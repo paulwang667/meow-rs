@@ -11,8 +11,12 @@
 #   ./issue-material.sh [--out-dir DIR] [--server-name FQDN]
 #                       [--agent-id ID] [--api-listen ADDR]
 #                       [--agent-listen ADDR] [--agent-server ADDR]
-#                       [--kernel-base-url URL] [--days N] [--force]
-#                       [--rotate-ca]
+#                       [--kernel-base-url URL] [--billing-state-dir DIR]
+#                       [--days N] [--force] [--rotate-ca]
+#
+# Under systemd ProtectSystem=strict, --billing-state-dir MUST point to a
+# directory listed in ReadWritePaths (e.g. /var/lib/meow-controller/billing);
+# billing state files under /etc/... are read-only and fail closed on write.
 #
 # Defaults issue a local/loopback-ready set under ./local with SAN
 # localhost + 127.0.0.1. For a real deployment pass the public FQDN:
@@ -93,6 +97,7 @@ API_LISTEN="127.0.0.1:9091"
 AGENT_LISTEN="127.0.0.1:9092"
 AGENT_SERVER=""
 KERNEL_BASE_URL="http://127.0.0.1:9090"
+BILLING_STATE_DIR=""
 DAYS=825
 FORCE=0
 ROTATE_CA=0
@@ -106,6 +111,7 @@ while [[ $# -gt 0 ]]; do
     --agent-listen) AGENT_LISTEN="$2"; shift 2 ;;
     --agent-server) AGENT_SERVER="$2"; shift 2 ;;
     --kernel-base-url) KERNEL_BASE_URL="$2"; shift 2 ;;
+    --billing-state-dir) BILLING_STATE_DIR="$2"; shift 2 ;;
     --days) DAYS="$2"; shift 2 ;;
     --force) FORCE=1; shift ;;
     --rotate-ca) ROTATE_CA=1; FORCE=1; shift ;;
@@ -118,6 +124,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 command -v openssl >/dev/null || { echo "openssl is required" >&2; exit 1; }
+[[ -n "$BILLING_STATE_DIR" ]] || BILLING_STATE_DIR="${OUT_DIR}/billing"
 [[ "$DAYS" =~ ^[0-9]+$ ]] && (( DAYS > 0 )) || { echo "--days must be a positive integer" >&2; exit 2; }
 [[ "$AGENT_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "--agent-id contains unsafe characters" >&2; exit 2; }
 [[ "$SERVER_NAME" =~ ^[A-Za-z0-9.:_-]+$ ]] || { echo "--server-name contains unsafe characters" >&2; exit 2; }
@@ -267,17 +274,17 @@ cat > "$CTRL_JSON" <<EOF
   "maintenance_window": { "start_hour": 0, "end_hour": 24 },
   "billing": {
     "enabled": false,
-    "wal_dir": "${OUT_DIR}/billing",
+    "wal_dir": "${BILLING_STATE_DIR}",
     "queue_capacity": 8192,
     "sweep_interval_secs": 60,
     "reconcile_interval_secs": 300,
     "report_interval_secs": 3600,
     "ingest_token": { "file": "$OUT_DIR/secrets/ingest.token" },
-    "ownership_file": "$OUT_DIR/billing/ownership.json",
-    "identities_file": "$OUT_DIR/billing/identities.json",
-    "rates_file": "$OUT_DIR/billing/rates.json",
-    "authenticity_file": "$OUT_DIR/billing/authenticity.json",
-    "invites_file": "$OUT_DIR/billing/invites.json",
+    "ownership_file": "$BILLING_STATE_DIR/ownership.json",
+    "identities_file": "$BILLING_STATE_DIR/identities.json",
+    "rates_file": "$BILLING_STATE_DIR/rates.json",
+    "authenticity_file": "$BILLING_STATE_DIR/authenticity.json",
+    "invites_file": "$BILLING_STATE_DIR/invites.json",
     "authenticity": {
       "require_verification": true,
       "terms_version": "residential-use-v1",

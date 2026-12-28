@@ -11,7 +11,7 @@ use fenestra::prelude::*;
 use crate::icons;
 
 /// Product name shown in the top-bar lockup and the window title.
-pub const NAME: &str = "喵节点";
+pub const NAME: &str = "MewEdge";
 /// Short descriptor that completes the lockup.
 pub const TAGLINE: &str = "闲置网络贡献";
 /// Brand accent hue; matches the default accent of [`crate::design::refined_theme`].

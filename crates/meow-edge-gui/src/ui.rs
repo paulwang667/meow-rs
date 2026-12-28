@@ -11,7 +11,7 @@ use crate::local_proxy::{LocalProxyForwarder, ProxyCredentials};
 use crate::system_proxy::{self, RestoreOutcome};
 use crate::types::{
     ConnectionView, ConsumerState, DeviceSessionView, IssuedCredential, JoinTerms, LocalConfig,
-    RoutingConfig, RoutingMode, Screen, UsageView, WalletInfo,
+    RoutingConfig, RoutingMode, Screen, StatementView, UsageView, WalletInfo,
 };
 use crate::views;
 
@@ -57,6 +57,8 @@ pub enum Msg {
     Tick,
     WalletFetched(WalletInfo),
     WalletFailed(String),
+    /// 7-day contribution periods plus the `acc-` token used to fetch them.
+    StatementsFetched(Result<(StatementView, String), String>),
     StatusFetched(Option<meow_iroh::EdgeStatus>),
     TogglePause,
     CommandDone(Result<(), String>),
@@ -155,6 +157,13 @@ pub struct Model {
     /// False until the first successful wallet fetch; numbers show `—`
     /// rather than a misleading zero before then.
     pub wallet_loaded: bool,
+    /// Daily contribution periods for the 7-day trend line; `None` until the
+    /// first successful fetch, and never shown as fabricated history.
+    pub statements: Option<StatementView>,
+    /// Cached short-lived `acc-` session (with expiry) for statements polling.
+    pub statements_token: Option<(String, Instant)>,
+    pub statements_inflight: bool,
+    pub last_statements_fetch: Option<Instant>,
     pub edge_status: Option<meow_iroh::EdgeStatus>,
     /// False until the first status poll resolves, so startup says
     /// "checking…" instead of flashing a red "not running".
@@ -251,6 +260,10 @@ impl Model {
             config: None,
             wallet: WalletInfo::default(),
             wallet_loaded: false,
+            statements: None,
+            statements_token: None,
+            statements_inflight: false,
+            last_statements_fetch: None,
             edge_status: None,
             status_checked: false,
             terms: None,
@@ -389,7 +402,7 @@ impl Model {
         )
     }
 
-    fn refresh_cmd(&self) -> Cmd<Msg> {
+    fn refresh_cmd(&mut self) -> Cmd<Msg> {
         let status_cmd = self.spawn(|bridge| bridge.read_status(), Msg::StatusFetched);
         let wallet_cmd = match &self.config {
             Some(cfg) => {
@@ -404,7 +417,37 @@ impl Model {
             }
             None => Cmd::none(),
         };
-        Cmd::batch([status_cmd, wallet_cmd])
+        let statements_cmd = self.statements_cmd();
+        Cmd::batch([status_cmd, wallet_cmd, statements_cmd])
+    }
+
+    /// Statements are a slow-changing daily series, so poll them at most once
+    /// every 30 seconds (and never overlap requests) rather than on every 3s
+    /// status tick.
+    fn statements_cmd(&mut self) -> Cmd<Msg> {
+        const STATEMENTS_POLL: Duration = Duration::from_secs(30);
+        if self.statements_inflight
+            || self
+                .last_statements_fetch
+                .is_some_and(|at| at.elapsed() < STATEMENTS_POLL)
+        {
+            return Cmd::none();
+        }
+        let Some(cfg) = self.config.clone() else {
+            return Cmd::none();
+        };
+        let token = self.active_consumer_token().or_else(|| {
+            self.statements_token
+                .as_ref()
+                .filter(|(_, deadline)| Instant::now() < *deadline)
+                .map(|(token, _)| token.clone())
+        });
+        self.statements_inflight = true;
+        self.last_statements_fetch = Some(Instant::now());
+        self.spawn(
+            move |bridge| bridge.fetch_statements(&cfg, token.as_deref()),
+            Msg::StatementsFetched,
+        )
     }
 
     fn active_consumer_token(&self) -> Option<String> {
@@ -532,7 +575,7 @@ impl Model {
             move |bridge| {
                 let issued = match rotate {
                     Some(hash) => bridge.rotate_credential(&cfg, &token, &hash)?,
-                    None => bridge.issue_credential(&cfg, &token, "喵节点桌面客户端")?,
+                    None => bridge.issue_credential(&cfg, &token, "MewEdge Desktop")?,
                 };
                 let mut state = template;
                 state.credential_hash = issued.credential_hash.clone();
@@ -865,6 +908,10 @@ impl Model {
                 self.terms_loading = false;
                 self.wallet = WalletInfo::default();
                 self.wallet_loaded = false;
+                self.statements = None;
+                self.statements_token = None;
+                self.statements_inflight = false;
+                self.last_statements_fetch = None;
                 self.edge_status = None;
                 self.status_checked = false;
                 self.update_age_secs = None;
@@ -900,6 +947,20 @@ impl Model {
             Msg::WalletFailed(err) => {
                 self.wallet_error = Some(Self::human_error(&err));
                 self.update_age_secs = Some(0);
+                Cmd::none()
+            }
+            Msg::StatementsFetched(Ok((statements, token))) => {
+                self.statements_inflight = false;
+                self.statements = Some(statements);
+                // Slightly shorter than the server's 15-minute `acc-` TTL.
+                self.statements_token = Some((token, Instant::now() + Duration::from_secs(14 * 60)));
+                Cmd::none()
+            }
+            Msg::StatementsFetched(Err(_)) => {
+                // The trend is supplementary: stay silent on the main screen
+                // and retry on the next poll window with a fresh session.
+                self.statements_inflight = false;
+                self.statements_token = None;
                 Cmd::none()
             }
             Msg::StatusFetched(status) => {
@@ -1040,6 +1101,10 @@ impl Model {
                 self.config = None;
                 self.wallet = WalletInfo::default();
                 self.wallet_loaded = false;
+                self.statements = None;
+                self.statements_token = None;
+                self.statements_inflight = false;
+                self.last_statements_fetch = None;
                 self.edge_status = None;
                 self.status_checked = false;
                 self.invite.clear();
@@ -1395,7 +1460,7 @@ impl Model {
                     return Cmd::none();
                 };
                 let snippet = format!(
-                    "proxies:\n  - name: \"喵节点-消费\"\n    type: http\n    server: \"{}\"\n    port: {}\n    username: \"{}\"\n    password: \"{}\"\n",
+                    "proxies:\n  - name: \"MewEdge-消费\"\n    type: http\n    server: \"{}\"\n    port: {}\n    username: \"{}\"\n    password: \"{}\"\n",
                     state.endpoint, state.port, state.proxy_user, state.proxy_pass
                 );
                 self.consumer_error = None;

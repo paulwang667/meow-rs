@@ -1,0 +1,598 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MewEdge · 客户端视觉重设计</title>
+<style>
+  :root {
+    --page: #eef2ef;
+    --page-2: #e3ebe6;
+    --surface: #ffffff;
+    --raised: #ffffff;
+    --glass: rgba(255,255,255,.76);
+    --ink: #181f1b;
+    --ink-2: #525e56;
+    --ink-3: #7d8a82;
+    --line: rgba(20,42,30,.075);
+    --line-2: rgba(20,42,30,.13);
+    --accent: #0f8a57;
+    --accent-hover: #0c7a4c;
+    --on-accent: #ffffff;
+    --accent-soft: rgba(15,138,87,.085);
+    --accent-edge: rgba(15,138,87,.22);
+    --grid: rgba(20,42,30,.045);
+    --glow-a: rgba(15,138,87,.14);
+    --glow-b: rgba(126,196,156,.16);
+    --shadow-win: 0 1px 1px rgba(14,32,22,.04), 0 8px 24px rgba(14,32,22,.06), 0 36px 80px rgba(14,32,22,.12);
+    --shadow-card: 0 1px 2px rgba(14,32,22,.05), 0 5px 14px -3px rgba(14,32,22,.06);
+    --shadow-accent: 0 5px 16px -3px rgba(15,138,87,.14), 0 1px 2px rgba(14,32,22,.05);
+    --inset-top: rgba(255,255,255,.9);
+    --sans: "SF Pro Display", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Hiragino Sans GB", sans-serif;
+    --mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, monospace;
+  }
+  html[data-theme="dark"] {
+    --page: #0e100f;
+    --page-2: #141817;
+    --surface: #161917;
+    --raised: #1d211e;
+    --glass: rgba(22,25,23,.78);
+    --ink: #eff3f0;
+    --ink-2: #bcc7c0;
+    --ink-3: #7f8c84;
+    --line: rgba(255,255,255,.08);
+    --line-2: rgba(255,255,255,.14);
+    --accent: #2fb87b;
+    --accent-hover: #3ac487;
+    --on-accent: #08160f;
+    --accent-soft: rgba(47,184,123,.11);
+    --accent-edge: rgba(47,184,123,.28);
+    --grid: rgba(255,255,255,.028);
+    --glow-a: rgba(24,126,80,.22);
+    --glow-b: rgba(15,80,54,.16);
+    --shadow-win: 0 1px 1px rgba(0,0,0,.3), 0 12px 30px rgba(0,0,0,.35), 0 44px 100px rgba(0,0,0,.55);
+    --shadow-card: 0 1px 2px rgba(0,0,0,.34), 0 6px 18px -4px rgba(0,0,0,.24);
+    --shadow-accent: 0 5px 20px -4px rgba(24,150,94,.24), 0 1px 2px rgba(0,0,0,.34);
+    --inset-top: rgba(255,255,255,.06);
+  }
+  * { box-sizing: border-box; }
+  html, body { min-height: 100%; }
+  body {
+    margin: 0; color: var(--ink); font-family: var(--sans);
+    font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased;
+    background:
+      radial-gradient(680px 420px at 18% 12%, var(--glow-a), transparent 70%),
+      radial-gradient(560px 480px at 88% 88%, var(--glow-b), transparent 72%),
+      linear-gradient(180deg, var(--page), var(--page-2));
+    background-attachment: fixed;
+  }
+  body::before {
+    content: ""; position: fixed; inset: 0; pointer-events: none;
+    background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+    background-size: 44px 44px; mask-image: radial-gradient(ellipse at 50% 40%, #000 25%, transparent 80%);
+  }
+  svg { display: block; }
+  .wrap { position: relative; max-width: 1260px; margin: 0 auto; padding: 28px 32px 56px; }
+
+  /* top navigation */
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 20px; flex-wrap: wrap; margin-bottom: 26px; }
+  .brand { display: flex; align-items: center; gap: 13px; }
+  .brand-mark {
+    width: 38px; height: 38px; border-radius: 11px; display: grid; place-items: center;
+    color: var(--on-accent); box-shadow: 0 4px 12px -2px rgba(15,138,87,.28), inset 0 1px 0 rgba(255,255,255,.28);
+    background: linear-gradient(138deg, #2dbf7f, #0b7a4c);
+  }
+  .brand h1 { font-size: 16px; font-weight: 680; letter-spacing: -.025em; margin: 0; }
+  .brand p { margin: 1px 0 0; color: var(--ink-3); font-size: 11.5px; letter-spacing: .01em; }
+  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .seg {
+    display: inline-flex; padding: 3px; gap: 2px; border-radius: 10px;
+    background: var(--glass); border: 1px solid var(--line); backdrop-filter: blur(18px);
+    box-shadow: 0 1px 2px rgba(0,0,0,.04);
+  }
+  .tab {
+    border: 0; background: transparent; color: var(--ink-2); padding: 6px 13px; border-radius: 7px;
+    font: inherit; font-size: 12px; font-weight: 550; cursor: pointer; transition: .16s ease;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .tab:hover { color: var(--ink); }
+  .tab[aria-selected="true"] { background: var(--raised); color: var(--ink); box-shadow: 0 1px 3px rgba(0,0,0,.09); }
+  .tab[aria-selected="true"] .num { color: var(--accent); }
+  .num { font-family: var(--mono); font-size: 10px; opacity: .75; }
+  .ghost {
+    border: 1px solid var(--line); background: var(--glass); color: var(--ink-2);
+    border-radius: 10px; padding: 8px 12px; font: inherit; font-size: 12px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 7px; backdrop-filter: blur(18px);
+  }
+  .ghost:hover { color: var(--ink); border-color: var(--line-2); }
+
+  /* stage */
+  .stage { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(272px, .62fr); gap: 30px; align-items: start; }
+  @media (max-width: 980px) { .stage { grid-template-columns: 1fr; } }
+
+  /* macOS window */
+  .window {
+    background: var(--surface); border: 1px solid var(--line-2); border-radius: 15px;
+    box-shadow: var(--shadow-win), inset 0 1px 0 var(--inset-top);
+    overflow: hidden; min-height: 632px; position: relative;
+  }
+  .titlebar {
+    height: 46px; padding: 0 16px; border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; justify-content: space-between;
+    background: var(--glass); backdrop-filter: blur(22px) saturate(160%);
+  }
+  .lights { display: flex; gap: 8px; align-items: center; }
+  .lights i { width: 11px; height: 11px; border-radius: 50%; display: block; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.14); }
+  .lights i:nth-child(1) { background: #ff5f57; }
+  .lights i:nth-child(2) { background: #febc2e; }
+  .lights i:nth-child(3) { background: #28c840; }
+  .tb-center { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; letter-spacing: -.01em; }
+  .tb-center .mini-mark { width: 18px; height: 18px; border-radius: 5px; display: grid; place-items: center; color: var(--on-accent); background: linear-gradient(138deg,#2dbf7f,#0b7a4c); }
+  .tb-actions { display: flex; gap: 4px; }
+  .icon-btn {
+    width: 28px; height: 28px; border: 0; border-radius: 7px; background: transparent;
+    color: var(--ink-3); display: grid; place-items: center; cursor: pointer;
+  }
+  .icon-btn:hover { background: var(--accent-soft); color: var(--accent); }
+  .screen { padding: 38px 44px 30px; min-height: 558px; display: none; position: relative; }
+  .screen.active { display: flex; flex-direction: column; animation: rise .26s cubic-bezier(.2,.8,.2,1); }
+  @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { .screen.active { animation: none; } .pulse::after { animation: none; } }
+
+  /* shared typography */
+  .kicker { font-size: 10.5px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: var(--accent); display: inline-flex; align-items: center; gap: 7px; }
+  .kicker::before { content: ""; width: 14px; height: 1.5px; background: currentColor; border-radius: 2px; }
+  h2 { font-size: 25px; font-weight: 680; letter-spacing: -.035em; line-height: 1.22; margin: 10px 0 6px; }
+  h3 { font-size: 15px; font-weight: 650; letter-spacing: -.015em; margin: 0; }
+  .lede { color: var(--ink-2); font-size: 13px; margin: 0; }
+  .muted { color: var(--ink-3); font-size: 11.5px; }
+  b, strong { font-weight: 640; }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px; border-radius: 999px;
+    background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-edge);
+    font-size: 11.5px; font-weight: 620; white-space: nowrap;
+  }
+  .pill.muted { background: var(--raised); color: var(--ink-3); border-color: var(--line); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; position: relative; }
+  .pulse .dot::after { content: ""; position: absolute; inset: -4px; border-radius: 50%; border: 1.5px solid currentColor; opacity: .5; animation: ring 2.2s ease-out infinite; }
+  @keyframes ring { 0% { transform: scale(.55); opacity: .6; } 80%,100% { transform: scale(1.5); opacity: 0; } }
+
+  /* form */
+  .field { margin-bottom: 16px; }
+  .field label { display: block; font-size: 11.5px; font-weight: 620; color: var(--ink-2); margin-bottom: 7px; }
+  .input-wrap {
+    height: 44px; border-radius: 10px; border: 1px solid var(--line-2); background: var(--raised);
+    display: flex; align-items: center; gap: 9px; padding: 0 12px; transition: .15s;
+    box-shadow: inset 0 1px 2px rgba(0,0,0,.035);
+  }
+  .input-wrap:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .input-wrap .lead { color: var(--accent); flex: none; }
+  .input-wrap input {
+    border: 0; outline: 0; background: transparent; color: var(--ink); width: 100%;
+    font: inherit; font-size: 13px;
+  }
+  .input-wrap input::placeholder { color: var(--ink-3); }
+  .btn {
+    height: 42px; padding: 0 19px; border-radius: 10px; border: 0; font: inherit;
+    font-size: 13px; font-weight: 620; cursor: pointer; display: inline-flex; align-items: center;
+    justify-content: center; gap: 8px; transition: .14s ease;
+  }
+  .btn-primary {
+    background: linear-gradient(180deg, var(--accent-hover), var(--accent));
+    color: var(--on-accent); box-shadow: 0 1px 2px rgba(0,0,0,.12), 0 4px 12px -3px rgba(15,138,87,.35), inset 0 1px 0 rgba(255,255,255,.2);
+  }
+  .btn-primary:hover { filter: brightness(1.06); transform: translateY(-1px); }
+  .btn-secondary { background: var(--raised); color: var(--ink); border: 1px solid var(--line-2); box-shadow: 0 1px 2px rgba(0,0,0,.05); }
+  .btn-secondary:hover { border-color: var(--ink-3); }
+  .btn-block { width: 100%; }
+  .link { color: var(--accent); text-decoration: none; font-size: 12px; font-weight: 580; display: inline-flex; align-items: center; gap: 5px; }
+  .link:hover { text-decoration: underline; }
+
+  /* 1 join */
+  .hero-art { width: 100%; height: 132px; margin: 2px 0 22px; position: relative; overflow: hidden; border-radius: 12px; border: 1px solid var(--line); background: radial-gradient(340px 180px at 78% 20%, var(--accent-soft), transparent 72%), var(--raised); }
+  .hero-art svg.constellation { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .hero-copy { position: absolute; left: 22px; bottom: 18px; display: flex; align-items: center; gap: 12px; }
+  .hero-tile { width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center; color: var(--on-accent); background: linear-gradient(138deg,#2dbf7f,#0b7a4c); box-shadow: 0 6px 16px -4px rgba(15,138,87,.45), inset 0 1px 0 rgba(255,255,255,.28); }
+  .hero-copy h2 { margin: 0; font-size: 21px; }
+  .hero-copy p { margin: 1px 0 0; font-size: 12px; color: var(--ink-2); }
+  .join-body { max-width: 430px; margin: auto 0; }
+  .join-foot { margin-top: auto; padding-top: 16px; border-top: 1px solid var(--line); color: var(--ink-3); font-size: 11px; display: flex; align-items: center; gap: 8px; }
+
+  /* 2 consent */
+  .consent-list { display: flex; flex-direction: column; gap: 10px; margin: 22px 0 18px; }
+  .consent-item {
+    display: flex; gap: 14px; padding: 15px 17px; align-items: flex-start;
+    border: 1px solid var(--line); border-radius: 12px; background: var(--raised);
+    box-shadow: var(--shadow-card);
+  }
+  .consent-item .ico {
+    width: 32px; height: 32px; border-radius: 9px; flex: none; display: grid; place-items: center;
+    background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-edge);
+  }
+  .consent-item strong { display: block; font-size: 13px; font-weight: 640; margin-bottom: 2px; }
+  .consent-item span { color: var(--ink-2); font-size: 12px; }
+  .consent-actions { margin-top: auto; padding-top: 18px; display: flex; align-items: center; gap: 10px; }
+
+  /* 3 home */
+  .home-grid { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr); gap: 18px; flex: 1; margin-top: 22px; }
+  .main-metric {
+    border: 1px solid var(--accent-edge); border-radius: 14px; padding: 26px 27px 22px;
+    display: flex; flex-direction: column; justify-content: space-between; position: relative; overflow: hidden;
+    background: radial-gradient(320px 220px at 105% -10%, var(--accent-soft), transparent 70%), var(--raised);
+    box-shadow: var(--shadow-accent), inset 0 1px 0 var(--inset-top);
+  }
+  .main-metric::after {
+    content: ""; position: absolute; right: -34px; bottom: -46px; width: 210px; height: 210px;
+    border-radius: 50%; border: 1px solid var(--accent-edge); opacity: .55; pointer-events: none;
+    box-shadow: 0 0 0 28px var(--accent-soft), 0 0 0 56px transparent;
+  }
+  .metric-label { font-size: 11.5px; color: var(--ink-2); display: flex; align-items: center; gap: 7px; font-weight: 560; }
+  .metric-label svg { color: var(--accent); }
+  .metric-value {
+    font-family: var(--mono); font-size: 54px; font-weight: 620; letter-spacing: -.055em;
+    line-height: 1.05; margin: 14px 0 8px; font-variant-numeric: tabular-nums;
+  }
+  .metric-value small { font-size: 15px; color: var(--ink-3); margin-left: 7px; font-family: var(--sans); font-weight: 540; letter-spacing: 0; }
+  .metric-sub { color: var(--ink-2); font-size: 12px; }
+  .metric-sub b { color: var(--ink); font-family: var(--mono); font-weight: 620; }
+  .spark { width: 100%; height: 52px; margin-top: 14px; opacity: .9; }
+  .side { display: flex; flex-direction: column; gap: 12px; }
+  .switch-card {
+    border: 1px solid var(--line); border-radius: 14px; padding: 20px; background: var(--raised);
+    box-shadow: var(--shadow-card), inset 0 1px 0 var(--inset-top);
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .switch-card .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .switch-card .row p { margin: 3px 0 0; font-size: 11.5px; color: var(--ink-3); }
+  .toggle {
+    width: 44px; height: 25px; border-radius: 999px; background: var(--accent);
+    position: relative; border: 0; cursor: pointer; flex: none; transition: .18s;
+    box-shadow: inset 0 1px 2px rgba(0,0,0,.14);
+  }
+  .toggle::after {
+    content: ""; position: absolute; top: 3px; right: 3px; width: 19px; height: 19px;
+    border-radius: 50%; background: var(--on-accent); transition: transform .18s;
+    box-shadow: 0 1px 3px rgba(0,0,0,.22);
+  }
+  .toggle.off { background: var(--line-2); box-shadow: inset 0 1px 2px rgba(0,0,0,.08); }
+  .toggle.off::after { transform: translateX(-19px); background: var(--ink-3); }
+  .side-note {
+    font-size: 11.5px; color: var(--ink-3); padding: 11px 13px; border-radius: 10px;
+    background: var(--accent-soft); border: 1px solid var(--accent-edge);
+    display: flex; gap: 9px; align-items: flex-start; line-height: 1.55;
+  }
+  .side-note svg { flex: none; margin-top: 1px; color: var(--accent); }
+  .home-foot {
+    margin-top: 20px; padding-top: 15px; border-top: 1px solid var(--line);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .nav { display: flex; gap: 4px; }
+  .nav-item {
+    border: 0; background: transparent; color: var(--ink-3); font: inherit; font-size: 12px; font-weight: 560;
+    padding: 7px 11px; border-radius: 8px; cursor: pointer; display: inline-flex; align-items: center; gap: 7px;
+  }
+  .nav-item.active { background: var(--raised); color: var(--ink); box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  .nav-item:hover { color: var(--ink); }
+
+  /* 4 consumer */
+  .consumer-grid { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 18px; flex: 1; margin-top: 22px; }
+  .connect-panel {
+    border: 1px solid var(--line); border-radius: 14px; padding: 24px; background: var(--raised);
+    box-shadow: var(--shadow-card), inset 0 1px 0 var(--inset-top);
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .connect-row { display: flex; align-items: center; gap: 14px; }
+  .connect-icon { width: 46px; height: 46px; border-radius: 12px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-edge); flex: none; }
+  .connect-row p { margin: 3px 0 0; color: var(--ink-2); font-size: 12px; }
+  .endpoint {
+    margin-top: 18px; padding: 11px 13px; border-radius: 9px; background: var(--page);
+    font-family: var(--mono); font-size: 11.5px; color: var(--ink-2);
+    display: flex; justify-content: space-between; align-items: center; border: 1px solid var(--line);
+  }
+  .endpoint svg { color: var(--accent); }
+  .settings { display: flex; flex-direction: column; gap: 10px; }
+  .setting {
+    border: 1px solid var(--line); border-radius: 12px; padding: 15px 16px; background: var(--raised);
+    box-shadow: var(--shadow-card); display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .setting strong { display: block; font-size: 13px; font-weight: 620; }
+  .setting span { font-size: 11.5px; color: var(--ink-3); }
+
+  /* annotation rail */
+  .notes { display: flex; flex-direction: column; gap: 14px; }
+  .panel {
+    background: var(--glass); border: 1px solid var(--line); border-radius: 13px; padding: 18px 19px;
+    backdrop-filter: blur(20px); box-shadow: 0 1px 2px rgba(0,0,0,.04);
+  }
+  .panel h3 { margin: 0 0 13px; font-size: 12.5px; font-weight: 660; display: flex; align-items: center; gap: 8px; letter-spacing: -.01em; }
+  .panel h3 svg { color: var(--accent); }
+  .principle { display: flex; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 12px; color: var(--ink-2); line-height: 1.55; }
+  .principle:last-child { border-bottom: 0; padding-bottom: 0; }
+  .principle b { color: var(--ink); font-weight: 620; white-space: nowrap; }
+  .ba { font-size: 11.5px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+  .ba:last-child { border-bottom: 0; padding-bottom: 0; }
+  .ba .old { color: var(--ink-3); text-decoration: line-through; display: block; margin-bottom: 4px; }
+  .ba .new { color: var(--ink); font-weight: 580; display: flex; align-items: center; gap: 6px; }
+  .ba .new::before { content: "→"; color: var(--accent); font-weight: 700; }
+  .icon-set { display: grid; grid-template-columns: repeat(6, 1fr); gap: 7px; }
+  .icon-cell { aspect-ratio: 1; border: 1px solid var(--line); border-radius: 8px; display: grid; place-items: center; color: var(--accent); background: var(--raised); }
+  .swatches { display: flex; gap: 7px; align-items: center; }
+  .swatch { width: 22px; height: 22px; border-radius: 6px; border: 1px solid var(--line-2); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="brand">
+      <div class="brand-mark" id="brandMark"></div>
+      <div><h1>MewEdge</h1><p>客户端视觉重设计 · 低门槛 / 轻认知 / SVG 线性语言</p></div>
+    </div>
+    <div class="controls">
+      <div class="seg" role="tablist" aria-label="切换界面">
+        <button class="tab" role="tab" data-screen="join" aria-selected="true"><span class="num">01</span> 入网</button>
+        <button class="tab" role="tab" data-screen="consent" aria-selected="false"><span class="num">02</span> 同意</button>
+        <button class="tab" role="tab" data-screen="home" aria-selected="false"><span class="num">03</span> 贡献</button>
+        <button class="tab" role="tab" data-screen="consumer" aria-selected="false"><span class="num">04</span> 使用</button>
+      </div>
+      <button class="ghost" id="themeBtn"></button>
+    </div>
+  </div>
+
+  <div class="stage">
+    <div class="window">
+      <div class="titlebar">
+        <div class="lights"><i></i><i></i><i></i></div>
+        <div class="tb-center"><span class="mini-mark" id="tbMark"></span><span>MewEdge</span></div>
+        <div class="tb-actions">
+          <button class="icon-btn" id="tbTheme" aria-label="切换主题"></button>
+          <button class="icon-btn" id="tbHelp" aria-label="条款说明"></button>
+        </div>
+      </div>
+
+      <!-- 01 JOIN -->
+      <section class="screen active" id="screen-join">
+        <div class="join-body">
+          <div class="hero-art">
+            <svg class="constellation" viewBox="0 0 620 132" fill="none" aria-hidden="true">
+              <g stroke="currentColor" stroke-width="1" opacity=".16">
+                <path d="M340 96 418 46 496 82 566 34"/>
+                <path d="M418 46 452 108 496 82"/>
+                <path d="M340 96 452 108"/>
+                <circle cx="418" cy="46" r="26"/><circle cx="496" cy="82" r="38"/>
+              </g>
+              <g fill="currentColor" opacity=".55">
+                <circle cx="340" cy="96" r="3"/><circle cx="418" cy="46" r="4.2"/><circle cx="452" cy="108" r="2.6"/><circle cx="496" cy="82" r="3.6"/><circle cx="566" cy="34" r="2.8"/>
+              </g>
+            </svg>
+            <div class="hero-copy">
+              <div class="hero-tile" id="heroTile"></div>
+              <div><h2>粘贴邀请码，开始使用</h2><p>无需注册 · 一分钟完成</p></div>
+            </div>
+          </div>
+          <div class="field">
+            <label for="invite">邀请码</label>
+            <div class="input-wrap"><span class="lead" id="inviteIcon"></span><input id="invite" value="https://cp.ai4opc.com.cn/join/inv-18bd…" placeholder="inv-… 或完整邀请链接"></div>
+            <div class="muted" style="margin-top:7px">支持直接粘贴完整链接，自动识别服务平台</div>
+          </div>
+          <button class="btn btn-primary btn-block" id="joinNext">继续 <span id="joinArrow"></span></button>
+        </div>
+        <div class="join-foot"><span id="joinShield"></span><span>仅共享闲置带宽 · 不读取本机内容 · 随时可停</span></div>
+      </section>
+
+      <!-- 02 CONSENT -->
+      <section class="screen" id="screen-consent">
+        <div>
+          <span class="kicker">开始之前</span>
+          <h2>三条说明，一分钟读完</h2>
+          <p class="lede">看清共享边界，再决定是否继续。</p>
+        </div>
+        <div class="consent-list">
+          <div class="consent-item"><div class="ico" data-icon="share" data-size="17"></div><div><strong>共享什么</strong><span>授权后共享家庭宽带的闲置上行。</span></div></div>
+          <div class="consent-item"><div class="ico" data-icon="shield" data-size="17"></div><div><strong>不会做什么</strong><span>不扫描局域网、不读浏览记录、不需要管理员权限。</span></div></div>
+          <div class="consent-item"><div class="ico" data-icon="power" data-size="17"></div><div><strong>怎么退出</strong><span>随时暂停，或一键退出并清除本机配置。</span></div></div>
+        </div>
+        <a href="#" class="link">查看完整条款与积分说明 <span id="consentExt"></span></a>
+        <div class="consent-actions">
+          <button class="btn btn-primary" id="consentOk">同意并开始 <span id="consentCheck"></span></button>
+          <button class="btn btn-secondary" id="consentBack">返回</button>
+        </div>
+      </section>
+
+      <!-- 03 HOME -->
+      <section class="screen" id="screen-home">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:16px">
+          <div><span class="kicker">贡献中</span><h2>后台安静运行，随时可停</h2></div>
+          <span class="pill pulse" id="homePill"><i class="dot"></i> 运行中</span>
+        </div>
+        <div class="home-grid">
+          <div class="main-metric">
+            <div>
+              <div class="metric-label" id="metricLabel"></div>
+              <div class="metric-value">12,480<small>分</small></div>
+              <div class="metric-sub">今日 <b>+1,350</b> · 明日可用 <b>2,160</b></div>
+            </div>
+            <div>
+              <svg class="spark" viewBox="0 0 360 52" fill="none" aria-hidden="true">
+                <defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--accent)" stop-opacity=".22"/><stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></linearGradient></defs>
+                <path d="M0 44 C28 42, 40 34, 66 36 S110 22, 138 26 S184 14, 210 19 S256 8, 286 12 S328 4, 360 6 L360 52 L0 52Z" fill="url(#sg)"/>
+                <path d="M0 44 C28 42, 40 34, 66 36 S110 22, 138 26 S184 14, 210 19 S256 8, 286 12 S328 4, 360 6" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round"/>
+                <circle cx="360" cy="6" r="3.2" fill="var(--accent)"/>
+              </svg>
+              <div class="muted">近 7 日贡献趋势 · 仅你可见</div>
+            </div>
+          </div>
+          <div class="side">
+            <div class="switch-card">
+              <div class="row"><div><h3>贡献开关</h3><p id="toggleLabel">正在共享闲置上行</p></div><button class="toggle" id="contribToggle" aria-label="贡献开关"></button></div>
+              <div style="border-top:1px solid var(--line);padding-top:13px;display:flex;align-items:center;gap:8px;color:var(--ink-3);font-size:11.5px"><span id="sideShield"></span><span>仅共享带宽，不读取任何本机内容</span></div>
+            </div>
+          </div>
+        </div>
+        <div class="home-foot">
+          <div class="nav">
+            <button class="nav-item active" data-nav="贡献"><span data-icon="nodes" data-size="15"></span> 贡献</button>
+            <button class="nav-item" data-nav="使用"><span data-icon="link" data-size="15"></span> 使用</button>
+          </div>
+          <span class="muted">退出并撤销授权</span>
+        </div>
+      </section>
+
+      <!-- 04 CONSUMER -->
+      <section class="screen" id="screen-consumer">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:16px">
+          <div><span class="kicker">使用网络</span><h2>用贡献积分连接</h2></div>
+          <span class="pill muted">余额 12,480 分</span>
+        </div>
+        <div class="consumer-grid">
+          <div class="connect-panel">
+            <div>
+              <div class="connect-row"><div class="connect-icon" id="connIcon"></div><div><h3 id="connTitle">未连接</h3><p id="connDesc">连接后即可使用共享网络</p></div></div>
+              <div class="endpoint"><span>本机代理</span><span style="display:inline-flex;align-items:center;gap:8px">127.0.0.1:7890 <span id="endpointCopy"></span></span></div>
+            </div>
+            <div style="display:flex;gap:10px;margin-top:18px">
+              <button class="btn btn-primary" id="connBtn">连接 <span id="connArrow"></span></button>
+              <button class="btn btn-secondary">复制代理信息</button>
+            </div>
+          </div>
+          <div class="settings">
+            <div class="setting"><div><strong>系统代理</strong><span>浏览器自动走本机代理</span></div><button class="toggle off" id="proxyToggle" aria-label="系统代理开关"></button></div>
+            <div class="setting"><div><strong>直连名单</strong><span>内网与指定域名直连</span></div><button class="icon-btn" id="bypassBtn" aria-label="直连名单"></button></div>
+            <div class="side-note"><span id="proxyShield"></span><span>可一键还原，不安装虚拟网卡。</span></div>
+          </div>
+        </div>
+        <div class="home-foot">
+          <div class="nav">
+            <button class="nav-item" data-nav="贡献"><span data-icon="nodes" data-size="15"></span> 贡献</button>
+            <button class="nav-item active" data-nav="使用"><span data-icon="link" data-size="15"></span> 使用</button>
+          </div>
+          <span class="muted">不读取浏览记录</span>
+        </div>
+      </section>
+    </div>
+
+    <aside class="notes">
+      <div class="panel">
+        <h3><span id="nCheck"></span> 设计原则</h3>
+        <div class="principle"><b>一屏一件事</b><span>入网、同意、贡献、使用各占一屏，主操作唯一。</span></div>
+        <div class="principle"><b>一个数字</b><span>只突出「可用积分」，其余降为一行次要数据与趋势线。</span></div>
+        <div class="principle"><b>渐进披露</b><span>平台地址、直连名单、协议明细收起，需要时才展开。</span></div>
+        <div class="principle"><b>状态可见</b><span>呼吸状态胶囊 + 主开关，不靠猜。</span></div>
+      </div>
+      <div class="panel">
+        <h3><span id="nList"></span> 文案精简</h3>
+        <div class="ba"><span class="old">把闲置网络变成有用的连接 / 三步完成…</span><span class="new">粘贴邀请码，开始使用</span></div>
+        <div class="ba"><span class="old">开始之前，用一分钟了解 + 5 段长条款</span><span class="new">3 条要点 + 完整条款链接</span></div>
+        <div class="ba"><span class="old">三张等宽数字卡并列</span><span class="new">单一大字 + 一行数据 + 趋势线</span></div>
+        <div class="ba"><span class="old">系统代理 100+ 字确认说明</span><span class="new">开启后自动接管，可一键还原</span></div>
+      </div>
+      <div class="panel">
+        <h3><span id="nNodes"></span> SVG 线性图标</h3>
+        <div class="icon-set" id="iconSet"></div>
+      </div>
+      <div class="panel">
+        <h3><span id="nSliders"></span> 视觉令牌</h3>
+        <div class="swatches">
+          <span class="swatch" style="background:#0f8a57" title="accent light"></span>
+          <span class="swatch" style="background:#2fb87b" title="accent dark"></span>
+          <span class="swatch" style="background:#181f1b" title="ink light"></span>
+          <span class="swatch" style="background:#eff3f0" title="ink dark"></span>
+          <span class="muted" style="margin-left:4px">Hue 150 · 1px alpha hairline</span>
+        </div>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<script>
+const ICONS = {
+  nodes: '<path d="M12 3.2 4.4 7.6v8.8L12 20.8l7.6-4.4V7.6L12 3.2Z"/><circle cx="12" cy="3.2" r="1.5"/><circle cx="4.4" cy="7.6" r="1.5"/><circle cx="19.6" cy="7.6" r="1.5"/><circle cx="12" cy="12" r="1.7"/><path d="M12 4.7v5.6M5.9 8.4l4.3 2.4M18.1 8.4l-4.3 2.4"/>',
+  shield: '<path d="M12 2.8 4.8 5.6v6.1c0 4.5 3 8.1 7.2 9.5 4.2-1.4 7.2-5 7.2-9.5V5.6L12 2.8Z"/><path d="m9.2 12 2 2 3.8-4"/>',
+  bolt: '<path d="M13.5 2.8 5.6 13.2h5.6l-.8 8 8-10.4h-5.6l.7-8Z"/>',
+  link: '<path d="M10 13.8a4 4 0 0 0 5.7 0l2.6-2.6a4 4 0 0 0-5.7-5.7l-1.5 1.5"/><path d="M14 10.2a4 4 0 0 0-5.7 0l-2.6 2.6a4 4 0 1 0 5.7 5.7l1.5-1.5"/>',
+  power: '<path d="M12 2.8v8.4"/><path d="M6.4 5.9a7.6 7.6 0 1 0 11.2 0"/>',
+  share: '<circle cx="6.4" cy="12" r="2.2"/><circle cx="17.6" cy="6.4" r="2.2"/><circle cx="17.6" cy="17.6" r="2.2"/><path d="m8.4 10.9 7-3.4M8.4 13.1l7 3.4"/>',
+  arrow: '<path d="M4.5 12h14M13 6.5 18.5 12 13 17.5"/>',
+  check: '<path d="m5 12.6 4.4 4.4L19 7.4"/>',
+  chevron: '<path d="m9 6 6 6-6 6"/>',
+  list: '<path d="M8.5 6.5h11M8.5 12h11M8.5 17.5h11"/><circle cx="4.8" cy="6.5" r="1"/><circle cx="4.8" cy="12" r="1"/><circle cx="4.8" cy="17.5" r="1"/>',
+  clock: '<circle cx="12" cy="12" r="8.6"/><path d="M12 7.4V12l3.2 2"/>',
+  sliders: '<path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="17" r="2"/>',
+  file: '<path d="M6.5 3.2h7.2l4.3 4.3v13.3H6.5V3.2Z"/><path d="M13.5 3.2v4.5h4.4M9.5 12h5M9.5 15.5h5"/>',
+  copy: '<rect x="8" y="8" width="11" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h2"/>',
+  ext: '<path d="M14 4h6v6M20 4l-8 8"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>'
+};
+function svg(name, size, stroke = 1.7) {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${stroke}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
+}
+function paint(el, name, size) { if (el) el.innerHTML = svg(name, size); }
+document.getElementById('brandMark').innerHTML = svg('nodes', 20, 1.8);
+document.getElementById('tbMark').innerHTML = svg('nodes', 12, 1.9);
+document.getElementById('heroTile').innerHTML = svg('nodes', 24, 1.7);
+paint(document.getElementById('inviteIcon'), 'link', 16);
+paint(document.getElementById('joinArrow'), 'arrow', 16);
+paint(document.getElementById('joinShield'), 'shield', 14);
+paint(document.getElementById('consentExt'), 'ext', 13);
+paint(document.getElementById('consentCheck'), 'check', 16);
+paint(document.getElementById('nCheck'), 'check', 15);
+paint(document.getElementById('nList'), 'list', 15);
+paint(document.getElementById('nNodes'), 'nodes', 15);
+paint(document.getElementById('nSliders'), 'sliders', 15);
+paint(document.getElementById('metricLabel'), 'bolt', 15);
+paint(document.getElementById('sideShield'), 'shield', 15);
+paint(document.getElementById('connIcon'), 'link', 22);
+paint(document.getElementById('endpointCopy'), 'copy', 14);
+paint(document.getElementById('connArrow'), 'arrow', 16);
+paint(document.getElementById('bypassBtn'), 'chevron', 16);
+paint(document.getElementById('proxyShield'), 'shield', 15);
+paint(document.getElementById('tbTheme'), 'sliders', 15);
+paint(document.getElementById('tbHelp'), 'file', 15);
+document.querySelectorAll('[data-icon]').forEach(el => paint(el, el.dataset.icon, +(el.dataset.size || 16)));
+const iconSet = document.getElementById('iconSet');
+Object.keys(ICONS).forEach(k => {
+  const c = document.createElement('div'); c.className = 'icon-cell'; c.title = k; c.innerHTML = svg(k, 19); iconSet.appendChild(c);
+});
+
+function show(name) {
+  document.querySelectorAll('.screen').forEach(s => s.classList.toggle('active', s.id === 'screen-' + name));
+  document.querySelectorAll('.tab').forEach(t => t.setAttribute('aria-selected', String(t.dataset.screen === name)));
+}
+document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => show(t.dataset.screen)));
+document.getElementById('joinNext').addEventListener('click', () => show('consent'));
+document.getElementById('consentOk').addEventListener('click', () => show('home'));
+document.getElementById('consentBack').addEventListener('click', () => show('join'));
+function toggleTheme() {
+  const root = document.documentElement;
+  const dark = root.dataset.theme === 'dark';
+  root.dataset.theme = dark ? 'light' : 'dark';
+  paint(document.getElementById('themeBtn'), dark ? 'sliders' : 'sliders', 15);
+  document.getElementById('themeBtn').textContent = dark ? '  深色' : '  浅色';
+  document.getElementById('themeBtn').innerHTML = svg('sun', 14) + (dark ? ' 浅色' : ' 深色');
+}
+toggleTheme();
+document.getElementById('themeBtn').addEventListener('click', toggleTheme);
+document.getElementById('tbTheme').addEventListener('click', toggleTheme);
+document.getElementById('contribToggle').addEventListener('click', e => {
+  const off = e.currentTarget.classList.toggle('off');
+  document.getElementById('toggleLabel').textContent = off ? '已暂停共享' : '正在共享闲置上行';
+  const pill = document.getElementById('homePill');
+  pill.classList.toggle('pulse', !off); pill.classList.toggle('muted', off);
+  pill.innerHTML = '<i class="dot"></i> ' + (off ? '已暂停' : '运行中');
+  document.querySelector('#screen-home h2').textContent = off ? '随时可以恢复共享' : '后台安静运行，随时可停';
+});
+document.getElementById('proxyToggle').addEventListener('click', e => e.currentTarget.classList.toggle('off'));
+let connected = false;
+document.getElementById('connBtn').addEventListener('click', e => {
+  connected = !connected;
+  document.getElementById('connTitle').textContent = connected ? '已连接' : '未连接';
+  document.getElementById('connDesc').textContent = connected ? '正在使用共享网络' : '连接后即可使用共享网络';
+  e.currentTarget.innerHTML = (connected ? '断开 ' : '连接 ') + svg(connected ? 'power' : 'arrow', 16);
+});
+document.querySelectorAll('.nav-item').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+  b.classList.add('active');
+  show(b.dataset.nav === '使用' ? 'consumer' : 'home');
+}));
+</script>
+</body>
+</html>

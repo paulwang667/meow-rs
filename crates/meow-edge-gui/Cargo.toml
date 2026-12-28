@@ -10,6 +10,7 @@ arboard = "3"
 base64 = { workspace = true }
 ctrlc = "3"
 fenestra = { path = "/Volumes/ext-data/projects/fenestra/fenestra" }
+kurbo = "0.13"
 meow-iroh = { workspace = true }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
 serde = { workspace = true }

@@ -1,4 +1,4 @@
-# 喵节点消费闭环（P0）口径访谈提纲
+# MewEdge 消费闭环（P0）口径访谈提纲
 
 Status: 已按默认口径 + 可配置定稿（2026-12-24），转留档；对应 `docs/specs/consumption-loop-design.md` §11
 Date: 2026-12-24

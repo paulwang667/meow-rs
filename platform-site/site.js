@@ -1,4 +1,4 @@
-/* 喵节点 platform site — tiny progressive-enhancement script.
+/* MewEdge platform site — tiny progressive-enhancement script.
    Everything works without JS except theme persistence, invite-code
    extraction on /join/<code>, and the copy button. */
 (function () {

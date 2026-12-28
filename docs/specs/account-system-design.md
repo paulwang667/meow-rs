@@ -1,7 +1,7 @@
 # Spec: 统一账号体系设计（设备凭证 + 一键配对码）
 
 Status: Accepted — 阶段 A、B、C、D 已实施（2026-12-24）
-Scope: 为「喵节点」平台引入**入网即自动建立**的自然人账号，以 `dev-` 设备凭证与一次性 `pair-` 配对码完成跨机/换机登录，**普通用户不使用 OTP、邮箱验证码、密码或注册流程**；把现有 `wlt-` 只读钱包令牌降级为遗留设备凭证，兼容旧 `~/.meow/edge.json`，并为 `/portal` 解冻与跨机查账、申诉提供身份基座。
+Scope: 为 MewEdge 平台引入**入网即自动建立**的自然人账号，以 `dev-` 设备凭证与一次性 `pair-` 配对码完成跨机/换机登录，**普通用户不使用 OTP、邮箱验证码、密码或注册流程**；把现有 `wlt-` 只读钱包令牌降级为遗留设备凭证，兼容旧 `~/.meow/edge.json`，并为 `/portal` 解冻与跨机查账、申诉提供身份基座。
 依赖：`docs/specs/edge-onboarding-plan.md`（P3「一个账号、一个钱包、双重身份」模型）、`docs/runbooks/billing.md`（贡献者门户冻结决策）、`platform-site/terms.html`（条款与隐私口径）。
 后续：消费侧闭环（消费凭证接入网关鉴权、贡献分→消费额度划转、连接配置签发）见 `docs/specs/consumption-loop-design.md`。
 

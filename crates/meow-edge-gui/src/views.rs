@@ -6,14 +6,14 @@
 
 use fenestra::prelude::*;
 
+use crate::atmosphere;
 use crate::brand;
 use crate::design::*;
 use crate::icons;
-use crate::types::{RoutingMode, Screen, MAX_DIRECT_SUFFIXES};
+use crate::types::{utc_today_days, RoutingMode, Screen, MAX_DIRECT_SUFFIXES};
 use crate::ui::{Busy, Model, Msg};
 
-const PRIVACY_LINE: &str =
-    "不扫描局域网，不读取本机浏览记录；积分仅限平台内使用，不可转让或兑换现金。";
+const PRIVACY_LINE: &str = "仅共享闲置带宽 · 不读取本机内容 · 随时可停";
 
 pub fn view(m: &Model) -> Element<Msg> {
     let body = match m.screen {
@@ -63,6 +63,7 @@ pub fn view(m: &Model) -> Element<Msg> {
         .overflow_hidden()
         .themed(|t, s| s.bg(t.bg))
         .children([
+            atmosphere::ambient_backdrop::<Msg>(),
             // The scroller fills the window so content flows beneath both
             // frosted bars; the bars paint last (and sit last in Tab order).
             row()
@@ -261,7 +262,7 @@ fn join_view(m: &Model) -> Element<Msg> {
                 .size(TextSize::Sm)
                 .weight(Weight::Medium),
             invite_input,
-            secondary_text("邀请码或完整邀请链接都可以；粘贴完整链接会自动识别平台地址。"),
+            secondary_text("粘贴完整链接会自动识别服务平台"),
         ]),
     );
     fields.push(
@@ -301,7 +302,7 @@ fn join_view(m: &Model) -> Element<Msg> {
     }
     fields.push(
         row().gap(SP3).children([Element::<Msg>::from(
-            icon_action(icons::arrow_right::<Msg>(), "下一步：阅读并同意")
+            icon_action(icons::arrow_right::<Msg>(), "继续")
                 .size(ControlSize::Lg)
                 .disabled(m.busy.is_some())
                 .on_click(Msg::GoConsent),
@@ -309,10 +310,7 @@ fn join_view(m: &Model) -> Element<Msg> {
     );
 
     col().w_full().max_w(PAGE_MAX_W).gap(SP5).children([
-        page_title("把闲置网络变成有用的连接"),
-        secondary_text(
-            "三步完成：填入邀请码 → 看一页说明 → 点一次同意。之后在后台安静运行，可随时暂停。",
-        ),
+        atmosphere::hero_art::<Msg>("粘贴邀请码，开始使用", "无需注册，一分钟完成"),
         col().gap(SP4).children(fields),
     ])
 }
@@ -321,24 +319,28 @@ fn consent_view(m: &Model) -> Element<Msg> {
     let joining = m.busy == Some(Busy::Join);
     let blocked = m.busy.is_some();
     let mut children: Vec<Element<Msg>> = vec![
-        page_title("开始之前，用一分钟了解").autofocus(),
-        panel::<Msg>(CARD_PAD, SP3).w_full().children([
-            check_bullet(
-                "共享内容：仅在你明确同意后，共享家庭宽带的闲置上行，为符合平台规则的公网访问提供转发支持，并按实际贡献记录站内积分。",
+        col().gap(SP2).children([
+            page_title("三条说明，一分钟读完").autofocus(),
+            secondary_text("看清共享边界，再决定是否继续"),
+        ]),
+        col().w_full().gap(SP3).children([
+            consent_promise(
+                icons::share_2::<Msg>(),
+                "共享什么",
+                "授权后共享家庭宽带的闲置上行。",
             ),
-            check_bullet(
-                "边界：不扫描你的局域网、不读取本机浏览记录、不申请管理员权限；只处理符合规则的公网目标。",
+            consent_promise(
+                icons::lock::<Msg>(),
+                "不会做什么",
+                "不扫描局域网、不读浏览记录、不需要管理员权限。",
             ),
-            check_bullet(
-                "双重身份：你既可以贡献积分，也可以用积分使用平台内其他贡献者共享的网络资源；自己的设备不产生积分。",
-            ),
-            check_bullet(
-                "积分口径：新增积分约一天解冻后可用；积分仅限平台内使用，不可转让或兑换现金，不具有货币价值。",
-            ),
-            check_bullet(
-                "控制权：经你同意后后台服务会常驻运行；随时可暂停，或点「退出并撤销授权」立即停止并清除本机配置。",
+            consent_promise(
+                icons::log_out::<Msg>(),
+                "怎么退出",
+                "随时暂停，或一键退出并清除本机配置。",
             ),
         ]),
+        secondary_text("自己的设备不产生积分；积分仅限平台内使用，不可转让或兑换现金。"),
         terms_readiness(m),
     ];
     if let Some(err) = &m.join_error {
@@ -454,11 +456,23 @@ fn main_view(m: &Model) -> Element<Msg> {
         switch_side.push(secondary_text("正在切换…"));
     }
 
-    let mut title = page_title("运行概览");
+    let headline = if !running {
+        "未运行"
+    } else if paused {
+        "已暂停"
+    } else {
+        "贡献中"
+    };
+    let mut title = page_title(headline);
     if !m.confirm_opt_out {
         title = title.autofocus();
     }
-    let mut children: Vec<Element<Msg>> = vec![title];
+    let mut children: Vec<Element<Msg>> = vec![
+        col().gap(SP2).children([
+            title,
+            secondary_text("后台安静运行，随时可停"),
+        ]),
+    ];
     // A paused or reconnecting edge explains itself next to the status line,
     // so the quiet state never looks like missing data or a failure.
     let status_hint = match live {
@@ -534,6 +548,7 @@ fn main_view(m: &Model) -> Element<Msg> {
             wallet_loading,
             hints.0,
             true,
+            Some(trend_widget(m)),
         ),
         metric_card(
             "明日可用",
@@ -541,6 +556,7 @@ fn main_view(m: &Model) -> Element<Msg> {
             wallet_loading,
             hints.1,
             false,
+            None,
         ),
         metric_card(
             "今日贡献",
@@ -548,6 +564,7 @@ fn main_view(m: &Model) -> Element<Msg> {
             wallet_loading,
             hints.2,
             false,
+            None,
         ),
     ]);
     children.push(if wallet_loading {
@@ -607,6 +624,7 @@ fn metric_card(
     loading: bool,
     hint: &str,
     primary: bool,
+    trend: Option<Element<Msg>>,
 ) -> Element<Msg> {
     let value_el: Element<Msg> = match value {
         Some(amount) => {
@@ -637,14 +655,33 @@ fn metric_card(
                 .weight(Weight::Medium)
                 .themed(|t, s| s.color(secondary_ink(t)))]),
     };
-    let card = if primary {
-        accent_panel::<Msg>(CARD_PAD, SP1)
+    let label_el = if primary {
+        row()
+            .gap(SP2)
+            .items_center()
+            .children([
+                icons::tint(icons::share_2::<Msg>(), |t| t.accent_text),
+                secondary_text(label),
+            ])
     } else {
-        panel::<Msg>(CARD_PAD, SP1)
+        secondary_text(label)
     };
-    card.grow()
-        .w(0.0)
-        .children([secondary_text(label), value_el, secondary_text(hint)])
+    let card = if primary {
+        accent_panel::<Msg>(CARD_PAD, SP1).grow().w(0.0)
+    } else {
+        panel::<Msg>(CARD_PAD, SP1).w(140.0).shrink0()
+    };
+    let left = col().gap(SP1).children([label_el, value_el, secondary_text(hint)]);
+    let body = match trend {
+        Some(trend) => row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(SP2)
+            .children([left, trend]),
+        None => left,
+    };
+    card.children([body])
 }
 
 /// Plain-language explanation of how the numbers fit together, or a loading
@@ -690,6 +727,34 @@ fn wallet_note(m: &Model) -> Option<Element<Msg>> {
         note.push_str("冻结中的积分约一天后自动转为可用。");
     }
     Some(secondary_text(&note))
+}
+
+/// Fixed size of the sparkline nested beside the primary metric, so it never
+/// changes the card height or pushes the action row down.
+const TREND_CHART_W: f32 = 148.0;
+const TREND_CHART_H: f32 = 26.0;
+
+/// Quiet 7-day contribution sparkline fed by the platform's daily statements.
+/// No history is fabricated while data is loading or unavailable.
+fn trend_widget(m: &Model) -> Element<Msg> {
+    let today = utc_today_days();
+    let chart: Element<Msg> = match m.statements.as_ref() {
+        Some(view) if !view.periods.is_empty() => {
+            let series = view.seven_day_series(today);
+            atmosphere::trend_sparkline(&series, (TREND_CHART_W as f64, TREND_CHART_H as f64))
+        }
+        _ => row()
+            .w(TREND_CHART_W)
+            .h(TREND_CHART_H)
+            .items_center()
+            .justify_end()
+            .shrink0()
+            .children([skeleton(TREND_CHART_W * 0.75, 8.0)]),
+    };
+    col()
+        .gap(SP1)
+        .items_end()
+        .children([secondary_text("近 7 日趋势 · 仅你可见"), chart])
 }
 
 /// A details value that may still be loading.
@@ -850,10 +915,8 @@ fn connect_view(m: &Model) -> Element<Msg> {
     let port = conn.map_or(443, |c| c.port);
 
     let mut children: Vec<Element<Msg>> = vec![
-        page_title("连接模式").autofocus(),
-        secondary_text(
-            "把贡献积分划转为消费额度，签发本机凭证后即可使用。密码只保存在本机 0600 配置文件；系统代理默认关闭，不会读取浏览记录或安装虚拟网卡。",
-        ),
+        page_title("使用网络").autofocus(),
+        secondary_text("用贡献积分连接，或让浏览器直接使用"),
     ];
 
     if let Some(version) = &m.consumer_terms_required {
@@ -929,7 +992,7 @@ fn connect_view(m: &Model) -> Element<Msg> {
             PanelTone::Accent,
             icons::info::<Msg>(),
             "开启系统代理前请确认",
-            "将修改本机 HTTP/HTTPS 代理设置与代理例外列表，仅影响当前设备，可随时一键还原；本机与内网地址保持直通，原有例外条目不会删除，直连地址不经过平台也不消耗积分。不会申请管理员权限、不改路由器、不装 TUN。若系统弹出授权提示，请自行决定是否允许。",
+            "开启后自动接管本机代理，可一键还原；本机与内网地址直通，不读取浏览记录，不安装虚拟网卡。",
             None,
         ));
         proxy_rows.push(
@@ -951,7 +1014,7 @@ fn connect_view(m: &Model) -> Element<Msg> {
         );
     } else if m.system_proxy_enabled {
         proxy_rows.push(secondary_text(
-            "系统代理已指向本机转发端口，本机与内网地址直通，代理密码不会写入系统设置；切换回贡献模式、吊销凭证或退出时会自动还原。",
+            "已开启，本机与内网地址直通，随时可一键还原。",
         ));
         proxy_rows.push(Element::<Msg>::from(
             icon_action(icons::x::<Msg>(), "断开系统代理")
@@ -1592,9 +1655,43 @@ fn icon_bullet(
     ])
 }
 
-/// A consent promise: accent check mark and the promise text.
-fn check_bullet(body: &str) -> Element<Msg> {
-    icon_bullet(icons::check::<Msg>(), body, |t| t.accent_text)
+/// One icon-led consent promise: a small accent tile, a short title and a
+/// single plain-language sentence.
+fn consent_promise<Msg: 'static>(
+    icon: Element<Msg>,
+    title: &str,
+    body: &str,
+) -> Element<Msg> {
+    row()
+        .w_full()
+        .surface(Surface::Card)
+        .themed(card_style)
+        .p(LIST_CARD_PAD)
+        .items_start()
+        .gap(SP3)
+        .children([
+            row()
+                .w(30.0)
+                .h(30.0)
+                .shrink0()
+                .items_center()
+                .justify_center()
+                .themed(|t, s| {
+                    s.bg(t.accent_bg)
+                        .rounded(t.radius.sm)
+                        .border(1.0, t.accent_border)
+                })
+                .children([icons::tint(icon, |t| t.accent_text)]),
+            col().gap(SP1).children([
+                text(title.to_owned())
+                    .size(TextSize::Sm)
+                    .weight(Weight::Semibold),
+                text(body.to_owned())
+                    .size(TextSize::Sm)
+                    .weight(Weight::Medium)
+                    .themed(|t, s| s.color(secondary_ink(t))),
+            ]),
+        ])
 }
 
 /// Something the opt-out will immediately do: quiet dash, not a promise.

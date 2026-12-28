@@ -1,6 +1,6 @@
-# 喵节点 平台官网（静态站点）
+# MewEdge 平台官网（静态站点）
 
-面向住宅贡献者的「喵节点」平台官方入口，独立于 meow-rs 内核文档站，不混用品牌。
+面向住宅贡献者的 MewEdge 平台官方入口，独立于 meow-rs 内核文档站，不混用品牌。
 
 - **定位**：闲置算力贡献平台 —— 现在从闲置网络贡献开始，未来接入 AI 算力贡献。
 - **形态**：纯静态 HTML / CSS / JS，无构建链、无外部字体或 CDN 依赖；可直接部署到任意静态托管或由 controller 反向代理托管。
@@ -75,7 +75,7 @@ GitHub Pages 不支持路径改写，若临时托管在 Pages 上，邀请链接
 
 - 邀请 bootstrap 里的 `tos_url` 配成 `https://<平台域名>/terms.html`，客户端「打开平台条款网页」与明细页条款链接即可直达本页。
 - controller 签发的邀请链接形如 `https://<平台域名>/join/inv-<36 hex>`；静态站点按上面的 `/join/*` 改写后即可落地到 `join.html`。
-- 正式域名确定后，在各页 `<head>` 补 `canonical` 与 `og:url` / `og:image` 绝对地址（当前刻意未硬编码域名）。
+- 正式域名已确定为 `www.ai4opc.com.cn`，各页 `<head>` 已补 `canonical` 与 `og:url` 绝对地址（`og:image` 待正式分享图确定后再补）。
 - 以 `deploy/controller/production.json.example` 为模板填写正式域名的 TLS 证书、`billing.consumption.portal_endpoint`（客户端连接入口）与 `billing.experience.self_invite_gateway_id`（64-hex 网关 edge id），并替换所有 `*.example` 与占位符；未替换的自助邀请网关 id 会在启动校验阶段被拒绝（fail-closed）。
 - 正式发布包请使用 `scripts/release/sign-release.sh` 签名，并将 `download.html#verify` 中的公钥指纹与 `meow_common::release_manifest::PINNED_RELEASE_PUBLIC_KEY_HEX` 保持一致（详见 `docs/runbooks/release-signing.md`）。
 - `terms.html` 第 10 节的运营主体、统一社会信用代码/备案、客服与投诉邮箱目前为占位，正式上线前必须替换并完成法务复核。

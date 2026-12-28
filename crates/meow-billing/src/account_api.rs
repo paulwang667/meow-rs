@@ -1898,7 +1898,7 @@ struct UsageQuery {
 fn clash_snippet(endpoint: &str, port: u16, proxy_user: &str) -> String {
     format!(
         "# 将 <proxy_pass> 替换为签发/轮换时一次性显示的代理密码\n\
-         proxies:\n  - name: 喵节点\n    type: socks5\n    server: {endpoint}\n    port: {port}\n    username: {proxy_user}\n    password: <proxy_pass>\n    udp: true\n"
+         proxies:\n  - name: MewEdge\n    type: socks5\n    server: {endpoint}\n    port: {port}\n    username: {proxy_user}\n    password: <proxy_pass>\n    udp: true\n"
     )
 }
 
