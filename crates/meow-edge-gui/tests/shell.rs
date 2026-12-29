@@ -10,10 +10,11 @@ use kurbo::Point;
 use meow_edge_gui::bridge::Bridge;
 use meow_edge_gui::system_proxy::{ProxyRestoreSnapshot, SystemProxyConfig};
 use meow_edge_gui::types::{
-    ConnectionView, ConsumerState, CredentialView, DeviceSessionView, IssuedCredential, JoinTerms,
-    LocalConfig, RoutingMode, Screen, StatementDay, StatementView, UsageDay, UsageView, WalletInfo,
+    ConnectionView, ConsumerState, CredentialView, DeviceSessionView, IssuedCredential, IssuedInvite,
+    JoinTerms, LocalConfig, RoutingMode, Screen, SelfInviteLimits, StatementDay, StatementView,
+    UsageDay, UsageView, WalletInfo,
 };
-use meow_edge_gui::ui::{Busy, Model, Msg};
+use meow_edge_gui::ui::{invite_link, Busy, Model, Msg};
 use meow_edge_gui::{brand, design};
 
 const INVITE: &str = "inv-0123456789abcdef0123456789abcdef0123";
@@ -37,6 +38,9 @@ struct FakeBridge {
     dark_pref: Mutex<Option<bool>>,
     pairing_calls: AtomicUsize,
     pairing_error: Mutex<Option<String>>,
+    self_invite_limits: Mutex<Option<SelfInviteLimits>>,
+    self_invite_error: Mutex<Option<String>>,
+    self_invite_calls: AtomicUsize,
     clipboard_writes: Mutex<Vec<String>>,
     consumer_state: Mutex<Option<ConsumerState>>,
     consumer_session_error: Mutex<Option<String>>,
@@ -71,6 +75,9 @@ impl Default for FakeBridge {
             dark_pref: Mutex::new(None),
             pairing_calls: AtomicUsize::new(0),
             pairing_error: Mutex::new(None),
+            self_invite_limits: Mutex::new(None),
+            self_invite_error: Mutex::new(None),
+            self_invite_calls: AtomicUsize::new(0),
             clipboard_writes: Mutex::new(Vec::new()),
             consumer_state: Mutex::new(None),
             consumer_session_error: Mutex::new(None),
@@ -241,6 +248,40 @@ impl Bridge for FakeBridge {
             return Err(err);
         }
         Ok("pair-0123456789abcdef0123456789abcdef0123".into())
+    }
+
+    fn self_invite_limits(
+        &self,
+        _: &LocalConfig,
+        _: &str,
+    ) -> Result<SelfInviteLimits, String> {
+        if let Some(err) = self.self_invite_error.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok(self.self_invite_limits.lock().unwrap().clone().unwrap_or(SelfInviteLimits {
+            daily_limit: 3,
+            total_limit: 20,
+            gateway_configured: true,
+            eligible: true,
+            ..SelfInviteLimits::default()
+        }))
+    }
+
+    fn issue_self_invite(
+        &self,
+        _: &LocalConfig,
+        _: &str,
+    ) -> Result<IssuedInvite, String> {
+        self.self_invite_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(err) = self.self_invite_error.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok(IssuedInvite {
+            invite_code: INVITE.into(),
+            code_hash: "hash".into(),
+            expires_ts_ms: 0,
+            max_uses: 1,
+        })
     }
 
     fn write_clipboard(&self, text: &str) -> Result<(), String> {
@@ -1894,7 +1935,8 @@ fn keyboard_can_open_details_and_return_to_main() {
         h.run_effects();
     }
 
-    // Details heading holds focus; Tab reaches "生成配对码", then "返回".
+    // Details heading holds focus; Tab passes "生成配对码" and "生成邀请码", then "返回".
+    h.tab();
     h.tab();
     h.tab();
     h.key(KeyInput::plain(Key::Enter));
@@ -2101,6 +2143,63 @@ fn details_screen_mints_copies_and_clears_one_time_pairing_code() {
     h.run_effects();
     assert_eq!(h.app().pairing_code, None);
     assert_eq!(bridge.pairing_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn details_screen_mints_copies_and_clears_self_invite() {
+    let (mut h, bridge) = focused_joined_harness();
+    h.update(Msg::GoDetails);
+    h.run_effects();
+    assert!(has(&h, "邀请好友"));
+    assert!(has(&h, "生成邀请码"));
+    assert!(has(&h, "今日还可生成 3 个"));
+
+    h.update(Msg::IssueSelfInvite);
+    assert_eq!(h.app().busy, Some(Busy::SelfInvite));
+    h.run_effects();
+    assert_eq!(h.app().busy, None);
+    assert_eq!(h.app().self_invite_code.as_deref(), Some(INVITE));
+    assert!(has(&h, "复制邀请链接"));
+    assert!(has(&h, "今日还可生成 2 个"));
+
+    h.update(Msg::CopySelfInviteLink);
+    h.run_effects();
+    assert!(h.app().self_invite_copied);
+    assert_eq!(
+        *bridge.clipboard_writes.lock().unwrap(),
+        vec![invite_link(INVITE)]
+    );
+
+    h.update(Msg::ClearSelfInvite);
+    assert_eq!(h.app().self_invite_code, None);
+    h.update(Msg::GoMain);
+    h.run_effects();
+    assert_eq!(h.app().self_invite_code, None);
+    assert_eq!(bridge.self_invite_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn self_invite_quota_and_errors_are_explained() {
+    let (mut h, bridge) = focused_joined_harness();
+    *bridge.self_invite_limits.lock().unwrap() = Some(SelfInviteLimits {
+        daily_limit: 3,
+        total_limit: 20,
+        used_today: 3,
+        used_total: 3,
+        gateway_configured: true,
+        eligible: false,
+        ..SelfInviteLimits::default()
+    });
+    h.update(Msg::GoDetails);
+    h.run_effects();
+    assert!(has(&h, "今日邀请额度已用完"));
+
+    *bridge.self_invite_error.lock().unwrap() = Some("入网未满 24 小时，暂时不能邀请好友。".into());
+    h.update(Msg::IssueSelfInvite);
+    h.run_effects();
+    assert!(has(&h, "入网未满 24 小时"));
+    assert_eq!(h.app().self_invite_code, None);
+    assert_eq!(h.app().busy, None);
 }
 
 #[test]

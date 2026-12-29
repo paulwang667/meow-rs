@@ -47,6 +47,8 @@ pub const DEVICE_SESSION_SCOPES: &[&str] = &[
     "statements:read",
     "announcements:read",
     "terms:accept",
+    "invites:read",
+    "invites:write",
 ];
 
 /// Minimal scope handed out while the account still needs to reaccept terms.

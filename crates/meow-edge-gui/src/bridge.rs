@@ -16,8 +16,8 @@ use serde_json::{json, Value};
 use crate::prefs::{self, UiPrefs};
 use crate::system_proxy::{self, ProxyRestoreSnapshot, SystemProxyConfig};
 use crate::types::{
-    ConnectionView, ConsumerState, DeviceSessionView, IssuedCredential, JoinTerms, LocalConfig,
-    StatementView, UsageView, WalletInfo,
+    ConnectionView, ConsumerState, DeviceSessionView, IssuedCredential, IssuedInvite, JoinTerms,
+    LocalConfig, SelfInviteLimits, StatementView, UsageView, WalletInfo,
 };
 
 /// How long a pause/resume command waits for the edge agent to acknowledge
@@ -115,6 +115,23 @@ pub trait Bridge: Send + Sync {
     fn load_proxy_restore(&self) -> Option<ProxyRestoreSnapshot>;
     fn save_proxy_restore(&self, snapshot: &ProxyRestoreSnapshot) -> Result<(), String>;
     fn clear_proxy_restore(&self) -> Result<(), String>;
+    /// Quota snapshot for self-service invites (defaults keep offline test
+    /// bridges compiling without implementing the network call).
+    fn self_invite_limits(
+        &self,
+        _cfg: &LocalConfig,
+        _token: &str,
+    ) -> Result<SelfInviteLimits, String> {
+        Err("当前版本不支持查询邀请额度".into())
+    }
+    /// Mint a one-time `inv-` invite for a friend, quota-capped by the server.
+    fn issue_self_invite(
+        &self,
+        _cfg: &LocalConfig,
+        _token: &str,
+    ) -> Result<IssuedInvite, String> {
+        Err("当前版本不支持生成邀请码".into())
+    }
     /// Last chosen colour mode, if the user has picked one before.
     fn load_dark_mode(&self) -> Option<bool> {
         None
@@ -149,6 +166,10 @@ fn api_error(status: u16, body: &Value) -> String {
         "insufficient_points" => "可用积分不足，请先划转更多积分。".into(),
         "credential_revoked" | "credential_not_found" => "消费凭证已失效，请重新签发。".into(),
         "transfer_limit_exceeded" => "已达到划转限额，请稍后再试。".into(),
+        "invite_account_too_new" => "入网未满 24 小时，暂时不能邀请好友。".into(),
+        "invite_limit_exceeded" => "邀请额度已用完，请稍后再试。".into(),
+        "invite_bootstrap_unavailable" => "平台暂未开放邀请好友功能。".into(),
+        "invite_issue_failed" => "生成邀请码失败，请稍后重试。".into(),
         _ => format!("平台请求未成功（HTTP {status}）"),
     }
 }
@@ -658,6 +679,30 @@ impl Bridge for RealBridge {
         );
         let _: Value = post_json(&url, Some(token), json!({ "terms_version": terms_version }))?;
         Ok(())
+    }
+
+    fn self_invite_limits(
+        &self,
+        cfg: &LocalConfig,
+        token: &str,
+    ) -> Result<SelfInviteLimits, String> {
+        let url = format!(
+            "{}/api/v1/account/invites",
+            cfg.controller_url.trim_end_matches('/')
+        );
+        get_json(&url, Some(token))
+    }
+
+    fn issue_self_invite(
+        &self,
+        cfg: &LocalConfig,
+        token: &str,
+    ) -> Result<IssuedInvite, String> {
+        let url = format!(
+            "{}/api/v1/account/invites",
+            cfg.controller_url.trim_end_matches('/')
+        );
+        post_json(&url, Some(token), json!({}))
     }
 
     fn load_consumer_state(&self) -> Option<ConsumerState> {

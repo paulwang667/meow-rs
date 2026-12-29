@@ -10,8 +10,9 @@ use crate::bridge::{Bridge, RealBridge};
 use crate::local_proxy::{LocalProxyForwarder, ProxyCredentials};
 use crate::system_proxy::{self, RestoreOutcome};
 use crate::types::{
-    ConnectionView, ConsumerState, DeviceSessionView, IssuedCredential, JoinTerms, LocalConfig,
-    RoutingConfig, RoutingMode, Screen, StatementView, UsageView, WalletInfo,
+    ConnectionView, ConsumerState, DeviceSessionView, IssuedCredential, IssuedInvite, JoinTerms,
+    LocalConfig, RoutingConfig, RoutingMode, Screen, SelfInviteLimits, StatementView, UsageView,
+    WalletInfo,
 };
 use crate::views;
 
@@ -21,6 +22,12 @@ const DEFAULT_CONSENT: &str = "self-owned";
 /// Preconfigured control plane so a bare invite code needs no address entry;
 /// a complete invite link still overrides it with the URL's own host.
 pub const DEFAULT_CONTROLLER_URL: &str = "https://cp.ai4opc.com.cn";
+/// Public website serving `/join/<code>` invite landing pages.
+pub const INVITE_SITE_URL: &str = "https://www.ai4opc.com.cn";
+
+pub fn invite_link(code: &str) -> String {
+    format!("{}/join/{}", INVITE_SITE_URL, code)
+}
 /// Refresh cycles (~3s each) to wait for a freshly installed service to
 /// publish its first status snapshot before reporting "not running".
 const SERVICE_START_GRACE_TICKS: u8 = 3;
@@ -35,6 +42,7 @@ pub enum Busy {
     Toggle,
     Revoke,
     Pairing,
+    SelfInvite,
     Consumer,
     SystemProxy,
 }
@@ -83,6 +91,13 @@ pub enum Msg {
     ClearPairingCode,
     CopyPairingCode,
     PairingCodeCopied(Result<(), String>),
+    // --- Self-service invite (share with a friend, server-capped) ---
+    SelfInviteLimitsFetched(Result<SelfInviteLimits, String>),
+    IssueSelfInvite,
+    SelfInviteIssued(Result<IssuedInvite, String>),
+    CopySelfInviteLink,
+    SelfInviteLinkCopied(Result<(), String>),
+    ClearSelfInvite,
     /// Build the tray icon once the event loop is running.
     InitTray,
     /// Restore the main window from the tray.
@@ -201,6 +216,11 @@ pub struct Model {
     pub pairing_code: Option<String>,
     /// Transient confirmation after copying the pairing code.
     pub pairing_copied: bool,
+    /// Server-capped self-invite quota shown on the details screen.
+    pub self_invite_limits: Option<SelfInviteLimits>,
+    /// Fresh one-time `inv-` code; plaintext lives only in memory until cleared.
+    pub self_invite_code: Option<String>,
+    pub self_invite_copied: bool,
     /// Local 0600 consumer credential state (contains plaintext proxy pass).
     pub consumer_state: Option<ConsumerState>,
     /// In-memory, scope-restricted `acc-` session derived from `dev-`.
@@ -281,6 +301,9 @@ impl Model {
             window_visible: true,
             pairing_code: None,
             pairing_copied: false,
+            self_invite_limits: None,
+            self_invite_code: None,
+            self_invite_copied: false,
             consumer_state: None,
             device_session: None,
             device_session_expires_at: None,
@@ -516,6 +539,13 @@ impl Model {
         };
         let bridge = Arc::clone(&self.bridge);
         Cmd::task(move || into_msg(work(bridge, cfg, token)))
+    }
+
+    fn self_invite_limits_cmd(&self) -> Cmd<Msg> {
+        self.consumer_task(
+            |bridge, cfg, token| bridge.self_invite_limits(&cfg, &token),
+            Msg::SelfInviteLimitsFetched,
+        )
     }
 
     /// Issue or rotate a consumer credential and persist the one-time
@@ -1036,8 +1066,10 @@ impl Model {
                 if self.screen == Screen::Main {
                     self.pairing_code = None;
                     self.pairing_copied = false;
+                    self.self_invite_code = None;
+                    self.self_invite_copied = false;
                     self.show(Screen::Details);
-                    self.refresh_cmd()
+                    Cmd::batch([self.refresh_cmd(), self.self_invite_limits_cmd()])
                 } else {
                     Cmd::none()
                 }
@@ -1046,6 +1078,8 @@ impl Model {
                 if matches!(self.screen, Screen::Details | Screen::Connect) {
                     self.pairing_code = None;
                     self.pairing_copied = false;
+                    self.self_invite_code = None;
+                    self.self_invite_copied = false;
                     self.confirm_system_proxy = false;
                     self.show(Screen::Main);
                     let disable = self
@@ -1125,6 +1159,9 @@ impl Model {
                 self.update_age_secs = None;
                 self.pairing_code = None;
                 self.pairing_copied = false;
+                self.self_invite_code = None;
+                self.self_invite_copied = false;
+                self.self_invite_limits = None;
                 self.consumer_state = None;
                 self.system_proxy_enabled = false;
                 self.confirm_system_proxy = false;
@@ -1212,12 +1249,81 @@ impl Model {
                 self.action_error = Some("复制失败，请手动选中配对码复制。".into());
                 Cmd::none()
             }
+            Msg::SelfInviteLimitsFetched(Ok(limits)) => {
+                self.self_invite_limits = Some(limits);
+                Cmd::none()
+            }
+            Msg::SelfInviteLimitsFetched(Err(err)) => {
+                self.self_invite_limits = None;
+                self.action_error = Some(err);
+                Cmd::none()
+            }
+            Msg::IssueSelfInvite => {
+                if self.busy.is_some() || self.config.is_none() || self.screen != Screen::Details {
+                    return Cmd::none();
+                }
+                if self.device_session.is_none() {
+                    return self.consumer_session_cmd();
+                }
+                self.action_error = None;
+                self.self_invite_code = None;
+                self.self_invite_copied = false;
+                self.busy = Some(Busy::SelfInvite);
+                self.consumer_task(
+                    |bridge, cfg, token| bridge.issue_self_invite(&cfg, &token),
+                    Msg::SelfInviteIssued,
+                )
+            }
+            Msg::SelfInviteIssued(Ok(invite)) => {
+                self.busy = None;
+                if let Some(limits) = &mut self.self_invite_limits {
+                    limits.used_today = limits.used_today.saturating_add(1);
+                    limits.used_total = limits.used_total.saturating_add(1);
+                    limits.eligible = limits.gateway_configured
+                        && limits.used_today < limits.daily_limit
+                        && limits.used_total < limits.total_limit;
+                }
+                self.self_invite_code = Some(invite.invite_code);
+                Cmd::none()
+            }
+            Msg::SelfInviteIssued(Err(err)) => {
+                self.busy = None;
+                self.action_error = Some(err);
+                self.self_invite_limits_cmd()
+            }
+            Msg::CopySelfInviteLink => {
+                let Some(code) = self.self_invite_code.clone() else {
+                    return Cmd::none();
+                };
+                let link = invite_link(&code);
+                self.spawn(
+                    move |bridge| bridge.write_clipboard(&link),
+                    Msg::SelfInviteLinkCopied,
+                )
+            }
+            Msg::SelfInviteLinkCopied(Ok(())) => {
+                self.self_invite_copied = true;
+                self.action_error = None;
+                Cmd::none()
+            }
+            Msg::SelfInviteLinkCopied(Err(_)) => {
+                self.action_error = Some("复制失败，请手动选中邀请链接复制。".into());
+                Cmd::none()
+            }
+            Msg::ClearSelfInvite => {
+                self.self_invite_code = None;
+                self.self_invite_copied = false;
+                self.action_error = None;
+                Cmd::none()
+            }
             Msg::GoConnect => {
                 if self.config.is_none() || self.busy.is_some() {
                     return Cmd::none();
                 }
                 self.pairing_code = None;
                 self.pairing_copied = false;
+                self.self_invite_code = None;
+                self.self_invite_copied = false;
                 self.consumer_error = None;
                 self.consumer_notice = None;
                 self.consumer_terms_required = None;
@@ -1241,7 +1347,11 @@ impl Model {
                     Cmd::none()
                 } else {
                     self.consumer_terms_required = None;
-                    self.consumer_data_cmd()
+                    let mut cmds = vec![self.consumer_data_cmd()];
+                    if self.screen == Screen::Details {
+                        cmds.push(self.self_invite_limits_cmd());
+                    }
+                    Cmd::batch(cmds)
                 }
             }
             Msg::ConsumerSession(Err(err)) => {

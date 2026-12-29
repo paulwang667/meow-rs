@@ -2846,6 +2846,62 @@ async fn self_service_invite_quota_and_anti_abuse() {
     consumer_auth::set_consumer_auth(None);
 }
 
+#[tokio::test]
+async fn device_session_self_invite_respects_quota() {
+    let f = fixture_with_experience(|e| {
+        e.self_invite_gateway_id = Some(GATEWAY.into());
+        e.self_invite_min_account_age_ms = 0;
+        e.self_invite_daily_limit = 1;
+        e.self_invite_total_limit = 1;
+    });
+    let joined = join_fresh(&f, EDGE1, "owner-dev-inv-1").await;
+    let dev = joined["device_token"].as_str().unwrap().to_owned();
+    let ds = exchange_device_session(&f, &dev).await;
+    let acc = ds["access_token"].as_str().unwrap().to_owned();
+    assert!(ds["scope"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "invites:write"));
+
+    let (status, limits, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/invites",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "self-invite limits: {limits}");
+    assert_eq!(limits["eligible"], true);
+
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/invites",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "device self invite failed: {body}");
+    assert!(body["invite_code"].as_str().unwrap().starts_with("inv-"));
+
+    let (status, body, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/invites",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"], "invite_limit_exceeded");
+    consumer_auth::set_consumer_auth(None);
+}
+
 // --- Desktop consumer mode (docs/specs/desktop-consumer-mode-design.md) ---
 
 async fn exchange_device_session(f: &Fixture, dev: &str) -> Value {
@@ -2927,7 +2983,6 @@ async fn device_session_exchange_is_scoped_and_auditable() {
         ("DELETE", &delete_device_path, None),
         ("GET", "/api/v1/account/contacts", None),
         ("POST", "/api/v1/account/pairing-codes", Some(json!({}))),
-        ("POST", "/api/v1/account/invites", Some(json!({}))),
         ("POST", "/api/v1/account/close", Some(json!({}))),
         (
             "POST",
@@ -2944,6 +2999,18 @@ async fn device_session_exchange_is_scoped_and_auditable() {
         );
         assert_eq!(resp["error"], "insufficient_scope");
     }
+
+    // Self-service invite is explicitly delegated to device sessions.
+    let (status, limits, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/invites",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "self-invite limits: {limits}");
 
     // Browser sessions remain independent: only the pair-created session appears.
     let code = mint_pair_code(&f, &dev).await;

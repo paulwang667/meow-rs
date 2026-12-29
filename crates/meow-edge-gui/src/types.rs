@@ -467,3 +467,28 @@ pub struct UsageView {
     pub total_billable_bytes: u64,
     pub daily: Vec<UsageDay>,
 }
+
+/// Quota snapshot returned by `GET /api/v1/account/invites`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SelfInviteLimits {
+    pub daily_limit: usize,
+    pub total_limit: usize,
+    pub used_today: usize,
+    pub used_total: usize,
+    pub min_account_age_ms: u64,
+    pub gateway_configured: bool,
+    pub eligible: bool,
+    pub no_points_reward: bool,
+    pub multi_level_distribution: bool,
+}
+
+/// One-time invite returned once by `POST /api/v1/account/invites`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IssuedInvite {
+    pub invite_code: String,
+    pub code_hash: String,
+    pub expires_ts_ms: u64,
+    pub max_uses: usize,
+}

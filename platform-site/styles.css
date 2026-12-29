@@ -1160,9 +1160,53 @@ h3.subtitle {
   font-weight: 650;
 }
 
+.invite-guide {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 28px;
+  margin-top: 26px;
+  padding: 24px 26px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line-2);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.invite-guide-text {
+  max-width: 66ch;
+}
+
+.invite-guide-text .eyebrow {
+  margin-bottom: 8px;
+}
+
+.invite-guide-text .subtitle {
+  margin: 0 0 8px;
+}
+
+.invite-guide-text p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--ink-2);
+}
+
+.invite-guide-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
 @media (max-width: 820px) {
   .steps {
     grid-template-columns: 1fr;
+  }
+  .invite-guide {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 18px;
   }
 }
 

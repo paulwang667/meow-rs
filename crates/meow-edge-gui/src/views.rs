@@ -1092,6 +1092,22 @@ fn details_view(m: &Model) -> Element<Msg> {
             .on_click(Msg::IssuePairingCode),
         )]),
     );
+    children.push(section("邀请好友", self_invite_rows(m)));
+    children.push(
+        row().gap(SP3).children([Element::<Msg>::from(
+            icon_action(
+                icons::link::<Msg>(),
+                if m.busy == Some(Busy::SelfInvite) {
+                    "正在生成邀请码…"
+                } else {
+                    "生成邀请码"
+                },
+            )
+            .variant(ButtonVariant::Primary)
+            .disabled(blocked || !m.self_invite_limits.as_ref().is_some_and(|l| l.eligible))
+            .on_click(Msg::IssueSelfInvite),
+        )]),
+    );
     children.push(
         row().gap(SP3).children([
             Element::<Msg>::from(
@@ -1513,6 +1529,59 @@ fn pairing_rows(m: &Model) -> Vec<Element<Msg>> {
             "已复制，10 分钟内粘贴到门户即可使用一次。"
         } else {
             "10 分钟内有效，仅可使用一次；离开本页或点「清除」后不再显示。"
+        }));
+    }
+    rows
+}
+
+/// Server-capped self-invite panel: one-time `inv-` code plus a shareable
+/// landing link. The plaintext only lives in memory until dismissed.
+fn self_invite_rows(m: &Model) -> Vec<Element<Msg>> {
+    let mut rows: Vec<Element<Msg>> = vec![secondary_text(
+        "把邀请链接或邀请码发给朋友，对方粘贴到客户端即可入网；限时有效、仅限本人分享，不返积分。",
+    )];
+    if let Some(limits) = &m.self_invite_limits {
+        let daily_left = limits.daily_limit.saturating_sub(limits.used_today);
+        let total_left = limits.total_limit.saturating_sub(limits.used_total);
+        let quota = if !limits.gateway_configured {
+            "平台暂未开放邀请好友功能。".to_owned()
+        } else if limits.used_today >= limits.daily_limit {
+            "今日邀请额度已用完，明天可继续生成。".to_owned()
+        } else if limits.used_total >= limits.total_limit {
+            "邀请总额度已用完。".to_owned()
+        } else if !limits.eligible {
+            "入网满 24 小时后可邀请好友。".to_owned()
+        } else {
+            format!("今日还可生成 {daily_left} 个 · 总计还可生成 {total_left} 个")
+        };
+        rows.push(secondary_text(&quota));
+    }
+    if let Some(code) = &m.self_invite_code {
+        rows.push(
+            row().w_full().gap(SP2).items_center().children([
+                text(code.clone())
+                    .size(TextSize::Base)
+                    .weight(Weight::Semibold)
+                    .themed(|t, s| s.color(t.accent_text))
+                    .grow(),
+                Element::<Msg>::from(
+                    icon_action(icons::share_2::<Msg>(), "复制邀请链接")
+                        .variant(ButtonVariant::Secondary)
+                        .disabled(m.busy.is_some())
+                        .on_click(Msg::CopySelfInviteLink),
+                ),
+                Element::<Msg>::from(
+                    icon_action(icons::x::<Msg>(), "清除")
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(m.busy.is_some())
+                        .on_click(Msg::ClearSelfInvite),
+                ),
+            ]),
+        );
+        rows.push(secondary_text(if m.self_invite_copied {
+            "已复制邀请链接，发给朋友后让对方粘贴到客户端即可。"
+        } else {
+            "点「复制邀请链接」会复制完整链接；明文仅本次显示，点「清除」或离开本页后不再保留。"
         }));
     }
     rows

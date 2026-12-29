@@ -2474,7 +2474,7 @@ async fn get_self_invite_limits(
     State(state): State<BillingApiState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = require_account(&headers, &state, false)?;
+    let scope = require_account_scope(&headers, &state, false, Some("invites:read"))?;
     let snap = state.accounts.snapshot();
     let now = now_ms();
     let (used_today, used_total) = self_invite_usage(&snap, &scope.account_id, now);
@@ -2501,7 +2501,7 @@ async fn post_self_invite(
     State(state): State<BillingApiState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = require_account(&headers, &state, true)?;
+    let scope = require_account_scope(&headers, &state, true, Some("invites:write"))?;
     let gateway_id = state
         .experience
         .self_invite_gateway_id
