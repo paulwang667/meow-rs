@@ -846,6 +846,228 @@ h3.subtitle {
   }
 }
 
+/* ── Network snapshot ──────────────────────────────────────────────── */
+
+.network-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: clamp(20px, 3vw, 36px);
+  padding: clamp(20px, 3vw, 34px);
+  align-items: center;
+}
+
+.network-visual {
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  padding: 16px 18px 12px;
+}
+
+.network-visual svg {
+  width: 100%;
+  height: auto;
+}
+
+.net-orbit {
+  fill: none;
+  stroke: var(--line-2);
+  stroke-width: 1;
+  stroke-dasharray: 4 6;
+}
+
+.net-orbit-inner {
+  stroke: var(--line);
+}
+
+.net-link {
+  fill: none;
+  stroke: var(--line-2);
+  stroke-width: 1.2;
+}
+
+.net-hub-halo,
+.net-star-halo {
+  fill: var(--accent-soft);
+}
+
+.net-hub-core,
+.net-star-core {
+  fill: var(--accent);
+}
+
+.net-hub-label,
+.net-star-label {
+  fill: var(--ink-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.net-star-idle {
+  fill: var(--surface);
+  stroke: var(--line-2);
+  stroke-width: 1.4;
+}
+
+.net-star-halo,
+.net-star-core {
+  opacity: 0;
+}
+
+.net-star-count {
+  fill: var(--ink-3);
+  font-size: 11px;
+}
+
+.net-star.is-active .net-star-halo,
+.net-star.is-active .net-star-core {
+  opacity: 1;
+}
+
+.net-star.is-active .net-star-idle {
+  opacity: 0;
+}
+
+.net-star.is-active .net-star-count {
+  fill: var(--accent-deep);
+  font-weight: 650;
+}
+
+[data-theme="dark"] .net-star.is-active .net-star-count {
+  fill: var(--accent);
+}
+
+.net-visual-caption {
+  margin: 6px 0 0;
+  font-size: 11.5px;
+  color: var(--ink-3);
+  text-align: center;
+}
+
+.network-info {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.network-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.network-metric {
+  background: var(--surface-2);
+  border-radius: var(--radius-sm);
+  padding: 14px 14px 12px;
+}
+
+.network-metric span {
+  display: block;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.network-metric b {
+  display: block;
+  margin-top: 4px;
+  font-size: clamp(1.45rem, 2.4vw, 1.9rem);
+  line-height: 1.15;
+  font-weight: 700;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.network-metric b.metric-text {
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.7;
+}
+
+.network-regions {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 12px 16px;
+}
+
+.network-regions-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+  margin-bottom: 6px;
+}
+
+.network-regions-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.network-regions-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+
+.network-regions-list li + li {
+  border-top: 1px solid var(--line);
+}
+
+.network-regions-list em {
+  font-style: normal;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.network-regions-list li.is-active em {
+  color: var(--accent-deep);
+  font-weight: 650;
+}
+
+[data-theme="dark"] .network-regions-list li.is-active em {
+  color: var(--accent);
+}
+
+.network-note,
+.network-meta {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.network-note {
+  margin: 0;
+  line-height: 1.6;
+}
+
+.network-note.is-unavailable {
+  color: var(--warn-ink);
+}
+
+.network-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+}
+
+@media (max-width: 900px) {
+  .network-panel {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 560px) {
+  .network-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .network-metrics .network-metric:last-child {
+    grid-column: 1 / -1;
+  }
+}
+
 /* ── Cards & grids ──────────────────────────────────────────────────── */
 
 .card {
@@ -1342,6 +1564,12 @@ h3.subtitle {
 .faq details p + p {
   padding-top: 0;
   margin-top: -8px;
+}
+
+.faq details pre {
+  margin: 0 20px 18px;
+  padding: 14px 16px;
+  overflow-x: auto;
 }
 
 /* ── CTA band ───────────────────────────────────────────────────────── */

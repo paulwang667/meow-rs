@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use axum::serve::Listener as _;
 use meow_control_plane::actuator::{
-    HttpActuator, HttpConfigFetcher, HttpOperationActuator, KernelEndpoint, StaticEndpoints,
+    EndpointResolver, HttpActuator, HttpConfigFetcher, HttpOperationActuator, KernelEndpoint,
+    StaticEndpoints,
 };
 use meow_control_plane::agent::AgentHub;
 use meow_control_plane::audit::AuditLog;
@@ -198,6 +199,17 @@ async fn serve_state(
     let mut router = build_router(state.clone());
     router = router.merge(crate::console::console_router());
     router = router.merge(crate::portal::portal_router());
+    // Public read-only network snapshot for the platform site. Reads coarse
+    // counters from the configured kernel endpoints, never from the request.
+    let kernel_endpoints = kernel_resolver(config)?;
+    let snapshot_endpoints: Vec<_> = config
+        .kernel_endpoints
+        .iter()
+        .filter_map(|ep| kernel_endpoints.resolve(&ep.instance_id))
+        .collect();
+    router = router.merge(crate::network_snapshot::network_snapshot_router(
+        crate::network_snapshot::NetworkSnapshotState::new(snapshot_endpoints),
+    ));
     if let Some(runtime) = billing {
         router = router.merge(runtime.router.clone());
         router = router.merge(runtime.join_router.clone());

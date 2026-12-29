@@ -474,7 +474,7 @@ fn join_view(m: &Model) -> Element<Msg> {
                 .size(TextSize::Sm)
                 .weight(Weight::Medium),
             invite_input,
-            secondary_text("粘贴完整链接会自动识别服务平台"),
+            secondary_text("已预置服务平台，粘贴邀请码即可；完整链接会自动识别"),
         ]),
     );
     fields.push(

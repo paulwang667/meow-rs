@@ -16,6 +16,7 @@ pub mod billing;
 pub mod config;
 pub mod console;
 pub mod controller;
+pub mod network_snapshot;
 pub mod portal;
 pub mod tls_runtime;
 

@@ -44,6 +44,7 @@
       <span class="brand-tag">闲置算力贡献</span>
     </a>
     <nav class="nav-links" aria-label="主导航">
+      <a href="#network">网络现状</a>
       <a href="#how">如何贡献</a>
       <a href="#privacy">安全边界</a>
       <a href="#points">积分规则</a>
@@ -69,15 +70,15 @@
         <div class="hero-pill"><span class="dot" aria-hidden="true"></span>闲置算力贡献平台 · 邀请内测中</div>
         <h1 class="display">把闲置网络，<br><span class="accent-text">变成有用的连接</span></h1>
         <p class="lede">
-          MewEdge 让你在明确授权后，把家里宽带的闲置上行共享出来，为符合平台规则的公网访问提供转发支持，并按实际贡献记录站内积分。
-          未来，闲置的 AI 算力也会按同样方式逐步纳入。
+          MewEdge 让你在明确授权后，把家里宽带的闲置上传通道借给平台上有需要的用户使用，并按实际贡献记录站内积分。
+          你自己的上网不受影响，随时可以暂停；未来闲置的 AI 算力也会按同样方式逐步纳入。
         </p>
         <div class="btn-row">
-          <a class="btn btn-primary btn-lg" href="join.html">
-            已有邀请码，去入网
+          <a class="btn btn-primary btn-lg" href="download.html">
+            下载客户端
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
           </a>
-          <a class="btn btn-secondary btn-lg" href="#how">了解如何贡献</a>
+          <a class="btn btn-secondary btn-lg" href="join.html">已有邀请码，去入网</a>
         </div>
         <div class="hero-note">
           <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>不扫描局域网</span>
@@ -159,12 +160,91 @@
     </div>
   </div>
 
+  <section class="section-tight network-section" id="network">
+    <div class="container">
+      <div class="section-head reveal">
+        <div class="eyebrow">网络现状</div>
+        <h2 class="title">网络正在生长</h2>
+        <p class="lede">邀请内测中，在线贡献设备随用户授权接入逐步增加。这里只显示区域级汇总，不公开个人位置、公网出口地址或设备标识。</p>
+      </div>
+
+      <div class="network-panel card reveal" data-network-panel>
+        <div class="network-visual" role="img" aria-label="区域级汇总之意：亚太、欧洲、北美三个区域锚点围绕接入中心，只有真实有贡献设备的区域才会点亮">
+          <svg viewBox="0 0 360 214" aria-hidden="true" focusable="false">
+            <ellipse class="net-orbit" cx="180" cy="108" rx="136" ry="78"/>
+            <ellipse class="net-orbit net-orbit-inner" cx="180" cy="108" rx="90" ry="48"/>
+            <path class="net-link" d="M70 138 180 108 290 138"/>
+            <path class="net-link" d="M180 108 180 42"/>
+            <g class="net-hub">
+              <circle class="net-hub-halo" cx="180" cy="108" r="20"/>
+              <circle class="net-hub-core" cx="180" cy="108" r="8"/>
+            </g>
+            <text class="net-hub-label" x="180" y="148" text-anchor="middle">官方接入服务</text>
+            <g class="net-star" data-net-star="APAC">
+              <circle class="net-star-halo" cx="70" cy="138" r="18"/>
+              <circle class="net-star-idle" cx="70" cy="138" r="7"/>
+              <circle class="net-star-core" cx="70" cy="138" r="7"/>
+              <text class="net-star-label" x="70" y="172" text-anchor="middle">亚太</text>
+              <text class="net-star-count" x="70" y="190" text-anchor="middle" data-net-star-count="APAC">待接入</text>
+            </g>
+            <g class="net-star" data-net-star="EU">
+              <circle class="net-star-halo" cx="180" cy="42" r="18"/>
+              <circle class="net-star-idle" cx="180" cy="42" r="7"/>
+              <circle class="net-star-core" cx="180" cy="42" r="7"/>
+              <text class="net-star-label" x="180" y="18" text-anchor="middle">欧洲</text>
+              <text class="net-star-count" x="242" y="46" text-anchor="middle" data-net-star-count="EU">待接入</text>
+            </g>
+            <g class="net-star" data-net-star="NA">
+              <circle class="net-star-halo" cx="290" cy="138" r="18"/>
+              <circle class="net-star-idle" cx="290" cy="138" r="7"/>
+              <circle class="net-star-core" cx="290" cy="138" r="7"/>
+              <text class="net-star-label" x="290" y="172" text-anchor="middle">北美</text>
+              <text class="net-star-count" x="290" y="190" text-anchor="middle" data-net-star-count="NA">待接入</text>
+            </g>
+          </svg>
+          <p class="net-visual-caption">抽象示意，不代表真实地理坐标；仅点亮已有贡献设备的区域</p>
+        </div>
+
+        <div class="network-info">
+          <div class="network-metrics" aria-live="polite">
+            <div class="network-metric">
+              <span>在线贡献设备</span>
+              <b data-net="online_edges">0</b>
+            </div>
+            <div class="network-metric">
+              <span>覆盖区域</span>
+              <b data-net="active_regions">0</b>
+            </div>
+            <div class="network-metric">
+              <span>接入方式</span>
+              <b class="metric-text" data-net="relay_mode">官方提供</b>
+            </div>
+          </div>
+          <div class="network-regions">
+            <div class="network-regions-title">按区域查看</div>
+            <ul class="network-regions-list" data-net-regions>
+              <li><span>亚太</span><em>待接入</em></li>
+              <li><span>欧洲</span><em>待接入</em></li>
+              <li><span>北美</span><em>待接入</em></li>
+            </ul>
+          </div>
+          <p class="network-note" data-net-note>数据来自控制面脱敏汇总；暂无贡献设备时如实显示 0，不展示占位点。</p>
+        </div>
+      </div>
+
+      <div class="network-meta">
+        <span data-net-updated>统计更新于 2026-12-29 13:20</span>
+        <span>按区域汇总，单区域少于 3 台时并入「其他」</span>
+      </div>
+    </div>
+  </section>
+
   <section class="section" id="how">
     <div class="container">
       <div class="section-head reveal">
         <div class="eyebrow">如何贡献</div>
         <h2 class="title">三步开始，之后在后台安静运行</h2>
-        <p class="lede">不需要命令行、不需要记 EndpointId、不需要配置路由器。填入邀请码，看一页说明，点一次同意。</p>
+        <p class="lede">不需要命令行，不需要填设备编号，也不用配置路由器。填入邀请码，看一页说明，点一次同意。</p>
       </div>
       <div class="steps reveal">
         <div class="step">
@@ -209,7 +289,7 @@
             <h3>闲置网络贡献</h3>
             <span class="badge" style="margin-left:auto">现已内测</span>
           </div>
-          <p>在你明确同意后，共享家庭宽带的闲置上行，为符合平台规则的公网访问提供转发支持，并按实际贡献记录站内积分。</p>
+          <p>在你明确同意后，把家里宽带的闲置上传通道借给平台上有需要的用户使用，按实际成功转发的流量记录站内积分；不会影响你自己的正常上网，也可以随时暂停。</p>
           <ul>
             <li>只处理符合规则的公网目标，不扫描你的局域网设备</li>
             <li>只使用闲置带宽，可随时暂停或退出</li>
@@ -416,11 +496,11 @@
       <div class="cta-band reveal">
         <div>
           <h2>准备好让闲置网络<br>发挥一点作用了吗？</h2>
-          <p>已有邀请码可以直接去入网；还没有的话，可以先了解各平台安装方式与条款。</p>
+          <p>还没有邀请码也没关系，先下载客户端；收到邀请码后粘贴即可开始。</p>
         </div>
         <div class="btn-row">
-          <a class="btn btn-primary btn-lg" href="join.html">已有邀请码，去入网</a>
-          <a class="btn btn-secondary btn-lg" href="download.html">下载与安装</a>
+          <a class="btn btn-primary btn-lg" href="download.html">下载客户端</a>
+          <a class="btn btn-secondary btn-lg" href="join.html">已有邀请码，去入网</a>
         </div>
       </div>
     </div>

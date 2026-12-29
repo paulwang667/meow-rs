@@ -739,7 +739,9 @@ fn join_consent_main_and_opt_out_flow() {
         .query(&by::label_contains("粘贴邀请码，开始使用"))
         .is_some());
     // The empty-field helper explains both accepted forms up front.
-    assert!(has(&h, "粘贴完整链接会自动识别服务平台"));
+    assert!(has(&h, "已预置服务平台，粘贴邀请码即可；完整链接会自动识别"));
+    assert_eq!(h.app().controller_url, meow_edge_gui::ui::DEFAULT_CONTROLLER_URL);
+    assert!(has(&h, "服务平台：https://cp.ai4opc.com.cn"));
     h.update(Msg::InviteInput(INVITE_URL.into()));
     assert!(has(&h, "继续"));
 
@@ -1063,9 +1065,20 @@ fn invite_link_autofills_controller_and_normalises_codes() {
     assert_eq!(h.app().invite, INVITE);
     assert_eq!(h.app().controller_url, "https://cp.example.com");
 
-    // A bare code without a controller opens the address field and explains.
+    // A bare code uses the preconfigured platform address with no extra step.
     let bridge = Arc::new(FakeBridge::default());
     let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
+    h.update(Msg::InviteInput(INVITE.into()));
+    h.update(Msg::GoConsent);
+    assert_eq!(h.app().screen, Screen::Consent);
+    assert_eq!(h.app().controller_url, meow_edge_gui::ui::DEFAULT_CONTROLLER_URL);
+    assert_eq!(h.app().terms_error, None);
+
+    // Advanced users can still override the address and the field validates.
+    let bridge = Arc::new(FakeBridge::default());
+    let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
+    h.update(Msg::ToggleController);
+    h.update(Msg::ControllerInput("not-a-url".into()));
     h.update(Msg::InviteInput(INVITE.into()));
     h.update(Msg::GoConsent);
     assert_eq!(h.app().screen, Screen::Join);

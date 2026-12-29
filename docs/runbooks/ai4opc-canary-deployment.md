@@ -55,7 +55,7 @@ UFW 已放行 `9091/tcp`、`9092/tcp`（含 v6）。
 
 ## 5. 消费入口为何仍保持 BLOCKED
 
-> 2026-12-25 15:55 用户拍板：**主体/备案暂缓**，**relay 暂用官方 n0**。官网已在 `download.html` 提供品牌命名的 macOS arm64 内测包（`canary/MewEdge-0.30.0-macos-arm64-canary.dmg`，SHA-256 `439f37b4…6207`（已落地简化文案、图标化界面、品牌应用图标与 dmg 卷图标、星座插画/环境光、7 日贡献趋势线、无边框自绘标题栏与原生规格锐利交通灯、稳定同步指示与框架级滚动条），含 GUI + 同级 `meow` 内核，仅 ad-hoc bundle 签名、无 Apple Developer ID，明确标注仅联调），服务平台 `https://cp.ai4opc.com.cn`，邀请签发与网关动态准入已就绪，供住宅 PC 贡献侧入网联调（见 `residential-pc-onboarding.md` §4）。下文关于 `edge.ai4opc.com.cn` 消费入口的 BLOCKED 口径不变。
+> 2026-12-25 15:55 用户拍板：**主体/备案暂缓**，**relay 暂用官方 n0**。官网已在 `download.html` 提供品牌命名的 macOS arm64 内测包（`canary/MewEdge-0.30.0-macos-arm64-canary.dmg`，SHA-256 `546fc875…78c2`（已落地简化文案、图标化界面、品牌应用图标与 dmg 卷图标、星座插画/环境光、7 日贡献趋势线、无边框自绘标题栏与原生规格锐利交通灯、稳定同步指示与框架级滚动条、官网降门槛改稿与客户端预置服务平台地址），含 GUI + 同级 `meow` 内核，仅 ad-hoc bundle 签名、无 Apple Developer ID，明确标注仅联调），服务平台 `https://cp.ai4opc.com.cn`，邀请签发与网关动态准入已就绪，供住宅 PC 贡献侧入网联调（见 `residential-pc-onboarding.md` §4）。下文关于 `edge.ai4opc.com.cn` 消费入口的 BLOCKED 口径不变。
 
 `edge.ai4opc.com.cn` 已解析到本机，但**没有配置任何服务**，default_server 返回 444 拒绝。原因：
 

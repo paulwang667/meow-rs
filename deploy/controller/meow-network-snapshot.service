@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh MewEdge website network snapshot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=www-data
+Group=www-data
+NoNewPrivileges=true
+PrivateTmp=true
+ExecStart=/opt/meow-control/refresh-network-snapshot.sh --api https://cp.ai4opc.com.cn/api/v1/network/snapshot --out /var/www/meow-site/network-snapshot.json

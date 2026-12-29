@@ -452,6 +452,55 @@ fn authorized(
     }
 }
 
+/// Coarse, privacy-safe counts read from a kernel's `/api/iroh/edges`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelEdgeCounts {
+    pub online_edges: usize,
+    pub self_hosted_relay: bool,
+}
+
+fn parse_kernel_edge_counts(body: &serde_json::Value) -> KernelEdgeCounts {
+    KernelEdgeCounts {
+        online_edges: body
+            .get("edge_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            .min(1_000_000) as usize,
+        self_hosted_relay: body
+            .get("relay_urls")
+            .and_then(|v| v.as_array())
+            .is_some_and(|urls| !urls.is_empty()),
+    }
+}
+
+/// Fetch only aggregate pool counters from one kernel endpoint.
+///
+/// The kernel registry carries endpoint ids and `egress_ip` values; only
+/// `edge_count` and whether `relay_urls` is non-empty are extracted, so no
+/// residential identity or location data ever leaves this function.
+pub fn fetch_kernel_edge_counts(ep: &KernelEndpoint) -> Result<KernelEdgeCounts, String> {
+    let client = Client::builder()
+        .pool_max_idle_per_host(2)
+        .build()
+        .unwrap_or_else(|_| Client::new());
+    let req = authorized(
+        client
+            .get(ep.url("/api/iroh/edges"))
+            .timeout(Duration::from_millis(ep.timeout_ms)),
+        ep,
+    );
+    let resp = req
+        .send()
+        .map_err(|e| format!("get /api/iroh/edges: {}", redact_reqwest_error(&e)))?;
+    if !resp.status().is_success() {
+        return Err(format!("get /api/iroh/edges: HTTP {}", resp.status()));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .map_err(|e| format!("decode /api/iroh/edges: {e}"))?;
+    Ok(parse_kernel_edge_counts(&body))
+}
+
 /// Real OBS-05 config read-back: fetches the applied config hash from each
 /// instance's kernel via `GET /configs/hash`, so drift detection compares the
 /// live hash against the rollout's content hash instead of an injected value.
@@ -893,5 +942,42 @@ mod tests {
         let outcome = act.execute("i1", OperationAction::DnsFlush, &json!({}));
         assert!(!outcome.ok);
         assert_eq!(outcome.message, "no endpoint for instance");
+    }
+
+    #[test]
+    fn kernel_edge_counts_extracts_only_coarse_fields() {
+        use serde_json::json;
+
+        let raw = json!({
+            "enabled": true,
+            "edge_count": 2,
+            "relay_urls": [],
+            "edges": [
+                {"endpoint_id": "abc", "egress_ip": "203.0.113.1", "connected_secs": 10},
+                {"endpoint_id": "def", "egress_ip": "198.51.100.2", "connected_secs": 20}
+            ]
+        });
+        assert_eq!(
+            super::parse_kernel_edge_counts(&raw),
+            super::KernelEdgeCounts {
+                online_edges: 2,
+                self_hosted_relay: false
+            }
+        );
+        let custom = json!({"edge_count": 1, "relay_urls": ["https://relay.example"]});
+        assert_eq!(
+            super::parse_kernel_edge_counts(&custom),
+            super::KernelEdgeCounts {
+                online_edges: 1,
+                self_hosted_relay: true
+            }
+        );
+        assert_eq!(
+            super::parse_kernel_edge_counts(&json!({})),
+            super::KernelEdgeCounts {
+                online_edges: 0,
+                self_hosted_relay: false
+            }
+        );
     }
 }

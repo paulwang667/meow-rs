@@ -15,7 +15,8 @@
 | `terms.html` | `/terms.html` | 条款与隐私：当前版本（`residential-edge-v1` / `residential-use-v1`）的通俗说明 |
 | `join.html` | `/join/<invite>` 或 `/join.html?invite=<invite>` | 邀请落地页：校验邀请码格式、一键复制、入网步骤 |
 | `styles.css` | — | 共享样式（浅色 / 深色，跟随客户端 hue-150 绿色品牌色） |
-| `site.js` | — | 渐进增强：主题切换、邀请码提取与复制、滚动显现 |
+| `site.js` | — | 渐进增强：主题切换、邀请码提取与复制、滚动显现、网络现状快照渲染 |
+| `network-snapshot.json` | `/network-snapshot.json` | 脱敏区域级汇总快照（阶段 0），由 control plane 定时生成并同步到静态目录 |
 | `favicon.svg` | — | 品牌标（连接节点圆角渐变块） |
 
 ## 本地预览
@@ -45,7 +46,7 @@ http://127.0.0.1:8080/join.html?invite=inv-0123456789abcdef0123456789abcdef0123
 Nginx 示例：
 
 ```nginx
-root /var/www/miao-site;
+root /var/www/meow-site;
 location /join/ {
     try_files /join.html =404;
 }
@@ -61,7 +62,7 @@ Caddy 示例：
 
 ```caddy
 example.com {
-    root * /var/www/miao-site
+    root * /var/www/meow-site
     @join path /join/*
     rewrite @join /join.html
     reverse_proxy /api/* 127.0.0.1:9091
@@ -80,6 +81,31 @@ GitHub Pages 不支持路径改写，若临时托管在 Pages 上，邀请链接
 - 正式发布包请使用 `scripts/release/sign-release.sh` 签名，并将 `download.html#verify` 中的公钥指纹与 `meow_common::release_manifest::PINNED_RELEASE_PUBLIC_KEY_HEX` 保持一致（详见 `docs/runbooks/release-signing.md`）。
 - `terms.html` 第 10 节的运营主体、统一社会信用代码/备案、客服与投诉邮箱目前为占位，正式上线前必须替换并完成法务复核。
 
+## 网络现状可视化（阶段 0）
+
+首页 `#network` 区块用抽象星座图 + 区域级指标呈现真实网络现状，无地图依赖、无外部 SDK，无 JS 时显示诚实的静态基线（0 台 / 待接入）。
+
+**快照契约**（`network-snapshot.json`）：
+
+```json
+{
+  "updated_at": "2026-12-29T13:20:00+08:00",
+  "online_edges": 0,
+  "active_regions": 0,
+  "relay_mode": "official-n0",
+  "regions": [
+    { "code": "APAC", "label": "亚太", "count": 0 },
+    { "code": "EU", "label": "欧洲", "count": 0 },
+    { "code": "NA", "label": "北美", "count": 0 }
+  ]
+}
+```
+
+- **来源与刷新**：control plane 在 `https://cp.ai4opc.com.cn/api/v1/network/snapshot` 提供公开只读脱敏接口（60 秒缓存），经内核端点的 `/api/iroh/edges` 聚合真实在线数后只输出白名单计数。`deploy/controller/refresh-network-snapshot.sh` 校验字段并原子替换本文件，`deploy/controller/meow-network-snapshot.timer` 每 5 分钟触发一次；官网只读取静态 JSON，不做实时长轮询。接口或内核不可用时返回 503，刷新脚本保留旧文件不写假数据。
+- **脱敏规则**：只输出计数、区域、更新时间与中继模式；绝不输出 `endpoint_id`、`egress_ip`、精确经纬度或用户身份。区域归属必须来自客户端**明示自愿授权**（默认关闭），不得由服务端根据 IP 自动推断后公开；单区域少于 3 台时并入「其他」，避免反推个人住宅位置。
+- **fail-closed**：`site.js` 对字段类型、范围、区域白名单与时间戳做严格校验；缺失、非法或请求失败时显示「统计暂不可用」，绝不回落到写死的假数字，也不点亮占位区域。
+- **升级条件**：真实覆盖区域 ≥3 个后再评估阶段 1 地图可视化。届时应使用合规底图（腾讯地图，海外区域属非默认场景，需自行在 `lbs.qq.com` 申请 key 并通过后端代理转发鉴权，禁止 Google / Mapbox / OpenStreetMap 等未获资质底图），仍只做区域级聚合气泡，并核对国界及港澳台标注符合国家标准。
+
 ## 文案与合规口径
 
 本站在 2026-12-24 做过一次文案法律风险审查，后续改稿请沿用以下口径：
@@ -93,6 +119,8 @@ GitHub Pages 不支持路径改写，若临时托管在 Pages 上，邀请链接
 - **禁止用途与责任限制**：条款保留违法用途清单（规避网络管理措施、攻击、欺诈、色情、赌博、侵权等）、投诉举报渠道、服务按现状提供与责任限制。
 - **主体信息待补**：运营主体、联系方式、投诉处理流程目前为占位说明；正式上线前必须替换为真实主体信息（ICP 备案 / 公安备案按所在地要求办理）。
 - **改动边界**：官网改稿只能降低误导宣传与承诺风险，不能替代对业务模式本身的合规评估（住宅带宽共享是否构成需许可的电信业务、跨境联网合规、ISP 条款、税务与支付等），上线前建议由执业律师复核正式协议文本。
+- **2026-12-29 降门槛口径**：主 CTA 为「下载客户端」，「已有邀请码」作次级入口；客户端已预置服务平台地址，官网不再要求手填；macOS 首次打开只教「右键 → 打开」，不提供终端命令；Ed25519 / SHA-256 签名校验折叠为「进阶」；Windows / Linux 未开放前不展示可操作的安装步骤。后续改稿请沿用，避免重新引入技术门槛。
+- **2026-12-29 网络现状口径**：面向用户的称谓统一用「在线贡献设备」「覆盖区域」「接入方式」，不出现「全球节点」「全球加速」「低延迟保障」等未经证实的覆盖与 SLA 承诺；星图仅作抽象示意，不对应真实地理坐标；只展示区域级汇总与「待接入」状态，0 台时如实显示 0，不画占位点。
 
 ### 客户端文案同步
 

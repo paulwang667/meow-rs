@@ -18,6 +18,9 @@ use crate::views;
 /// Default owner-consent declaration (matches the CLI default; the text is
 /// never logged or transmitted beyond the explicit join request).
 const DEFAULT_CONSENT: &str = "self-owned";
+/// Preconfigured control plane so a bare invite code needs no address entry;
+/// a complete invite link still overrides it with the URL's own host.
+pub const DEFAULT_CONTROLLER_URL: &str = "https://cp.ai4opc.com.cn";
 /// Refresh cycles (~3s each) to wait for a freshly installed service to
 /// publish its first status snapshot before reporting "not running".
 const SERVICE_START_GRACE_TICKS: u8 = 3;
@@ -245,7 +248,7 @@ impl Model {
             bridge,
             screen: Screen::Join,
             dark_mode,
-            controller_url: String::new(),
+            controller_url: DEFAULT_CONTROLLER_URL.to_owned(),
             show_controller: false,
             invite: String::new(),
             notice: None,

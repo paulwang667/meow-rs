@@ -1,0 +1,11 @@
+{
+  "updated_at": "2026-12-29T13:20:00+08:00",
+  "online_edges": 0,
+  "active_regions": 0,
+  "relay_mode": "official-n0",
+  "regions": [
+    { "code": "APAC", "label": "亚太", "count": 0 },
+    { "code": "EU", "label": "欧洲", "count": 0 },
+    { "code": "NA", "label": "北美", "count": 0 }
+  ]
+}

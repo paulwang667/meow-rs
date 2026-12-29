@@ -44,7 +44,7 @@ MEOW_IROH_GATEWAY_KEY (64 hex)
 
 官网已提供品牌命名的 macOS arm64 内测包（含桌面控制台 `meow-edge-gui` 与同级后台服务 `meow`，仅做 ad-hoc bundle 签名、无 Apple Developer ID，明确标注仅联调，不作为正式发布）：
 
-- `https://www.ai4opc.com.cn/canary/MewEdge-0.30.0-macos-arm64-canary.dmg`（含 `Applications` 别名与品牌应用图标的标准拖拽布局，已含 7 日贡献趋势线、无边框自绘标题栏、稳定同步指示与框架级滚动条）— SHA-256 `439f37b4af581a313700ef917d92d13c53b2058bbb115bc1874ebaeb719b6207`（同目录 `.sha256`）
+- `https://www.ai4opc.com.cn/canary/MewEdge-0.30.0-macos-arm64-canary.dmg`（含 `Applications` 别名与品牌应用图标的标准拖拽布局，已含 7 日贡献趋势线、无边框自绘标题栏、稳定同步指示与框架级滚动条）— SHA-256 `546fc87530f34cf93de2a362daaa26a47c513cf73c47834f964bb1f979aa78c2`（同目录 `.sha256`）
 - 包内含 GUI + 同级 `meow` 内核
 - 服务平台地址：`https://cp.ai4opc.com.cn`（`GET /api/v1/billing/join/terms` 公网 200）
 - 打包脚本 `scripts/release/package-gui.sh`：必须同时传 `--binary` 与 `--kernel`；无条件对 `.app` 做 bundle 签名（无 `MEOW_APPLE_IDENTITY` 时 ad-hoc），否则 macOS Gatekeeper 会以「code has no resources but signature indicates they must be present」判定损坏。

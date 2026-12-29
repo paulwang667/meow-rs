@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh MewEdge website network snapshot every 5 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=meow-network-snapshot.service
+
+[Install]
+WantedBy=timers.target

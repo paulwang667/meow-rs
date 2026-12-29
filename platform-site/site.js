@@ -155,4 +155,110 @@
       if (invalidBox) invalidBox.hidden = false;
     }
   }
+
+  /* Network snapshot (phase 0): region-level aggregate only.
+     Fails closed: invalid or unavailable data never paints placeholder dots. */
+  var panel = document.querySelector("[data-network-panel]");
+  if (panel) {
+    var RELAY_LABELS = { "official-n0": "官方提供" };
+    var REGION_LABELS = { APAC: "亚太", EU: "欧洲", NA: "北美", OTHER: "其他" };
+    var fmt = window.Intl && Intl.NumberFormat
+      ? new Intl.NumberFormat("zh-CN")
+      : { format: function (n) { return String(n); } };
+
+    function nonNegativeInt(value) {
+      return typeof value === "number" && isFinite(value) &&
+        value >= 0 && Math.floor(value) === value && value <= 1000000;
+    }
+
+    function formatTime(raw) {
+      if (typeof raw !== "string") return null;
+      var m = raw.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+      if (!m) return null;
+      return m[1] + "-" + m[2] + "-" + m[3] + " " + m[4] + ":" + m[5];
+    }
+
+    function setText(selector, text) {
+      var el = panel.querySelector(selector);
+      if (el) el.textContent = text;
+    }
+
+    function unavailable() {
+      setText("[data-net-note]", "统计暂不可用，稍后重试；页面不展示占位数据。");
+      var note = panel.querySelector("[data-net-note]");
+      if (note) note.classList.add("is-unavailable");
+      setText("[data-net-updated]", "统计暂不可用");
+    }
+
+    function render(data) {
+      if (!data || typeof data !== "object") return unavailable();
+      var updated = formatTime(data.updated_at);
+      if (!updated || !nonNegativeInt(data.online_edges) ||
+          !nonNegativeInt(data.active_regions) || !Array.isArray(data.regions)) {
+        return unavailable();
+      }
+
+      var regions = [];
+      var seen = {};
+      var activeCount = 0;
+      for (var i = 0; i < data.regions.length; i++) {
+        var item = data.regions[i];
+        if (!item || !REGION_LABELS[item.code] || !nonNegativeInt(item.count) || seen[item.code]) {
+          return unavailable();
+        }
+        seen[item.code] = true;
+        if (item.count > 0) activeCount++;
+        regions.push(item);
+      }
+      if (regions.length < 3 || activeCount !== data.active_regions) return unavailable();
+
+      setText('[data-net="online_edges"]', fmt.format(data.online_edges));
+      setText('[data-net="active_regions"]', fmt.format(data.active_regions));
+      setText('[data-net="relay_mode"]', RELAY_LABELS[data.relay_mode] || "暂未公布");
+      setText("[data-net-updated]", "统计更新于 " + updated);
+      setText("[data-net-note]", "数据来自控制面脱敏汇总；暂无贡献设备时如实显示 0，不展示占位点。");
+
+      var note = panel.querySelector("[data-net-note]");
+      if (note) note.classList.remove("is-unavailable");
+
+      var list = panel.querySelector("[data-net-regions]");
+      if (list) {
+        list.textContent = "";
+        for (var j = 0; j < regions.length; j++) {
+          var r = regions[j];
+          var li = document.createElement("li");
+          if (r.count > 0) li.className = "is-active";
+          var name = document.createElement("span");
+          name.textContent = REGION_LABELS[r.code];
+          var value = document.createElement("em");
+          value.textContent = r.count > 0 ? fmt.format(r.count) + " 台" : "待接入";
+          li.appendChild(name);
+          li.appendChild(value);
+          list.appendChild(li);
+        }
+      }
+
+      for (var code in REGION_LABELS) {
+        if (!Object.prototype.hasOwnProperty.call(REGION_LABELS, code)) continue;
+        var star = panel.querySelector('[data-net-star="' + code + '"]');
+        var count = panel.querySelector('[data-net-star-count="' + code + '"]');
+        var entry = seen[code] ? regions.filter(function (x) { return x.code === code; })[0] : null;
+        var active = !!(entry && entry.count > 0);
+        if (star) star.classList.toggle("is-active", active);
+        if (count) count.textContent = active ? fmt.format(entry.count) + " 台" : "待接入";
+      }
+    }
+
+    if (window.fetch) {
+      window.fetch("network-snapshot.json", { cache: "no-store" })
+        .then(function (res) {
+          if (!res.ok) throw new Error("snapshot unavailable");
+          return res.json();
+        })
+        .then(render)
+        .catch(unavailable);
+    } else {
+      unavailable();
+    }
+  }
 })();

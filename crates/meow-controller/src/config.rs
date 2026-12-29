@@ -896,7 +896,7 @@ mod tests {
         assert!(billing.enabled);
         assert_eq!(
             billing.consumption.portal_endpoint.as_deref(),
-            Some("proxy.miaonode.example")
+            Some("edge.miaonode.example")
         );
         assert_eq!(billing.consumption.portal_port, 443);
         assert_eq!(billing.experience.dispute_window_days, 7);

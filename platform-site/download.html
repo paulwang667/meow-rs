@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>下载与安装 — MewEdge</title>
-<meta name="description" content="下载 MewEdge 桌面客户端：支持 macOS、Windows 与 Linux。当前为邀请内测阶段，安装包按邀请发放；三步完成入网，无需管理员权限，可随时暂停或退出。">
+<meta name="description" content="下载 MewEdge 桌面客户端：当前 macOS arm64 内测包可直接下载，Windows 与 Linux 正在准备中；粘贴邀请码即可入网，无需管理员权限，可随时暂停或退出。">
 <meta name="theme-color" content="#0e8a54">
 <link rel="canonical" href="https://www.ai4opc.com.cn/download.html">
 <meta property="og:url" content="https://www.ai4opc.com.cn/download.html">
@@ -75,7 +75,7 @@
     <div class="container">
       <div class="banner" role="status">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
-        <div><strong>当前为灰度内测阶段。</strong>macOS arm64 已提供 MewEdge 内测安装包（仅做 ad-hoc 签名，仅供联调，不作为正式发布）；Windows 与 Linux 安装包准备中。安装后填写服务平台 <code>https://cp.ai4opc.com.cn</code> 并粘贴邀请码即可入网。</div>
+        <div><strong>当前为内测阶段。</strong>macOS arm64 已开放下载，Windows 与 Linux 正在准备中。这是内测版，首次打开需要「右键 → 打开」；装好后粘贴邀请码即可入网，无需填写其他地址。</div>
       </div>
 
       <div class="platforms">
@@ -84,17 +84,17 @@
             <span class="platform-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 3.5c.9-.9 2.3-.9 3.2 0s.9 2.3 0 3.2l-5.4 5.4-3.2-3.2Z"/><path d="M11.1 8.9 4 16v4h4l7.1-7.1"/></svg>
             </span>
-            <span class="badge badge-muted">灰度内测 · 未签名</span>
+            <span class="badge badge-muted">内测版</span>
           </div>
           <h2>macOS</h2>
           <ol>
             <li>下载 <code>.dmg</code> 并双击打开，把窗口里的 <code>MewEdge.app</code> 拖到旁边的 <code>Applications</code> 快捷方式</li>
-            <li>若 macOS 提示「无法验证开发者」：在「应用程序」中<strong>右键点击 MewEdge → 打开</strong>，再点弹窗里的「打开」；或在终端执行 <code>xattr -dr com.apple.quarantine "/Applications/MewEdge.app"</code> 后双击启动</li>
-            <li>启动后填写服务平台 <code>https://cp.ai4opc.com.cn</code></li>
-            <li>粘贴邀请码或完整邀请链接，同意并开启</li>
+            <li>若 macOS 提示「无法验证开发者」：在「应用程序」中<strong>右键点击 MewEdge → 打开</strong>，再点弹窗里的「打开」即可，不需要输入任何命令</li>
+            <li>启动客户端，粘贴邀请码或完整邀请链接</li>
+            <li>看一页说明，点「同意并开启」</li>
           </ol>
           <p><a class="btn btn-primary btn-sm" href="canary/MewEdge-0.30.0-macos-arm64-canary.dmg">下载 MewEdge macOS arm64 内测包 (.dmg)</a> <a class="btn btn-ghost btn-sm" href="canary/MewEdge-0.30.0-macos-arm64-canary.dmg.sha256">SHA-256</a></p>
-          <div class="plat-status"><i aria-hidden="true"></i>含桌面控制台与后台服务；仅做 ad-hoc bundle 签名、无 Apple Developer ID，仅供联调；正式发布以 Ed25519 签名清单与开发者签名为准</div>
+          <div class="plat-status"><i aria-hidden="true"></i>含桌面客户端与后台服务；这是内测版，首次打开需右键 → 打开，正式版会经过 Apple 公证</div>
         </article>
 
         <article class="platform reveal">
@@ -102,15 +102,11 @@
             <span class="platform-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
             </span>
-            <span class="badge badge-muted">按邀请发放</span>
+            <span class="badge badge-muted">准备中</span>
           </div>
           <h2>Windows</h2>
-          <ol>
-            <li>获取 MewEdge <code>.exe</code> 安装包并双击</li>
-            <li>按向导完成安装，无需管理员权限</li>
-            <li>粘贴邀请码或邀请链接，同意并开启</li>
-          </ol>
-          <div class="plat-status"><i aria-hidden="true"></i>安装包准备中，内测用户将通过邀请获取</div>
+          <p>安装包准备中，开放后会在本页提供下载与安装说明。</p>
+          <div class="plat-status"><i aria-hidden="true"></i>正式开放前暂不提供 Windows 安装包</div>
         </article>
 
         <article class="platform reveal">
@@ -118,33 +114,35 @@
             <span class="platform-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="m8 21 4-4 4 4M8 10l2 2-2 2M13 14h3"/></svg>
             </span>
-            <span class="badge badge-muted">按邀请发放</span>
+            <span class="badge badge-muted">准备中</span>
           </div>
           <h2>Linux</h2>
-          <ol>
-            <li>获取 MewEdge <code>.deb</code> 安装包</li>
-            <li>用包管理器安装，普通用户权限即可</li>
-            <li>粘贴邀请码或邀请链接，同意并开启</li>
-          </ol>
-          <div class="plat-status"><i aria-hidden="true"></i>安装包准备中，内测用户将通过邀请获取</div>
+          <p>安装包准备中，开放后会在本页提供下载与安装说明。</p>
+          <div class="plat-status"><i aria-hidden="true"></i>正式开放前暂不提供 Linux 安装包</div>
         </article>
       </div>
 
       <section class="section" id="verify">
         <div class="section-head reveal" style="margin-bottom:24px">
-          <div class="eyebrow">安装前校验</div>
+          <div class="eyebrow">安装前核对</div>
           <h2 class="title">确认安装包来自 MewEdge</h2>
         </div>
         <div class="card reveal" style="padding:24px">
-          <p><strong>灰度内测包说明：</strong>上方 macOS arm64 内测包未经 Ed25519 发布签名，也未做 Apple Developer ID 公证，仅供联调；安装前请核对 SHA-256 <code>439f37b4af581a313700ef917d92d13c53b2058bbb115bc1874ebaeb719b6207</code>（亦见同目录 <code>.sha256</code>）。正式安装包按下方签名流程校验。</p>
-          <p>每个正式发布都附带 <code>release-manifest.json</code>（含各平台安装包的 SHA-256 与大小）与 <code>release-manifest.sig</code>（Ed25519 签名）。客户端内置固定公钥，不信任随包附带的公钥文件；请核对公钥指纹一致后再安装：</p>
-          <p class="mono" style="word-break:break-all">f14119d33a3d454b2bf7714c8749fd1779fb0aa58bf132c414e60bfccf555573</p>
-          <p>在 macOS / Linux 上，把公钥保存为 <code>release-public-key.pem</code> 后运行：</p>
-          <pre><code>base64 -d release-manifest.sig &gt; /tmp/manifest.sig
+          <p>从本页按钮下载即可。安装前可核对文件校验值 <code>546fc87530f34cf93de2a362daaa26a47c513cf73c47834f964bb1f979aa78c2</code>（同目录 <code>.sha256</code> 文件中也是这一串）；不一致时请勿安装。</p>
+          <div class="faq" style="margin-top:14px">
+            <details>
+              <summary>进阶：如何自行校验正式版的发布签名</summary>
+              <p>上方 macOS arm64 内测包尚未做发布签名与 Apple 公证，仅供联调，因此不需要执行下面的步骤；正式版上线后会按此流程校验。</p>
+              <p>每个正式发布都附带 <code>release-manifest.json</code>（含各平台安装包的 SHA-256 与大小）与 <code>release-manifest.sig</code>（Ed25519 签名）。客户端内置固定公钥，不信任随包附带的公钥文件；请核对公钥指纹一致后再安装：</p>
+              <p class="mono" style="word-break:break-all">f14119d33a3d454b2bf7714c8749fd1779fb0aa58bf132c414e60bfccf555573</p>
+              <p>在 macOS / Linux 上，把公钥保存为 <code>release-public-key.pem</code> 后运行：</p>
+              <pre><code>base64 -d release-manifest.sig &gt; /tmp/manifest.sig
 openssl pkeyutl -verify -pubin -inkey release-public-key.pem \
   -rawin -in release-manifest.json -sigfile /tmp/manifest.sig
 sha256sum &lt;安装包文件名&gt;</code></pre>
-          <p>在 Windows PowerShell 中，可用 <code>Get-FileHash &lt;安装包文件名&gt; -Algorithm SHA256</code> 核对清单中的摘要。若签名校验或任一摘要不匹配，请勿安装并联系客服。</p>
+              <p>在 Windows PowerShell 中，可用 <code>Get-FileHash &lt;安装包文件名&gt; -Algorithm SHA256</code> 核对清单中的摘要。若签名校验或任一摘要不匹配，请勿安装并联系客服。</p>
+            </details>
+          </div>
         </div>
       </section>
 
