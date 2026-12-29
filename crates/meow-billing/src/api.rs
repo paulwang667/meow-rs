@@ -22,7 +22,8 @@ use serde_json::{json, Value};
 
 use crate::account::{
     generate_device_token, validate_consumer_credential_hash, AccountScope, AccountStore,
-    DeviceCredential, DeviceScope, SessionKind, ACCESS_TOKEN_PREFIX, DEVICE_TOKEN_PREFIX,
+    DeviceCredential, DeviceScope, InviteAttribution, SessionKind, ACCESS_TOKEN_PREFIX,
+    DEVICE_TOKEN_PREFIX,
 };
 use crate::authenticity::{
     AuthenticityError, AuthenticityPolicy, EdgeAuthenticityStore, EdgeEligibilityView,
@@ -2061,22 +2062,30 @@ async fn post_join(
                     last_seen_ts_ms: ts,
                     revoked_ts_ms: None,
                 });
+                if let Some(inviter) = &response.account_id {
+                    if inviter != &account_id
+                        && !snapshot
+                            .invite_attributions
+                            .iter()
+                            .any(|a| a.invited_account_id == account_id)
+                    {
+                        snapshot.invite_attributions.push(InviteAttribution {
+                            invited_account_id: account_id.clone(),
+                            inviter_account_id: inviter.clone(),
+                            invite_code_hash: hash_invite_code(&body.invite_code),
+                            joined_ts_ms: ts,
+                        });
+                    }
+                }
                 created_account_id = Some(account_id);
                 Ok(())
             });
             match account_result {
                 Ok(()) => {
-                    if let Some(expected) = &response.account_id {
-                        if created_account_id.as_deref() != Some(expected.as_str()) {
-                            tracing::warn!(
-                                expected = %expected,
-                                actual = ?created_account_id,
-                                "iroh: invite account attribution did not match resolved account"
-                            );
-                        }
-                    } else {
-                        value["account_id"] = json!(created_account_id);
-                    }
+                    // Always report the account actually resolved for this
+                    // owner/subject. For social invites `response.account_id`
+                    // is the inviter, not the invitee.
+                    value["account_id"] = json!(created_account_id);
                     value["device_token"] = json!(device_token);
                 }
                 Err(e) => {

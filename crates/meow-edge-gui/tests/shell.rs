@@ -2203,6 +2203,52 @@ fn self_invite_quota_and_errors_are_explained() {
 }
 
 #[test]
+fn social_invite_offers_text_link_and_local_qr_poster() {
+    let (mut h, bridge) = focused_joined_harness();
+    h.update(Msg::GoDetails);
+    h.run_effects();
+    h.update(Msg::IssueSelfInvite);
+    h.run_effects();
+    assert!(h.app().self_invite_poster.is_some());
+    for label in [
+        "复制口令",
+        "复制邀请链接",
+        "保存海报",
+        "二维码在本地离线生成",
+    ] {
+        assert!(has(&h, label), "missing: {label}");
+    }
+
+    h.update(Msg::CopySelfInviteText);
+    h.run_effects();
+    assert!(h.app().self_invite_text_copied);
+    let writes = bridge.clipboard_writes.lock().unwrap().clone();
+    assert!(writes
+        .iter()
+        .any(|t| t.contains(INVITE) && t.contains("MewEdge")));
+
+    h.update(Msg::CopySelfInviteLink);
+    h.run_effects();
+    let writes = bridge.clipboard_writes.lock().unwrap().clone();
+    assert!(writes
+        .iter()
+        .any(|t| t.as_str() == meow_edge_gui::ui::invite_link(INVITE)));
+
+    h.update(Msg::SelfInvitePosterSaved(Ok("/tmp/MewEdge-invite.png".into())));
+    h.run_effects();
+    assert_eq!(
+        h.app().self_invite_saved_path.as_deref(),
+        Some("/tmp/MewEdge-invite.png")
+    );
+    assert!(has(&h, "海报已保存到"));
+
+    h.update(Msg::ClearSelfInvite);
+    assert_eq!(h.app().self_invite_poster, None);
+    assert_eq!(h.app().self_invite_saved_path, None);
+    assert!(!h.app().self_invite_text_copied);
+}
+
+#[test]
 fn pairing_failure_is_explained_and_can_be_retried() {
     let (mut h, bridge) = focused_joined_harness();
     *bridge.pairing_error.lock().unwrap() = Some("配对码签发被拒绝（HTTP 409）".into());

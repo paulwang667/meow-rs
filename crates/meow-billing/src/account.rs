@@ -220,6 +220,18 @@ impl UserAccount {
     }
 }
 
+/// One-time invite attribution recorded when an account joins using an invite
+/// issued by another account. Supports anti-abuse and future single-level
+/// referral rewards; never stores plaintext invite codes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InviteAttribution {
+    pub invited_account_id: String,
+    pub inviter_account_id: String,
+    pub invite_code_hash: String,
+    pub joined_ts_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefreshSession {
@@ -400,6 +412,9 @@ pub struct AccountState {
     /// P1: self-service invite issuance ledger for rate limiting.
     #[serde(default)]
     pub self_invite_issuances: Vec<crate::account_experience::SelfInviteIssuance>,
+    /// Single-level invite attribution for social shares (first invite wins).
+    #[serde(default)]
+    pub invite_attributions: Vec<InviteAttribution>,
 }
 
 fn default_state_version() -> u32 {

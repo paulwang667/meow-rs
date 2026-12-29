@@ -114,6 +114,10 @@
       if (validBox) validBox.hidden = false;
       if (invalidBox) invalidBox.hidden = true;
       if (codeEl) codeEl.textContent = code;
+      var wechatHint = joinCard.querySelector("[data-wechat-hint]");
+      if (wechatHint && /MicroMessenger/i.test(navigator.userAgent || "")) {
+        wechatHint.hidden = false;
+      }
       if (copyBtn) {
         copyBtn.addEventListener("click", function () {
           var label = copyBtn.querySelector("[data-copy-label]");

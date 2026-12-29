@@ -8,6 +8,7 @@ use fenestra::prelude::*;
 
 use crate::bridge::{Bridge, RealBridge};
 use crate::local_proxy::{LocalProxyForwarder, ProxyCredentials};
+use crate::poster;
 use crate::system_proxy::{self, RestoreOutcome};
 use crate::types::{
     ConnectionView, ConsumerState, DeviceSessionView, IssuedCredential, IssuedInvite, JoinTerms,
@@ -27,6 +28,13 @@ pub const INVITE_SITE_URL: &str = "https://www.ai4opc.com.cn";
 
 pub fn invite_link(code: &str) -> String {
     format!("{}/join/{}", INVITE_SITE_URL, code)
+}
+
+/// Plain-language invitation text for chat apps; the URL stays on its own button.
+pub fn invite_text(code: &str) -> String {
+    format!(
+        "朋友邀请你加入 MewEdge：复制邀请码 {code}，打开桌面客户端粘贴即可开始（限时有效）。"
+    )
 }
 /// Refresh cycles (~3s each) to wait for a freshly installed service to
 /// publish its first status snapshot before reporting "not running".
@@ -97,6 +105,10 @@ pub enum Msg {
     SelfInviteIssued(Result<IssuedInvite, String>),
     CopySelfInviteLink,
     SelfInviteLinkCopied(Result<(), String>),
+    CopySelfInviteText,
+    SelfInviteTextCopied(Result<(), String>),
+    SaveSelfInvitePoster,
+    SelfInvitePosterSaved(Result<String, String>),
     ClearSelfInvite,
     /// Build the tray icon once the event loop is running.
     InitTray,
@@ -221,6 +233,10 @@ pub struct Model {
     /// Fresh one-time `inv-` code; plaintext lives only in memory until cleared.
     pub self_invite_code: Option<String>,
     pub self_invite_copied: bool,
+    pub self_invite_text_copied: bool,
+    /// Branded QR poster rendered locally from the public invite link.
+    pub self_invite_poster: Option<ImageData>,
+    pub self_invite_saved_path: Option<String>,
     /// Local 0600 consumer credential state (contains plaintext proxy pass).
     pub consumer_state: Option<ConsumerState>,
     /// In-memory, scope-restricted `acc-` session derived from `dev-`.
@@ -304,6 +320,9 @@ impl Model {
             self_invite_limits: None,
             self_invite_code: None,
             self_invite_copied: false,
+            self_invite_text_copied: false,
+            self_invite_poster: None,
+            self_invite_saved_path: None,
             consumer_state: None,
             device_session: None,
             device_session_expires_at: None,
@@ -1161,6 +1180,9 @@ impl Model {
                 self.pairing_copied = false;
                 self.self_invite_code = None;
                 self.self_invite_copied = false;
+                self.self_invite_text_copied = false;
+                self.self_invite_poster = None;
+                self.self_invite_saved_path = None;
                 self.self_invite_limits = None;
                 self.consumer_state = None;
                 self.system_proxy_enabled = false;
@@ -1268,6 +1290,9 @@ impl Model {
                 self.action_error = None;
                 self.self_invite_code = None;
                 self.self_invite_copied = false;
+                self.self_invite_text_copied = false;
+                self.self_invite_poster = None;
+                self.self_invite_saved_path = None;
                 self.busy = Some(Busy::SelfInvite);
                 self.consumer_task(
                     |bridge, cfg, token| bridge.issue_self_invite(&cfg, &token),
@@ -1283,6 +1308,10 @@ impl Model {
                         && limits.used_today < limits.daily_limit
                         && limits.used_total < limits.total_limit;
                 }
+                let link = invite_link(&invite.invite_code);
+                self.self_invite_poster = poster::invite_poster(&link)
+                    .ok()
+                    .map(|p| image_payload(p.width, p.height, p.pixels));
                 self.self_invite_code = Some(invite.invite_code);
                 Cmd::none()
             }
@@ -1303,6 +1332,8 @@ impl Model {
             }
             Msg::SelfInviteLinkCopied(Ok(())) => {
                 self.self_invite_copied = true;
+                self.self_invite_text_copied = false;
+                self.self_invite_saved_path = None;
                 self.action_error = None;
                 Cmd::none()
             }
@@ -1310,9 +1341,57 @@ impl Model {
                 self.action_error = Some("复制失败，请手动选中邀请链接复制。".into());
                 Cmd::none()
             }
+            Msg::CopySelfInviteText => {
+                let Some(code) = self.self_invite_code.clone() else {
+                    return Cmd::none();
+                };
+                let text = invite_text(&code);
+                self.spawn(
+                    move |bridge| bridge.write_clipboard(&text),
+                    Msg::SelfInviteTextCopied,
+                )
+            }
+            Msg::SelfInviteTextCopied(Ok(())) => {
+                self.self_invite_text_copied = true;
+                self.self_invite_copied = false;
+                self.self_invite_saved_path = None;
+                self.action_error = None;
+                Cmd::none()
+            }
+            Msg::SelfInviteTextCopied(Err(_)) => {
+                self.action_error = Some("复制失败，请手动选中邀请码复制。".into());
+                Cmd::none()
+            }
+            Msg::SaveSelfInvitePoster => {
+                let Some(code) = self.self_invite_code.clone() else {
+                    return Cmd::none();
+                };
+                let link = invite_link(&code);
+                Cmd::task(move || {
+                    poster::default_poster_path().and_then(|path| {
+                        poster::write_poster_png(&link, &path)?;
+                        Ok(path.to_string_lossy().into_owned())
+                    })
+                })
+                .map(Msg::SelfInvitePosterSaved)
+            }
+            Msg::SelfInvitePosterSaved(Ok(path)) => {
+                self.self_invite_saved_path = Some(path);
+                self.self_invite_copied = false;
+                self.self_invite_text_copied = false;
+                self.action_error = None;
+                Cmd::none()
+            }
+            Msg::SelfInvitePosterSaved(Err(err)) => {
+                self.action_error = Some(err);
+                Cmd::none()
+            }
             Msg::ClearSelfInvite => {
                 self.self_invite_code = None;
                 self.self_invite_copied = false;
+                self.self_invite_text_copied = false;
+                self.self_invite_poster = None;
+                self.self_invite_saved_path = None;
                 self.action_error = None;
                 Cmd::none()
             }
@@ -1324,6 +1403,9 @@ impl Model {
                 self.pairing_copied = false;
                 self.self_invite_code = None;
                 self.self_invite_copied = false;
+                self.self_invite_text_copied = false;
+                self.self_invite_poster = None;
+                self.self_invite_saved_path = None;
                 self.consumer_error = None;
                 self.consumer_notice = None;
                 self.consumer_terms_required = None;

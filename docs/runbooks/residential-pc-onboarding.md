@@ -44,7 +44,7 @@ MEOW_IROH_GATEWAY_KEY (64 hex)
 
 官网已提供品牌命名的 macOS arm64 内测包（含桌面控制台 `meow-edge-gui` 与同级后台服务 `meow`，仅做 ad-hoc bundle 签名、无 Apple Developer ID，明确标注仅联调，不作为正式发布）：
 
-- `https://www.ai4opc.com.cn/canary/MewEdge-0.30.0-macos-arm64-canary.dmg`（含 `Applications` 别名与品牌应用图标的标准拖拽布局，已含 7 日贡献趋势线、无边框自绘标题栏、稳定同步指示、框架级滚动条与「邀请好友」自助邀请）— SHA-256 `667f377fb992c79aa212e3203986add2578b7e16a4665d194c4eb58f31c45072`（同目录 `.sha256`）
+- `https://www.ai4opc.com.cn/canary/MewEdge-0.30.0-macos-arm64-canary.dmg`（含 `Applications` 别名与品牌应用图标的标准拖拽布局，已含 7 日贡献趋势线、无边框自绘标题栏、稳定同步指示、框架级滚动条与「邀请好友」社交分享：邀请口令、分享链接、本地离线二维码海报）— SHA-256 `2d209c1ec53ff80a706b16c130bdf27b73d7b636ce5ece3545fb1c87c637d632`（同目录 `.sha256`）
 - 包内含 GUI + 同级 `meow` 内核
 - 服务平台地址：`https://cp.ai4opc.com.cn`（`GET /api/v1/billing/join/terms` 公网 200）
 - 打包脚本 `scripts/release/package-gui.sh`：必须同时传 `--binary` 与 `--kernel`；无条件对 `.app` 做 bundle 签名（无 `MEOW_APPLE_IDENTITY` 时 ad-hoc），否则 macOS Gatekeeper 会以「code has no resources but signature indicates they must be present」判定损坏。
@@ -52,7 +52,7 @@ MEOW_IROH_GATEWAY_KEY (64 hex)
 用户侧接入步骤：
 
 1. 下载安装内测 `.dmg`，把 MewEdge 拖入「应用程序」。若 macOS 提示「无法验证开发者」，右键 MewEdge → 打开，或执行 `xattr -dr com.apple.quarantine "/Applications/MewEdge.app"` 后双击启动。
-2. 粘贴一次性邀请码或完整邀请链接（`https://www.ai4opc.com.cn/join/inv-...`，nginx 已将此路径改写至 `join.html`），同意条款完成 `POST /api/v1/billing/join`；邀请码由 admin 通过 `POST /api/v1/billing/invites` 签发并只交付一次，**不写入仓库或结果记录**。已入网满 24 小时的用户也可在客户端「贡献明细 → 邀请好友」按限额自助生成邀请码并复制邀请链接（服务端 `GET/POST /api/v1/account/invites`）。
+2. 粘贴一次性邀请码或完整邀请链接（`https://www.ai4opc.com.cn/join/inv-...`，nginx 已将此路径改写至 `join.html` 并注入社交分享 og 卡片），同意条款完成 `POST /api/v1/billing/join`；邀请码由 admin 通过 `POST /api/v1/billing/invites` 签发并只交付一次，**不写入仓库或结果记录**。已入网满 24 小时的用户也可在客户端「贡献明细 → 邀请好友」按限额自助生成邀请码，通过邀请口令、分享链接或本地离线二维码海报发给朋友（服务端 `GET/POST /api/v1/account/invites`；受邀人获得独立自然人身份，邀请关系写入 `invite_attributions` 仅含哈希）。
 3. 入网后客户端生成 `~/.meow/edge.json`（0600）与 `~/.meow/edge.key`，其中包含稳定 EndpointId（64 小写 hex）。把该 EndpointId 提供给运维，由运维调用网关动态准入接口放行（无需改 YAML/重启）：
 
 ```bash

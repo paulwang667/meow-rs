@@ -2527,12 +2527,19 @@ async fn post_self_invite(
             "invite_limit_exceeded",
         ));
     }
+    // A social invite mints a fresh, unlinkable natural-person identity for
+    // the invitee. Reusing the issuer's owner/subject would bind a friend's
+    // device to the inviter's account and make them the same subject.
+    let invitee_suffix = crate::account::generate_account_id();
+    let invitee_owner = format!("owner-self-{invitee_suffix}");
+    let invitee_subject = format!("subj-self-{invitee_suffix}");
     let (code, invite) = issue_invite(
         state.invites.as_ref(),
         NewInvite {
-            owner_id: scope.owner_id.clone(),
-            subject_id: scope.subject_id.clone(),
+            owner_id: invitee_owner,
+            subject_id: invitee_subject,
             credential_hash: None,
+            // Attribution back to the issuer, never the invitee's account.
             account_id: Some(scope.account_id.clone()),
             edge_id: None,
             bootstrap: InviteBootstrap {

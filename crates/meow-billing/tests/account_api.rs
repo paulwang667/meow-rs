@@ -2847,6 +2847,103 @@ async fn self_service_invite_quota_and_anti_abuse() {
 }
 
 #[tokio::test]
+async fn social_invite_attribution_binds_inviter_once_without_plaintext() {
+    let f = fixture_with_experience(|e| {
+        e.self_invite_gateway_id = Some(GATEWAY.into());
+        e.self_invite_min_account_age_ms = 0;
+        e.self_invite_daily_limit = 2;
+        e.self_invite_total_limit = 2;
+    });
+    let inviter = join_fresh(&f, EDGE1, "owner-social-inviter").await;
+    let inviter_account = inviter["account_id"].as_str().unwrap().to_owned();
+    let dev = inviter["device_token"].as_str().unwrap().to_owned();
+    let code = mint_pair_code(&f, &dev).await;
+    let (acc, _) = pair(&f, &code).await;
+
+    let (status, issued, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/invites",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "issue failed: {issued}");
+    let invite_code = issued["invite_code"].as_str().unwrap().to_owned();
+
+    let (status, joined, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/join",
+        None,
+        None,
+        Some(json!({
+            "invite_code": invite_code,
+            "endpoint_id": EDGE2,
+            "egress_ip": "203.0.113.44",
+            "owner_consent": "self-owned",
+            "accepts_tos": true,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "invitee join failed: {joined}");
+    let invitee_account = joined["account_id"].as_str().unwrap().to_owned();
+    assert_ne!(invitee_account, inviter_account);
+
+    let snap = f.accounts.snapshot();
+    assert_eq!(snap.invite_attributions.len(), 1);
+    let attribution = snap.invite_attributions[0].clone();
+    assert_eq!(attribution.inviter_account_id, inviter_account);
+    assert_eq!(attribution.invited_account_id, invitee_account);
+    assert_ne!(attribution.invite_code_hash, invite_code);
+    assert_eq!(
+        attribution.invite_code_hash,
+        meow_billing::onboarding::hash_invite_code(&invite_code)
+    );
+
+    // A later invite for the same account must not overwrite the first attribution.
+    let (status, second, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/invites",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "second issue failed: {second}");
+    let second_code = second["invite_code"].as_str().unwrap().to_owned();
+    let (status, rejoined, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/join",
+        None,
+        None,
+        Some(json!({
+            "invite_code": second_code,
+            "endpoint_id": EDGE3,
+            "egress_ip": "203.0.113.44",
+            "owner_consent": "self-owned",
+            "accepts_tos": true,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "second invitee join failed: {rejoined}");
+    let second_account = rejoined["account_id"].as_str().unwrap().to_owned();
+    assert_ne!(second_account, invitee_account);
+    assert_ne!(second_account, inviter_account);
+    let snap = f.accounts.snapshot();
+    assert_eq!(snap.invite_attributions.len(), 2);
+    assert!(snap.invite_attributions.iter().all(|a| {
+        a.inviter_account_id == inviter_account
+            && a.invite_code_hash != invite_code
+            && a.invite_code_hash != second_code
+    }));
+    consumer_auth::set_consumer_auth(None);
+}
+
+#[tokio::test]
 async fn device_session_self_invite_respects_quota() {
     let f = fixture_with_experience(|e| {
         e.self_invite_gateway_id = Some(GATEWAY.into());

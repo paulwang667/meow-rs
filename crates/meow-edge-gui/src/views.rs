@@ -1534,11 +1534,12 @@ fn pairing_rows(m: &Model) -> Vec<Element<Msg>> {
     rows
 }
 
-/// Server-capped self-invite panel: one-time `inv-` code plus a shareable
-/// landing link. The plaintext only lives in memory until dismissed.
+/// Server-capped social invite panel: one-time `inv-` code plus chat text,
+/// share link and an offline-rendered QR poster. Plaintext lives only in
+/// memory until dismissed.
 fn self_invite_rows(m: &Model) -> Vec<Element<Msg>> {
     let mut rows: Vec<Element<Msg>> = vec![secondary_text(
-        "把邀请链接或邀请码发给朋友，对方粘贴到客户端即可入网；限时有效、仅限本人分享，不返积分。",
+        "通过邀请口令、二维码海报或分享链接发给朋友，对方粘贴到客户端即可入网；限时有效、有使用次数上限，不得批量发放或公开挂网自取。",
     )];
     if let Some(limits) = &m.self_invite_limits {
         let daily_left = limits.daily_limit.saturating_sub(limits.used_today);
@@ -1565,12 +1566,6 @@ fn self_invite_rows(m: &Model) -> Vec<Element<Msg>> {
                     .themed(|t, s| s.color(t.accent_text))
                     .grow(),
                 Element::<Msg>::from(
-                    icon_action(icons::share_2::<Msg>(), "复制邀请链接")
-                        .variant(ButtonVariant::Secondary)
-                        .disabled(m.busy.is_some())
-                        .on_click(Msg::CopySelfInviteLink),
-                ),
-                Element::<Msg>::from(
                     icon_action(icons::x::<Msg>(), "清除")
                         .variant(ButtonVariant::Ghost)
                         .disabled(m.busy.is_some())
@@ -1578,11 +1573,42 @@ fn self_invite_rows(m: &Model) -> Vec<Element<Msg>> {
                 ),
             ]),
         );
-        rows.push(secondary_text(if m.self_invite_copied {
-            "已复制邀请链接，发给朋友后让对方粘贴到客户端即可。"
+        rows.push(row().w_full().gap(SP2).children([
+            Element::<Msg>::from(
+                icon_action(icons::copy::<Msg>(), "复制口令")
+                    .variant(ButtonVariant::Primary)
+                    .on_click(Msg::CopySelfInviteText),
+            ),
+            Element::<Msg>::from(
+                icon_action(icons::share_2::<Msg>(), "复制邀请链接")
+                    .variant(ButtonVariant::Secondary)
+                    .on_click(Msg::CopySelfInviteLink),
+            ),
+            Element::<Msg>::from(
+                icon_action(icons::file::<Msg>(), "保存海报")
+                    .variant(ButtonVariant::Secondary)
+                    .on_click(Msg::SaveSelfInvitePoster),
+            ),
+        ]));
+        if let Some(poster) = &m.self_invite_poster {
+            rows.push(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .children([image_from_data(poster.clone()).w(208.0).h(240.0)]),
+            );
+        }
+        let status: String = if m.self_invite_text_copied {
+            "已复制邀请口令，可直接粘贴到微信或群聊。".into()
+        } else if m.self_invite_copied {
+            "已复制邀请链接，发到社交平台会显示分享卡片。".into()
+        } else if let Some(path) = &m.self_invite_saved_path {
+            format!("海报已保存到 {path}，可直接发给朋友扫码。")
         } else {
-            "点「复制邀请链接」会复制完整链接；明文仅本次显示，点「清除」或离开本页后不再保留。"
-        }));
+            "二维码在本地离线生成，不经过第三方服务；明文仅本次显示，点「清除」或离开本页后不再保留。".into()
+        };
+        rows.push(secondary_text(&status));
     }
     rows
 }

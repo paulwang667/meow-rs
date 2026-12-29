@@ -8,6 +8,7 @@ pub mod clipboard;
 pub mod design;
 pub mod icons;
 pub mod local_proxy;
+pub mod poster;
 pub mod prefs;
 pub mod system_proxy;
 pub mod tray;
