@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="880" viewBox="0 0 600 880">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#062b1a"/>
+      <stop offset="0.6" stop-color="#0a6a40"/>
+      <stop offset="1" stop-color="#0e8a54"/>
+    </linearGradient>
+    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1fb26b"/>
+      <stop offset="1" stop-color="#0a6a40"/>
+    </linearGradient>
+    <clipPath id="header-clip">
+      <rect x="0" y="0" width="600" height="206"/>
+    </clipPath>
+  </defs>
+
+  <!-- Header -->
+  <rect x="0" y="0" width="600" height="206" fill="url(#bg)"/>
+  <g clip-path="url(#header-clip)" fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.4">
+    <ellipse cx="520" cy="60" rx="160" ry="70" transform="rotate(-18 520 60)"/>
+    <ellipse cx="520" cy="60" rx="104" ry="44" transform="rotate(-18 520 60)"/>
+  </g>
+  <g fill="#ffffff" fill-opacity="0.5">
+    <circle cx="430" cy="46" r="3"/>
+    <circle cx="566" cy="132" r="3.5"/>
+    <circle cx="478" cy="160" r="2.5"/>
+  </g>
+
+  <g transform="translate(36,28)">
+    <rect width="48" height="48" rx="12" fill="url(#mark)" stroke="#ffffff" stroke-opacity="0.28" stroke-width="1.2"/>
+    <path d="M16 24 32 14M16 24l16 10" stroke="#ffffff" stroke-width="3.6" stroke-linecap="round" fill="none"/>
+    <circle cx="32" cy="14" r="4.4" fill="#ffffff"/>
+    <circle cx="16" cy="24" r="4.4" fill="#ffffff"/>
+    <circle cx="32" cy="34" r="4.4" fill="#ffffff"/>
+    <text x="62" y="25" fill="#ffffff" font-family="PingFang SC, Hiragino Sans GB, sans-serif" font-size="25" font-weight="700">MewEdge</text>
+    <text x="62" y="44" fill="#ffffff" fill-opacity="0.72" font-family="PingFang SC, Hiragino Sans GB, sans-serif" font-size="12">闲置算力贡献平台</text>
+  </g>
+  <text x="36" y="130" fill="#ffffff" font-family="PingFang SC, Hiragino Sans GB, sans-serif" font-size="33" font-weight="700">朋友邀请你加入</text>
+  <text x="36" y="168" fill="#ffffff" fill-opacity="0.82" font-family="PingFang SC, Hiragino Sans GB, sans-serif" font-size="16">明确授权后共享家庭宽带闲置上行，记录站内积分</text>
+
+  <!-- Body -->
+  <rect x="0" y="206" width="600" height="512" fill="#ffffff"/>
+  <text x="300" y="252" text-anchor="middle" fill="#141815" font-family="PingFang SC, Hiragino Sans GB, sans-serif" font-size="21" font-weight="700">扫码加入 MewEdge</text>
+
+  <!-- QR frame: Rust paints modules inside x=150..450, y=296..596 (with quiet zone). -->
+  <rect x="126" y="272" width="348" height="348" rx="24" fill="#f4f8f5" stroke="#cfe6d8" stroke-width="1.5"/>
+  <rect x="150" y="296" width="300" height="300" fill="#ffffff"/>
+
+  <text x="300" y="652" text-anchor="middle" fill="#4d5751" font-family="PingFang SC, Hiragino Sans GB, sans-serif" font-size="15">或复制邀请码，粘贴到桌面客户端</text>
+  <!-- Rust paints the ASCII invite code centered in this pill. -->
+  <rect x="36" y="668" width="528" height="50" rx="12" fill="#e4f4ea" stroke="#bfe3ce" stroke-width="1.2"/>
+
+  <!-- Footer -->
+  <rect x="0" y="718" width="600" height="162" fill="#edf6f0"/>
+  <line x1="36" y1="718" x2="564" y2="718" stroke="#bfe3ce" stroke-width="1"/>
+
+  <g font-family="PingFang SC, Hiragino Sans GB, sans-serif" font-size="14" font-weight="600" fill="#0a6a40">
+    <rect x="36" y="740" width="168" height="40" rx="10" fill="#ffffff" stroke="#bfe3ce"/>
+    <text x="56" y="766">1  下载客户端</text>
+    <rect x="216" y="740" width="168" height="40" rx="10" fill="#ffffff" stroke="#bfe3ce"/>
+    <text x="236" y="766">2  粘贴邀请码</text>
+    <rect x="396" y="740" width="168" height="40" rx="10" fill="#ffffff" stroke="#bfe3ce"/>
+    <text x="416" y="766">3  同意并开启</text>
+  </g>
+  <text x="300" y="812" text-anchor="middle" fill="#4d5751" font-family="PingFang SC, Hiragino Sans GB, sans-serif" font-size="14">限时有效 · 限用 1 次 · 仅限本人使用</text>
+  <text x="300" y="838" text-anchor="middle" fill="#737f78" font-family="PingFang SC, Hiragino Sans GB, sans-serif" font-size="12.5">不自动修改系统代理或路由 · 仅面向年满 18 周岁用户</text>
+  <text x="300" y="864" text-anchor="middle" fill="#0a6a40" font-family="PingFang SC, Hiragino Sans GB, sans-serif" font-size="13" font-weight="600">www.ai4opc.com.cn/join</text>
+</svg>

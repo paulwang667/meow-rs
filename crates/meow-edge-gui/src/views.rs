@@ -1596,7 +1596,7 @@ fn self_invite_rows(m: &Model) -> Vec<Element<Msg>> {
                     .w_full()
                     .items_center()
                     .justify_center()
-                    .children([image_from_data(poster.clone()).w(208.0).h(240.0)]),
+                    .children([image_from_data(poster.clone()).w(180.0).h(264.0)]),
             );
         }
         let status: String = if m.self_invite_text_copied {
