@@ -657,9 +657,7 @@ mod tests {
     #[test]
     fn egress_edge_id_requires_64_hex_chars() {
         assert_eq!(
-            normalize_edge_id(Some(
-                "  8CDB1E3A8CBFD426F5D221265003D87788BCD15AD6C677C2C53B5DA2F47957C3 "
-            )),
+            normalize_edge_id(Some(&format!("  {}  ", TEST_EDGE_ID.to_uppercase()))),
             TEST_EDGE_ID
         );
         assert!(normalize_edge_id(None).is_empty());
