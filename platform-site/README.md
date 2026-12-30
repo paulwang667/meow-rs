@@ -132,6 +132,6 @@ GitHub Pages 不支持路径改写，若临时托管在 Pages 上，邀请链接
 
 ## 现状与待补
 
-- macOS arm64 内测包已公开可下载（`canary/MewEdge-0.30.0-macos-arm64-canary.dmg` + `.sha256`），仅 ad-hoc bundle 签名；Windows / Linux 尚未开放，卡片保持「准备中」，不放虚构下载按钮。正式签名发布时再把校验步骤切到 `release-manifest.json` / `release-manifest.sig`（`download.html#verify` 已就绪）。
+- macOS arm64 内测包已公开可下载（`canary/MewEdge-0.30.0-macos-arm64-canary-d7a86d3f.dmg` + `.sha256`），仅 ad-hoc bundle 签名；Windows / Linux 尚未开放，卡片保持「准备中」，不放虚构下载按钮。正式签名发布时再把校验步骤切到 `release-manifest.json` / `release-manifest.sig`（`download.html#verify` 已就绪）。
 - 本页条款为当前版本（`residential-edge-v1` / `residential-use-v1`）的通俗说明；法律审阅（OBS-06）定稿后同步更新正文与日期。
 - 用户门户（注册、钱包明细、邀请管理、申诉）与运营后台不在本静态站点范围内。
