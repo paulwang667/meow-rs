@@ -1624,7 +1624,7 @@ th.right {
       <div class="page-head">
         <div class="eyebrow">合规资格</div>
         <h2 class="page-title">设备合规分类与原因</h2>
-        <p class="page-desc">展示每台边缘设备的合格状态、不合格原因与脱敏出口网段（IPv4 /24、IPv6 /64），用于理解资格判定结果。</p>
+        <p class="page-desc">此处显示原贡献服务的资格和脱敏出口网段。受邀设备的通用地区试点单独核验，详见「我的设备」。</p>
       </div>
       <div class="toolbar"><span id="eligibility-summary" class="muted"></span></div>
       <div class="table-wrap">
@@ -2540,7 +2540,7 @@ th.right {
       return;
     }
     var eligible = edges.filter(function (e) { return e && e.eligibility && e.eligibility.status === "eligible"; }).length;
-    summary.textContent = "共 " + edges.length + " 台设备 · 合格 " + eligible + " 台";
+    summary.textContent = "共 " + edges.length + " 台设备 · 原服务合格 " + eligible + " 台";
     if (!edges.length) {
       tbody.innerHTML = '<tr><td colspan="6"><div class="empty">还没有边缘设备；入网并完成合规评估后会显示在这里</div></td></tr>';
       return;
@@ -2596,16 +2596,33 @@ th.right {
   }
 
   function geoCountry(geo) {
+    var now = Math.floor(Date.now() / 1000);
+    if (geo.verified_at > now || now - geo.verified_at >= 900 ||
+        (geo.valid_until !== undefined && (!Number.isSafeInteger(geo.valid_until) ||
+          geo.valid_until <= now || geo.valid_until > now + 35))) return null;
     return typeof geo.country === "string" && /^[A-Z]{2}$/.test(geo.country) &&
       Number.isSafeInteger(geo.verified_at) && geo.verified_at > 0 ? geo.country : null;
   }
 
   function geoKind(geo) {
+    if (!geoCountry(geo)) return "类型未识别";
     return geo.kind !== "unknown" && Object.hasOwn(NETWORK_TEXT, geo.kind) ? NETWORK_TEXT[geo.kind] : "类型未识别";
   }
 
   function geoNetwork(geo) {
     return (geoCountry(geo) || "地区待核验") + " · " + geoKind(geo);
+  }
+
+  function geoService(item, geo, fresh) {
+    if (item.pending) return "等待设备确认";
+    if (item.paused || (fresh && item.status && item.status.local_paused)) return "已暂停";
+    if (geo.admission === "closed") return "地区试点未开放";
+    if (state.termsBlocked) return "请先同意平台条款";
+    if (!geo.consented) return consentRevision(geo) ? "需单独同意" : "授权版本未知，请刷新";
+    if (!geoCountry(geo)) return "地区待核验";
+    if (!fresh || !item.status || !item.status.connected) return "连接待确认";
+    if (geo.available === true && (geo.admission === "ready" || geo.admission === undefined)) return "可参与受控测试";
+    return "暂不可用";
   }
 
   function geoBlock(item, geo, fresh) {
@@ -2616,18 +2633,14 @@ th.right {
     else if (item.paused) pause = "远程已暂停";
     else if (!fresh || !item.status) pause = "待确认";
     else if (item.status.local_paused) pause = "本机已暂停";
-    var status = "暂不可用";
-    if (state.termsBlocked) status = "请先同意平台条款";
-    else if (!geo.consented && !revision) status = "授权版本未知，请刷新";
-    else if (!geo.consented) status = "需单独同意";
-    else if (!country) status = "地区待核验";
-    else if (!fresh || !item.status || !item.status.connected) status = "连接待确认";
-    else if (!item.pending && !item.paused && !item.status.local_paused && geo.available === true) status = "可参与受控测试";
+    var status = geoService(item, geo, fresh);
+    var residential = country && geo.kind === "residential" ? "类型匹配，资格另审" : "不满足住宅筛选";
     return '<section class="geo-pilot"><div class="split"><b>通用地区出口试点</b>' +
       badge(geo.consented ? "info" : "neutral", geo.consented ? "已同意" : "未加入") + '</div>' +
       kv("出口地区", esc(country || "地区待核验")) +
       kv("网络类型", esc(geoKind(geo))) +
-      kv("核验时间", esc(fmtTime(geo.verified_at * 1000))) +
+      kv("核验时间", country ? esc(fmtTime(geo.verified_at * 1000)) : "—") +
+      kv("住宅限定", residential) +
       kv("暂停状态", esc(pause)) +
       kv("服务状态", esc(status)) +
       '<div class="split"><span class="hint">仅限指定目标，不计积分</span>' +
@@ -2654,7 +2667,7 @@ th.right {
       else if (data.local_paused) title = "本机已暂停";
       else if (item.paused) title = "远程已暂停";
       else if (!data.connected) title = "网关未连接";
-      else if (edge.eligibility && edge.eligibility.status !== "eligible") title = geo ? "住宅资格异常" : "资格异常";
+      else if (!geo && edge.eligibility && edge.eligibility.status !== "eligible") title = "资格异常";
       else { title = "运行中"; tone = "ok"; }
       detail = "服务已运行 " + Math.floor(data.uptime_secs / 3600) + " 小时 " +
         Math.floor(data.uptime_secs / 60 % 60) + " 分钟 · 当前 " + Number(data.active_streams) + " 条连接";
@@ -2674,7 +2687,8 @@ th.right {
     return '<article class="device-line"><div class="split"><b class="mono">'+esc(shortId(edge.edge_id))+'</b>'+badge(tone,title)+'</div>'+
       '<p class="hint">'+esc(detail)+'</p>'+(note?'<p class="edge-note">'+esc(note)+'</p>':"")+
       '<div class="split"><span class="hint">'+(data ? '本次转发 <strong>'+esc(fmtBytes(data.bytes_relayed))+'</strong>':"")+'</span>'+buttons+'</div>'+
-      (geo && detailed ? geoBlock(item, geo, fresh) : "")+'</article>';
+      (geo ? (detailed ? geoBlock(item, geo, fresh) :
+        '<p class="hint">'+esc(geoNetwork(geo))+' · '+esc(geoService(item,geo,fresh))+' · 试点不计积分</p>') : "")+'</article>';
   }
 
   function renderHome() {
@@ -2700,7 +2714,7 @@ th.right {
       kv("可用消费额度",available+" 积分")+kv("近 7 天使用",usage ? fmtBytes(usage.total_billable_bytes) : "—")+
       kv("近 7 天消耗",usage ? fmtPoints(usage.total_points)+" 积分" : "—")+'</section></div>'+
       (state.partial ? '<p role="status" class="edge-note">部分数据未更新，请刷新后确认设备状态。</p>':"")+
-      (issues || alerts ? '<div class="split edge-note"><span>'+alerts+' 台连接异常 · '+issues+' 台资格异常</span>'+jump(issues?"eligibility":"devices","查看")+'</div>' : "")+
+      (issues || alerts ? '<div class="split edge-note"><span>'+alerts+' 台连接异常 · '+issues+' 台原服务资格异常</span>'+jump(issues?"eligibility":"devices","查看")+'</div>' : "")+
       '<section class="card"><div class="split"><h3>我的设备 · '+active.length+'</h3>'+jump("devices","管理设备")+'</div>'+
       (active.length ? active.slice(0,3).map(function(e){return deviceBlock(e,false);}).join("") :
         '<p class="hint">'+(state.edges?"还没有已授权的贡献设备。请先在桌面客户端入网。":"暂未获取设备列表")+'</p>')+'</section>'+

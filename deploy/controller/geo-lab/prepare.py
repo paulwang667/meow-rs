@@ -7,6 +7,8 @@ from pathlib import Path
 CHECKLIST = Path(__file__).resolve().parents[3]/"docs/runbooks/geo-cross-region-checklist.csv"
 GROUPS = (("A", "SG", "SG-A", "SG-O"), ("B", "JP", "JP-B", "SG-O"),
           ("C", "SG", "SG-A", "JP-O"), ("D", "JP", "JP-B", "JP-O"))
+ROLES = (("SG-A", "SG"), ("JP-B", "JP"), ("SG-O", "SG"), ("JP-O", "JP"))
+ASSETS = "batch role country observed_country host_ref network_ref clock_offset_ms review_ref"
 COMMON = "batch sequence round group country expected_alias site family"
 OBSERVED = "start_utc end_utc actual_alias actual_country dataset_version epoch evidence_id"
 PATH = "offset_min direct_matches_gateway forwarded_matches_direct clock_offset_ms"
@@ -16,6 +18,11 @@ MATRIX = "gateway_trace station_event echo_bytes duration_ms response charged"
 def create(parent=None):
     root = Path(tempfile.mkdtemp(prefix="meow-geo-batch-", dir=parent))
     shutil.copyfile(CHECKLIST, root/"checklist.csv")
+    with (root/"roles.csv").open("x", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=ASSETS.split())
+        writer.writeheader()
+        for role, country in ROLES:
+            writer.writerow(dict(batch=root.name, role=role, country=country))
     for name, rounds, extra in (("paths", 3, PATH), ("matrix", 250, MATRIX)):
         fields = (COMMON, OBSERVED, extra, "result review_ref")
         with (root/(name+".csv")).open("x", newline="") as stream:

@@ -1909,8 +1909,10 @@ impl Model {
                 "后台服务已停止".into()
             } else if status.paused {
                 "已暂停".into()
+            } else if status.connected && status.active_streams > 0 {
+                "运行中 · 正在转发".into()
             } else if status.connected {
-                "运行中 · 正在贡献".into()
+                "运行中 · 已连接".into()
             } else {
                 "运行中 · 正在连接".into()
             }

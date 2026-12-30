@@ -3814,6 +3814,54 @@ async fn geo_binding_consent_and_lease_are_independent_from_v1_and_points() {
     let consent = |enabled| json!({"edge_id":EDGE1,"accepted_ts_ms":1,"version":"geo-pilot-v1","enabled":enabled,"revision":"initial"});
     let (_, view, _) = call(&f.router, "GET", control, Some(&access), None, None).await;
     assert_eq!(view["edges"][0]["geo"]["consented"], false);
+    let display = &view["edges"][0]["geo"];
+    assert_eq!(display["admission"], "closed");
+    assert_eq!(display["available"], false);
+    assert!(display["valid_until"].as_u64().unwrap() <= time + 45);
+    let heartbeat = || {
+        call(
+            &f.router,
+            "POST",
+            "/api/v1/account/edge-heartbeat",
+            Some(dev),
+            None,
+            Some(
+                json!({"connected":true,"local_paused":false,"remote_paused":false,
+            "uptime_secs":22,"bytes_relayed":0,"active_streams":0}),
+            ),
+        )
+    };
+    let (status, reply, _) = heartbeat().await;
+    assert_eq!(status, StatusCode::OK);
+    for k in [
+        "country",
+        "kind",
+        "admission",
+        "verified_at",
+        "valid_until",
+        "credit_enabled",
+        "consented",
+        "version",
+    ] {
+        assert_eq!(reply["geo"][k], display[k]);
+    }
+    for k in [
+        "owner_id",
+        "revision",
+        "egress_ip",
+        "evidence_id",
+        "epoch",
+        "paths",
+    ] {
+        assert!(reply["geo"].get(k).is_none());
+    }
+    let mut stale_proof = proof.clone();
+    stale_proof["at"] = json!(time - 46);
+    write("paths.json", &stale_proof);
+    let reply = heartbeat().await.1;
+    assert!(reply["geo"]["country"].is_null());
+    assert_eq!(reply["paused"], false);
+    write("paths.json", &proof);
     let path=format!("{GEO_PATH}?version=2&gateway_id={GATEWAY}&nonce=0123456789abcdef0123456789abcdef&credential_hash={hash}");
     let get = || call(&f.router, "GET", &path, Some("ingest-token"), None, None);
     assert!(!get().await.0.is_success());

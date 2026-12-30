@@ -214,7 +214,7 @@ fn window_status(m: &Model) -> &'static str {
         Screen::Join => "准备加入",
         Screen::Consent => "阅读约定",
         _ => match status_of(m).1 {
-            Status::Success => "正在贡献",
+            Status::Success => "网关在线",
             Status::Warning => "已暂停",
             Status::Danger => "已停止",
             _ => "正在连接",
@@ -539,7 +539,7 @@ fn consent_view(m: &Model) -> Element<Msg> {
             consent_promise(
                 icons::share_2::<Msg>(),
                 "共享什么",
-                "授权后共享家庭宽带的闲置上行。",
+                "住宅贡献使用家庭宽带。地区试点需另行同意。",
             ),
             consent_promise(
                 icons::lock::<Msg>(),
@@ -672,19 +672,18 @@ fn main_view(m: &Model) -> Element<Msg> {
         "未运行"
     } else if paused {
         "已暂停"
+    } else if live.is_some_and(|s| s.connected && s.active_streams > 0) {
+        "转发中"
     } else {
-        "贡献中"
+        "服务运行中"
     };
     let mut title = page_title(headline);
     if !m.confirm_opt_out {
         title = title.autofocus();
     }
-    let mut children: Vec<Element<Msg>> = vec![
-        col().gap(SP2).children([
-            title,
-            secondary_text("后台安静运行，随时可停"),
-        ]),
-    ];
+    let mut children: Vec<Element<Msg>> = vec![col()
+        .gap(SP2)
+        .children([title, secondary_text("后台安静运行，随时可停")])];
     // A paused or reconnecting edge explains itself next to the status line,
     // so the quiet state never looks like missing data or a failure.
     let status_hint = match live {
@@ -1042,6 +1041,61 @@ fn details_view(m: &Model) -> Element<Msg> {
             detail_row("本次转发（服务启动以来）", traffic),
         ],
     ));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if let Some((live, g)) = st
+        .filter(|s| s.running && s.edge_id == edge && s.owner_id == owner)
+        .and_then(|s| s.geo.as_ref().filter(|g| g.current(now)).map(|g| (s, g)))
+    {
+        let kind = match g.kind.as_str() {
+            "business" => "企业网络",
+            "datacenter" => "数据中心",
+            "residential" => "家庭宽带",
+            _ => "类型未识别",
+        };
+        let residential = if g.kind == "residential" {
+            "类型匹配，资格另审"
+        } else {
+            "不满足住宅筛选"
+        };
+        let admission = match g.admission.as_str() {
+            _ if live.paused || live.remote_paused => "已暂停",
+            "closed" => "地区试点未开放",
+            "consent_required" => "需单独同意",
+            "unverified" => "地区待核验",
+            "ready" if !live.connected => "连接待确认",
+            "ready" => "可参与受控测试",
+            "paused" => "已暂停",
+            _ => "暂不可用",
+        };
+        children.push(section(
+            "通用地区出口试点",
+            vec![
+                detail_row(
+                    "出口地区",
+                    DetailValue::Text(g.country.as_deref().unwrap_or("地区待核验").into()),
+                ),
+                detail_row("网络类型", DetailValue::Text(kind.into())),
+                detail_row("住宅限定", DetailValue::Text(residential.into())),
+                detail_row(
+                    "设备同意",
+                    DetailValue::Text(
+                        if g.consented {
+                            "已同意"
+                        } else {
+                            "未加入"
+                        }
+                        .into(),
+                    ),
+                ),
+                detail_row("服务状态", DetailValue::Text(admission.into())),
+                detail_row("试点积分", DetailValue::Text("不计积分".into())),
+                secondary_text("仅限指定目标。云主机公网出流可能产生费用，可在手机门户撤回同意。"),
+            ],
+        ));
+    }
     children.push(section(
         "设备与授权",
         vec![
@@ -1939,7 +1993,8 @@ fn status_of(m: &Model) -> (&'static str, Status) {
         None => ("后台服务未启动", Status::Danger),
         Some(s) if !s.running => ("已停止", Status::Danger),
         Some(s) if s.paused => ("已暂停", Status::Warning),
-        Some(s) if s.connected => ("运行中 · 正在贡献", Status::Success),
+        Some(s) if s.connected && s.active_streams > 0 => ("运行中 · 正在转发", Status::Success),
+        Some(s) if s.connected => ("运行中 · 已连接", Status::Success),
         Some(_) => ("运行中 · 正在连接", Status::Accent),
     }
 }

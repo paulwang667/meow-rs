@@ -38,6 +38,48 @@ pub enum ControlCommand {
     Stop,
 }
 
+/// Optional, display-only projection. It cannot authorize a dial or change pause state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeoDisplay {
+    pub version: String,
+    pub country: Option<String>,
+    pub kind: String,
+    pub verified_at: Option<u64>,
+    pub valid_until: u64,
+    pub consented: bool,
+    pub admission: String,
+    pub credit_enabled: bool,
+}
+
+impl GeoDisplay {
+    pub fn current(&self, now: u64) -> bool {
+        self.version == meow_common::geo::POLICY
+            && !self.credit_enabled
+            && (1..=35).contains(&self.valid_until.saturating_sub(now))
+            && matches!(
+                self.kind.as_str(),
+                "residential" | "business" | "datacenter" | "unknown"
+            )
+            && matches!(
+                self.admission.as_str(),
+                "closed" | "paused" | "consent_required" | "unverified" | "blocked" | "ready"
+            )
+            && (self.admission != "ready" || (self.consented && self.country.is_some()))
+            && match (&self.country, self.verified_at) {
+                (Some(cc), Some(at)) => {
+                    cc.len() == 2
+                        && cc.bytes().all(|c| c.is_ascii_uppercase())
+                        && at > 0
+                        && at <= now
+                        && self.valid_until <= at.saturating_add(900)
+                }
+                (None, None) => self.kind == "unknown",
+                _ => false,
+            }
+    }
+}
+
 /// 0600 status snapshot consumed by the GUI. Never contains tokens or keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EdgeStatus {
@@ -49,6 +91,8 @@ pub struct EdgeStatus {
     pub remote_paused: bool,
     pub connected: bool,
     pub egress_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo: Option<GeoDisplay>,
     pub bytes_relayed: u64,
     /// Streams currently admitted on the live gateway connection.
     #[serde(default)]
@@ -171,6 +215,7 @@ pub struct EdgeControl {
     bytes_relayed: AtomicU64,
     connected: AtomicBool,
     egress_ip: Mutex<Option<String>>,
+    geo: Mutex<Option<GeoDisplay>>,
     admission: RwLock<Arc<StreamAdmission>>,
     stop_tx: watch::Sender<bool>,
     stop_rx: watch::Receiver<bool>,
@@ -198,6 +243,7 @@ impl EdgeControl {
             bytes_relayed: AtomicU64::new(0),
             connected: AtomicBool::new(false),
             egress_ip: Mutex::new(None),
+            geo: Mutex::new(None),
             admission: RwLock::new(Arc::new(StreamAdmission::new(
                 crate::transport::DEFAULT_MAX_BIDI_STREAMS,
             ))),
@@ -254,6 +300,8 @@ impl EdgeControl {
         struct Desired {
             edge_id: String,
             paused: bool,
+            #[serde(default)]
+            geo: serde_json::Value,
         }
         let mut client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -305,14 +353,21 @@ impl EdgeControl {
             if let Some(d) = desired.filter(|d| d.edge_id == self.edge_id) {
                 last_ok = Some(tokio::time::Instant::now());
                 self.set_remote_pause(d.paused);
+                // Ignore unsupported metadata independently of the safety command.
+                *self.geo.lock() = serde_json::from_value::<GeoDisplay>(d.geo)
+                    .ok()
+                    .filter(|g| g.current(now_ms() / 1000));
                 // Send a prompt acknowledgement after a change, once cancelled
                 // streams have had a chance to release their permits.
                 if flags.remote != d.paused {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 }
-            } else if last_ok.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
-                self.set_remote_pause(true);
+            } else {
+                *self.geo.lock() = None;
+                if last_ok.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                    self.set_remote_pause(true);
+                }
             }
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
@@ -327,7 +382,11 @@ impl EdgeControl {
     }
 
     pub fn set_egress_ip(&self, ip: Option<String>) {
-        *self.egress_ip.lock() = ip;
+        let mut current = self.egress_ip.lock();
+        if *current != ip {
+            *self.geo.lock() = None;
+        }
+        *current = ip;
     }
 
     /// Point status snapshots at the live stream admission controller so the
@@ -347,6 +406,12 @@ impl EdgeControl {
             remote_paused: self.pause_sources.lock().remote,
             connected: self.connected.load(Ordering::Acquire),
             egress_ip: self.egress_ip.lock().clone(),
+            geo: self
+                .geo
+                .lock()
+                .as_ref()
+                .filter(|g| running && g.current(now_ms() / 1000))
+                .cloned(),
             bytes_relayed: self.bytes_relayed.load(Ordering::Relaxed),
             active_streams: admission.active() as u64,
             max_streams: admission.max() as u64,
@@ -459,8 +524,18 @@ mod tests {
                 async move {
                     assert_eq!(headers["authorization"], "Bearer dev-test");
                     let paused = body["remote_paused"] == false;
-                    tx.send(body).await.unwrap();
-                    Json(json!({"paused":paused,"edge_id":"edge-1"}))
+                    let (ack, observed) = tokio::sync::oneshot::channel();
+                    tx.send((body, ack)).await.unwrap();
+                    let _ = observed.await;
+                    let now = now_ms() / 1000;
+                    let geo = if paused {
+                        json!({"unsupported":true})
+                    } else {
+                        json!({"version":"geo-pilot-v1","country":"SG","kind":"datacenter",
+                            "verified_at":now,"valid_until":now+25,"consented":false,
+                            "admission":"closed","credit_enabled":false})
+                    };
+                    Json(json!({"paused":paused,"edge_id":"edge-1","geo":geo}))
                 }
             }),
         );
@@ -468,12 +543,23 @@ mod tests {
         tokio::select! {
             res = state.sync_portal(&cfg) => panic!("unexpected end: {res:?}"),
             result = tokio::time::timeout(Duration::from_secs(5),async {
-                for paused in [true,false,true] {
-                    let beat = rx.recv().await.unwrap();
+                for (i, paused) in [true,false,true].into_iter().enumerate() {
+                    // Inspect the last acknowledged snapshot before the next reply can replace it.
+                    let (beat, ack) = rx.recv().await.unwrap();
                     assert_eq!(beat["remote_paused"],paused);
+                    if i>0 {
+                        state.write_status(true);
+                        let snap=read_status_from(&state.status_path).unwrap();
+                        assert_eq!(snap.geo.is_some(),!paused);
+                        if let Some(g)=snap.geo {
+                            assert!(!g.current(g.valid_until));
+                            assert_eq!(g.country.as_deref(),Some("SG"));
+                        }
+                    }
                     assert_eq!(beat["bytes_relayed"],128);
                     assert_eq!(beat.as_object().unwrap().len(),6);
                     assert!(!beat.to_string().contains("203.0.113"));
+                    ack.send(()).unwrap();
                 }
             }) => result.expect("no acknowledged hold")
         }

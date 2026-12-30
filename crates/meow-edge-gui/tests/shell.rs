@@ -148,6 +148,7 @@ fn sample_status() -> meow_iroh::EdgeStatus {
         paused: false,
         remote_paused: false,
         connected: true,
+        geo: None,
         egress_ip: Some("203.0.113.7".into()),
         bytes_relayed: 2 * 1024 * 1024,
         active_streams: 3,
@@ -810,7 +811,7 @@ fn join_consent_main_and_opt_out_flow() {
     assert!(has(&h, "86 分"));
     assert!(has(&h, "40 分"));
     assert!(has(&h, "18 分"));
-    assert!(has(&h, "运行中 · 正在贡献"));
+    assert!(has(&h, "运行中 · 正在转发"));
     assert!(has(&h, "退出并撤销授权"));
 
     h.update(Msg::TogglePause);
@@ -931,7 +932,7 @@ fn main_layout_balances_whitespace_and_never_clips_when_scrolled() {
     let h = Harness::new(joined_model(false), theme.clone(), (860, 700));
     let top = h.get(&by::id("top-bar")).rect;
     let footer = h.get(&by::id("footer")).rect;
-    let title = h.get(&by::label("贡献中")).rect;
+    let title = h.get(&by::label("转发中")).rect;
     let details = h.get(&by::role(Semantics::Button).name("查看明细")).rect;
     let top_gap = title.y0 - top.y1;
     let bottom_gap = footer.y0 - details.y1;
@@ -945,7 +946,7 @@ fn main_layout_balances_whitespace_and_never_clips_when_scrolled() {
     // of being pushed behind it by the centring wrapper.
     let h = Harness::new(joined_model(false), theme, (680, 480));
     let top = h.get(&by::id("top-bar")).rect;
-    let title = h.get(&by::label("贡献中")).rect;
+    let title = h.get(&by::label("转发中")).rect;
     assert!(
         title.y0 >= top.y1 + 12.0,
         "title clipped at min size: y0={} top y1={}",
@@ -1426,7 +1427,7 @@ fn service_failure_after_join_can_be_retried() {
     assert_eq!(bridge.service_calls.load(Ordering::SeqCst), 2);
     assert!(h.app().service_error.is_none());
     assert!(!has(&h, "后台服务没有启动成功"));
-    assert!(has(&h, "运行中 · 正在贡献"));
+    assert!(has(&h, "运行中 · 正在转发"));
     assert!(has(&h, "18 分"));
 }
 
@@ -1488,7 +1489,7 @@ fn main_without_service_disables_switch_and_offers_start() {
     h.update(Msg::EnsureService);
     assert!(h.run_effects() > 0);
     assert_eq!(bridge.service_calls.load(Ordering::SeqCst), 1);
-    assert!(has(&h, "运行中 · 正在贡献"));
+    assert!(has(&h, "运行中 · 正在转发"));
     assert!(!has(&h, "后台服务未启动"));
 }
 
@@ -1556,7 +1557,7 @@ fn loading_uses_skeletons_announces_progress_and_reserves_layout() {
     h.update(Msg::WalletFetched(sample_wallet()));
     h.update(Msg::StatusFetched(Some(sample_status())));
     assert!(has(&h, "86 分"));
-    assert!(has(&h, "运行中 · 正在贡献"));
+    assert!(has(&h, "运行中 · 正在转发"));
     assert!(!has(&h, "正在读取积分…"));
     let after = h.get(&by::role(Semantics::Button).name("查看明细")).rect;
     assert!(
@@ -2028,7 +2029,7 @@ fn tray_state_mirrors_service_status_and_window_visibility() {
     // Running and connected: pause is offered and the window can be hidden.
     let h = Harness::new(joined_model(false), design::app_theme(false), (860, 700));
     let state = h.app().tray_state();
-    assert_eq!(state.status, "运行中 · 正在贡献");
+    assert_eq!(state.status, "运行中 · 正在转发");
     assert_eq!(state.toggle_label, "暂停贡献");
     assert!(state.toggle_enabled);
     assert!(state.hide_enabled);
@@ -3057,5 +3058,32 @@ fn scrollbar_lives_on_the_window_frame_while_content_stays_centred() {
             scroll.x1 - body.x1 >= 16.0,
             "{size:?}: frame scrollbar clears the reading column"
         );
+    }
+}
+
+#[test]
+fn regional_preview_keeps_location_separate_from_service_and_credit() {
+    let bridge = Arc::new(FakeBridge::with_joined());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    bridge.status.lock().unwrap().as_mut().unwrap().geo=Some(serde_json::from_value(serde_json::json!({
+        "version":"geo-pilot-v1","country":"SG","kind":"datacenter","verified_at":now,"valid_until":now+25,
+        "credit_enabled":false,"consented":false,"admission":"closed"
+    })).unwrap());
+    let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
+    h.update(Msg::Refresh);
+    assert!(h.run_effects() > 0);
+    h.update(Msg::GoDetails);
+    for label in [
+        "通用地区出口试点",
+        "SG",
+        "数据中心",
+        "地区试点未开放",
+        "不满足住宅筛选",
+        "不计积分",
+    ] {
+        assert!(has(&h, label), "missing {label}");
     }
 }

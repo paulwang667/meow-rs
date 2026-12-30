@@ -281,13 +281,37 @@ impl GeoPilot {
         }
         let paths = p.as_ref().and_then(|p| self.paths(p, now));
         let proof = paths.as_ref().and_then(|s| s.proof(e, now));
+        // This is a short-lived display projection, never an authorization.
+        let admission = if !p.as_ref().is_some_and(|p| self.approval(p, now).is_some()) {
+            "closed"
+        } else if paused {
+            "paused"
+        } else if !consented {
+            "consent_required"
+        } else if proof.is_none() {
+            "unverified"
+        } else if proof.is_some_and(|v| compliant(state.authenticity.as_ref(), v))
+            && provider_active(accounts, e, now * 1000)
+            && state
+                .ledger
+                .account(&provider_account(&e.owner_id))
+                .is_none_or(|(a, _)| a.status == AccountStatus::Active)
+        {
+            "ready"
+        } else {
+            "blocked"
+        };
+        let valid_until = paths.as_ref().zip(proof).map_or(now + 30, |(s, v)| {
+            (now + 30)
+                .min(s.at + 45)
+                .min(v.valid_until)
+                .min(v.verified_at + 900)
+        });
         Some(
             json!({"revision":revision,"consented":consented,"version":POLICY,
             "country":proof.map(|v| &v.country),"kind":proof.map_or("unknown",|v| &v.kind),
-            "verified_at":proof.map(|v|v.verified_at),"credit_enabled":false,
-            "available":consented && !paused && proof.is_some_and(|v|compliant(state.authenticity.as_ref(),v)) &&
-            provider_active(accounts,e,now*1000) && state.ledger.account(&provider_account(&e.owner_id)).is_none_or(|(a,_)|a.status==AccountStatus::Active) &&
-            p.as_ref().is_some_and(|p|self.approval(p,now).is_some())}),
+            "verified_at":proof.map(|v|v.verified_at),"valid_until":valid_until,
+            "admission":admission,"credit_enabled":false,"available":admission=="ready"}),
         )
     }
 }

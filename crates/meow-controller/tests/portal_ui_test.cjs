@@ -141,7 +141,7 @@ test('page loads no external assets and uses no inline event handlers', () => {
 function pilotPortal() {
   const edge = { edge_id: 'edge-x', accepted_ts_ms: 1234, active: true, eligibility: { status: 'ineligible' } };
   const geo = { version: 'geo-pilot-v1', revision: 'initial', consented: false, country: 'SG', kind: 'datacenter',
-    verified_at: 1760000000, available: false, credit_enabled: false };
+    verified_at: Math.floor(Date.now()/1000), available: false, credit_enabled: false };
   const item = { ...edge, geo, online: true, paused: false, status: { connected: true, uptime_secs: 80, active_streams: 0 } };
   const requests = [], root = {}, form = {}, cancel = { focus() { root.cancelFocused = true; } };
   root.querySelector = () => ({
@@ -177,7 +177,8 @@ function pilotPortal() {
 
 test('pilot status separates verified country, network type and residential eligibility', () => {
   const { render, edge, item, ctx, geo } = pilotPortal();
-  assert.match(render(), /住宅资格异常/);
+  assert.match(render(), /不满足住宅筛选/);
+  assert.doesNotMatch(render(), /住宅资格异常/);
   assert.match(render(), /SG.*数据中心/);
   assert.ok(render().includes(ctx.fmtTime(geo.verified_at * 1000)));
   assert.match(render(), /未加入.*不计积分/);
@@ -340,4 +341,24 @@ test('device details show pilot pause and consent independently, even before opt
   assert.match(p.render(), /出口地区.*SG.*网络类型.*数据中心/);
   p.item.pending = true;
   assert.match(p.render(), /暂停状态.*等待设备确认/);
+});
+
+test('regional display keeps a closed pilot distinct from residential matching, consent and credit', () => {
+  const { render, geo, ctx, edge, item } = pilotPortal();
+  Object.assign(geo, { admission:'closed', valid_until:Math.floor(Date.now()/1000)+20 });
+  assert.match(render(), /地区试点未开放/);
+  assert.match(render(), /不满足住宅筛选/);
+  assert.doesNotMatch(ctx.deviceBlock(edge, false), /资格异常/);
+  assert.match(ctx.deviceBlock(edge, false), /SG.*数据中心/);
+  Object.assign(geo, { available:true, consented:true });
+  assert.doesNotMatch(render(), /可参与受控测试/);
+  geo.admission = 'ready';
+  assert.match(render(), /可参与受控测试/);
+  item.status.local_paused = true;
+  assert.doesNotMatch(render(), /可参与受控测试/);
+  item.status.local_paused = false;
+  geo.valid_until = 1;
+  assert.match(render(), /地区待核验/);
+  assert.doesNotMatch(render(), /可参与受控测试|>SG</);
+  assert.match(render(), /撤回同意/);
 });

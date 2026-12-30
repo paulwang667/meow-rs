@@ -42,6 +42,7 @@ pub(super) fn router() -> Router<BillingApiState> {
 }
 
 async fn heartbeat(
+    pilot: Option<Extension<crate::geo::GeoPilot>>,
     State(state): State<BillingApiState>,
     Extension(live): Extension<Live>,
     headers: HeaderMap,
@@ -59,7 +60,7 @@ async fn heartbeat(
         .ok_or(ApiError(StatusCode::FORBIDDEN, "inactive_edge"))?;
     let paused = hold.is_some_and(|h| h.matches(&edge));
     let binding = EdgeHold {
-        owner_id: edge.owner_id,
+        owner_id: edge.owner_id.clone(),
         edge_id: edge.edge_id.clone(),
         accepted_ts_ms: edge.accepted_ts_ms,
     };
@@ -71,7 +72,34 @@ async fn heartbeat(
             status,
         },
     );
-    Ok(Json(json!({"edge_id":edge.edge_id, "paused":paused})))
+    let mut result = json!({"edge_id":edge.edge_id, "paused":paused});
+    // Never let a slow or unreadable eligibility file prevent a pause response.
+    // The device only gets presentation fields, not the owner's consent revision.
+    if let Some(Extension(pilot)) = pilot {
+        let display = tokio::task::spawn_blocking(move || {
+            let view = pilot.view(&edge, paused, &state, &state.accounts.snapshot())?;
+            let mut summary = json!({});
+            for k in [
+                "version",
+                "country",
+                "kind",
+                "verified_at",
+                "valid_until",
+                "admission",
+                "consented",
+                "credit_enabled",
+            ] {
+                summary[k] = view.get(k)?.clone();
+            }
+            Some(summary)
+        });
+        if let Ok(Ok(Some(summary))) =
+            tokio::time::timeout(std::time::Duration::from_millis(150), display).await
+        {
+            result["geo"] = summary;
+        }
+    }
+    Ok(Json(result))
 }
 
 async fn list(
