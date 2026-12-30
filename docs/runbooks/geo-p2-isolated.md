@@ -1,6 +1,6 @@
 # P2 无积分地区调度开发与隔离验收
 
-2026-12-30 · [全网出口策略](../specs/egress-location-policy.md) · [P1 现场基线](geo-shadow-canary.md)
+2026-12-30 · [全网出口策略](../specs/egress-location-policy.md) · [跨地区实机验收计划](geo-cross-region-devices.md) · [P1 现场基线](geo-shadow-canary.md)
 
 **本次只验证隔离环境。** 当前灰度保持原 P1 观察，未安装 P2、未签发灰度租约、未启用通用池调度或积分。P1 窗口结束于 2027-01-06 06:31:58 UTC（北京时间 14:31:58）。到期产出的 REVIEW 仍然需要复核。
 
