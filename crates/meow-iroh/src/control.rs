@@ -499,6 +499,37 @@ mod tests {
         Dir(tempfile::tempdir().unwrap())
     }
 
+    /// Use the production heartbeat and status writer, without a transport,
+    /// relay, local service or real device key.
+    #[tokio::test]
+    #[ignore = "scripts/check-geo-clients.cjs"]
+    async fn regional_clients_heartbeat() {
+        let root = PathBuf::from(std::env::var_os("MEOW_TEST_CLIENTS").unwrap());
+        let input: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("fixture.json")).unwrap()).unwrap();
+        let addr: std::net::SocketAddr = serde_json::from_value(input["addr"].clone()).unwrap();
+        assert!(addr.ip().is_loopback());
+        let cfg: crate::EdgeConfigFile = serde_json::from_value(serde_json::json!({
+            "version":1,"gateway_id":"gateway","key_path":"unused","relay_urls":[],
+            "controller_url":format!("http://{addr}"),"edge_id":"ab".repeat(32),
+            "report_token":"rpt-test","device_token":input["device_token"],"owner_id":"owner-e2e",
+            "subject_id":"subject","agreement_version":"test","terms_version":"test"
+        }))
+        .unwrap();
+        let state = EdgeControl::new(&cfg.edge_id, &cfg.owner_id, Some(root.clone())).unwrap();
+        state.set_connected(true);
+        tokio::select! {
+            res = state.sync_portal(&cfg) => panic!("heartbeat stopped: {res:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(180)) => panic!("lab timeout"),
+            _ = async {
+                while !root.join("done").exists() {
+                    state.write_status(true);
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            } => {}
+        }
+    }
+
     #[tokio::test]
     async fn portal_heartbeat_reports_only_counters_and_observes_holds() {
         use axum::{http::HeaderMap, routing::post, Json, Router};

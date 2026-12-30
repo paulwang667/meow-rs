@@ -563,3 +563,75 @@ async fn browser_review(app: Router, pair_code: &str) {
     server.abort();
     assert!(result.success());
 }
+
+/// Real account routes with a disposable WAL. Only the test launcher knows
+/// this process's temporary directory. No test-only HTTP handlers.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "scripts/check-geo-clients.cjs"]
+async fn regional_clients_controller() {
+    use std::fs;
+    let root = PathBuf::from(std::env::var_os("MEOW_TEST_CLIENTS").unwrap());
+    assert_eq!(
+        std::env::var_os("MEOW_GEO_PILOT_DIR").unwrap(),
+        root.as_os_str()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    let b = cfg.billing.as_mut().unwrap();
+    b.ingest_token = Some(file_secret(write_secret(
+        dir.path(),
+        "ingest",
+        "local-ingest",
+    )));
+    b.consumption.enabled = true;
+    fs::create_dir_all(b.accounts_path().with_file_name("geo-consents")).unwrap();
+    let (state, billing) = build_all(cfg).await;
+    let router = mount(&state, &billing).merge(meow_controller::portal::portal_router());
+    let (dev, access, _) = join_and_pair(&router).await;
+    let (status, view, _) = call(
+        &router,
+        "GET",
+        "/api/v1/account/edge-control",
+        Some(&access),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let edge = &view["edges"][0];
+    assert_eq!(edge["edge_id"], EDGE);
+    let binding = json!({"edge_id":EDGE,"owner_id":"owner-e2e","accepted_ts_ms":edge["accepted_ts_ms"].as_u64().unwrap()});
+    let policy = json!({"geo_dispatch":false,"geo_credit":false,"gateway_id":GATEWAY,
+        "accounts":["fixture"],"devices":[binding],"targets":["127.0.0.1:9099"],"approved_p1_end":0});
+    fs::write(root.join("policy.json"), policy.to_string()).unwrap();
+    let (status, code, _) = call(
+        &router,
+        "POST",
+        "/api/v1/account/pairing-codes",
+        Some(&dev),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let before = billing.ledger.counters().seq;
+    let fixture = json!({"addr":addr,"device_token":dev,"pair":code["pairing_code"]});
+    fs::write(root.join("starting"), fixture.to_string()).unwrap();
+    fs::rename(root.join("starting"), root.join("fixture.json")).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                while !root.join("done").exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(billing.ledger.counters().seq, before);
+}

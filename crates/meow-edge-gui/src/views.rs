@@ -1060,8 +1060,34 @@ fn details_view(m: &Model) -> Element<Msg> {
         } else {
             "不满足住宅筛选"
         };
+        let verified = g
+            .verified_at
+            .and_then(|at| time::OffsetDateTime::from_unix_timestamp(at.try_into().ok()?).ok())
+            .map(|at| {
+                format!(
+                    "{} {:02}:{:02}:{:02} UTC",
+                    at.date(),
+                    at.hour(),
+                    at.minute(),
+                    at.second()
+                )
+            })
+            .unwrap_or_else(|| "—".into());
+        // A hold closes admission immediately. Existing streams can still be
+        // draining until the status writer confirms paused with zero streams.
+        let pending = live.remote_paused && (!live.paused || live.active_streams != 0);
+        let pause = if pending {
+            "等待设备确认"
+        } else if live.remote_paused {
+            "远程已暂停"
+        } else if live.paused {
+            "本机已暂停"
+        } else {
+            "未暂停"
+        };
         let admission = match g.admission.as_str() {
-            _ if live.paused || live.remote_paused => "已暂停",
+            _ if pending => "等待设备确认",
+            _ if live.paused => "已暂停",
             "closed" => "地区试点未开放",
             "consent_required" => "需单独同意",
             "unverified" => "地区待核验",
@@ -1078,7 +1104,9 @@ fn details_view(m: &Model) -> Element<Msg> {
                     DetailValue::Text(g.country.as_deref().unwrap_or("地区待核验").into()),
                 ),
                 detail_row("网络类型", DetailValue::Text(kind.into())),
+                detail_row("核验时间", DetailValue::Text(verified)),
                 detail_row("住宅限定", DetailValue::Text(residential.into())),
+                detail_row("暂停状态", DetailValue::Text(pause.into())),
                 detail_row(
                     "设备同意",
                     DetailValue::Text(

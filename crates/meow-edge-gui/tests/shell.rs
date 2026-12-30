@@ -3087,3 +3087,71 @@ fn regional_preview_keeps_location_separate_from_service_and_credit() {
         assert!(has(&h, label), "missing {label}");
     }
 }
+
+/// Refresh the real detail screen from the isolated heartbeat's status file.
+/// Platform operations (service installation, keychain, proxy) stay stubbed.
+#[test]
+#[ignore = "scripts/check-geo-clients.cjs"]
+fn regional_clients_desktop() {
+    let root = std::path::PathBuf::from(std::env::var_os("MEOW_TEST_CLIENTS").unwrap());
+    assert_eq!(meow_iroh::default_control_dir(), root);
+    let status = meow_iroh::read_status().unwrap();
+    assert_eq!(status.edge_id, "ab".repeat(32));
+    assert_eq!(status.owner_id, "owner-e2e");
+    assert_eq!((status.active_streams, status.bytes_relayed), (0, 0));
+    let bridge = Arc::new(FakeBridge::with_joined());
+    *bridge.config.lock().unwrap() = Some(LocalConfig {
+        edge_id: status.edge_id.clone(),
+        owner_id: status.owner_id.clone(),
+        ..sample_config()
+    });
+    *bridge.status.lock().unwrap() = Some(status);
+    let mut h = Harness::new(
+        Model::with_bridge(bridge),
+        design::app_theme(false),
+        (860, 1200),
+    );
+    h.set_system_fonts(true);
+    h.update(Msg::Refresh);
+    assert!(h.run_effects() > 0);
+    h.update(Msg::GoDetails);
+    let labels: Vec<String> =
+        serde_json::from_str(&std::env::var("MEOW_TEST_LABELS").unwrap()).unwrap();
+    for label in labels {
+        assert!(has(&h, &label), "missing {label}");
+    }
+    assert!(!has(&h, "可参与受控测试"));
+    h.render().save(root.join("desktop.png")).unwrap();
+}
+
+#[test]
+fn regional_details_do_not_claim_a_remote_hold_finished_while_draining() {
+    let bridge = Arc::new(FakeBridge::with_joined());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    {
+        let mut status = bridge.status.lock().unwrap();
+        let live = status.as_mut().unwrap();
+        live.remote_paused = true;
+        live.active_streams = 1;
+        live.geo = Some(
+            serde_json::from_value(serde_json::json!({
+                "version":"geo-pilot-v1","country":"SG","kind":"datacenter",
+                "verified_at":now,"valid_until":now+25,
+                "credit_enabled":false,"consented":true,"admission":"closed"
+            }))
+            .unwrap(),
+        );
+    }
+    let mut h = harness(Arc::clone(&bridge) as Arc<dyn Bridge>);
+    h.update(Msg::Refresh);
+    assert!(h.run_effects() > 0);
+    h.update(Msg::GoDetails);
+    assert!(!has(&h, "已暂停"));
+    assert!(has(&h, "等待设备确认"));
+    assert!(has(&h, "核验时间"));
+    assert!(has(&h, "UTC"));
+    assert!(has(&h, "暂停状态"));
+}

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from statistics import median
 
 import prepare
 
@@ -39,8 +40,40 @@ def reference(value):
     return bool(re.fullmatch(r"[a-zA-Z0-9_-]{1,96}", value))
 
 
-def review(root, matrix=False):
+def inspect_roles(rows):
+    # Only expose fixed role names and problems. Host and network references
+    # must stay inside the private batch, including on malformed input.
+    issues = {role: [] for role, _ in prepare.ROLES}
+    for field in ("host_ref", "network_ref"):
+        seen = {}
+        for r, (role, _) in zip(rows, prepare.ROLES, strict=True):
+            value = r[field].lower()
+            if not reference(value):
+                issues[role].append(field)
+            elif value in seen:
+                reason = "shared_"+field
+                issues[role].append(reason)
+                if reason not in issues[seen[value]]:
+                    issues[seen[value]].append(reason)
+            else:
+                seen[value] = role
+    for r, (role, cc) in zip(rows, prepare.ROLES, strict=True):
+        if r["role"] != role or r["country"] != cc:
+            issues[role].append("identity")
+        if r["observed_country"] != cc:
+            issues[role].append("observed_country")
+        if not reference(r["review_ref"]):
+            issues[role].append("review_ref")
+        if not re.fullmatch(r"[+-]?[0-9]{1,4}", r["clock_offset_ms"]) or abs(int(r["clock_offset_ms"])) > 1000:
+            issues[role].append("clock_offset_ms")
+    return issues
+
+
+def review(root, matrix=False, *, roles_only=False):
+    if roles_only and matrix:
+        raise ValueError("choose one stage")
     errors = set()
+    durations = {group: [] for group, *_ in prepare.GROUPS}
     complete = 0
     section = "directory"
     try:
@@ -48,17 +81,17 @@ def review(root, matrix=False):
         if not stat.S_ISDIR(meta.st_mode) or meta.st_mode & 0o077 or meta.st_uid != os.geteuid():
             raise ValueError
         section = "roles"
-        hosts, networks = set(), set()
         roles = read(root/"roles.csv")
-        for r, (role, cc) in zip(roles, prepare.ROLES, strict=True):
-            host, network = r["host_ref"].lower(), r["network_ref"].lower()
-            if not (r["batch"] == root.name and role == r["role"] and cc == r["country"]
-                    and cc == r["observed_country"] and reference(host) and reference(network)
-                    and host not in hosts and network not in networks and reference(r["review_ref"])
-                    and r["clock_offset_ms"] and abs(int(r["clock_offset_ms"])) <= 1000):
+        role_issues = inspect_roles(roles)
+        for r, (role, _) in zip(roles, prepare.ROLES, strict=True):
+            if r["batch"] != root.name:
+                role_issues[role].append("batch")
+            if role_issues[role]:
                 errors.add("role_"+role)
-            hosts.add(host)
-            networks.add(network)
+        if roles_only:
+            return dict(state="HOLD" if errors else "REVIEW", stage="roles",
+                        complete=len(roles)-len(errors), roles=role_issues,
+                        issues=sorted(errors), dispatch=False, credit=False)
 
         section = "checklist"
         for r, expected in zip(read(root/"checklist.csv"), read(prepare.CHECKLIST), strict=True):
@@ -131,19 +164,36 @@ def review(root, matrix=False):
                     events.add(event)
                 if valid:
                     complete += 1
+                    if not pre:
+                        durations[group].append(int(r["duration_ms"]))
                 else:
                     errors.add(section+"_evidence")
     except (OSError, KeyError, ValueError, csv.Error):
         errors.add(section+"_invalid")
-    return dict(state="HOLD" if errors else "REVIEW", stage="matrix" if matrix else "paths",
-                complete=complete, issues=sorted(errors), dispatch=False, credit=False)
+    stage = "roles" if roles_only else "matrix" if matrix else "paths"
+    result = dict(state="HOLD" if errors else "REVIEW", stage=stage,
+                  complete=complete, issues=sorted(errors), dispatch=False, credit=False)
+    if matrix:
+        if section != "matrix":
+            result["complete"] = 0
+        result["groups"] = {}
+        for group, values in durations.items():
+            values.sort()
+            n = len(values)
+            result["groups"][group] = dict(
+                verified=n, expected=250, verified_pct=n*100/250,
+                median_ms=median(values) if n else None,
+                p95_ms=values[(95*n+99)//100-1] if n else None)
+    return result
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("batch", type=Path)
-    parser.add_argument("--matrix", action="store_true")
+    stage = parser.add_mutually_exclusive_group()
+    stage.add_argument("--matrix", action="store_true")
+    stage.add_argument("--roles", action="store_true")
     args = parser.parse_args()
-    result = review(args.batch, args.matrix)
+    result = review(args.batch, args.matrix, roles_only=args.roles)
     print(json.dumps(result))
     raise SystemExit(0 if result["state"] == "REVIEW" else 2)

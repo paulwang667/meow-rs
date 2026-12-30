@@ -104,3 +104,37 @@ class BatchTests(unittest.TestCase):
                 self.assertEqual(check_batch.review(self.root, True)["state"], "HOLD")
                 data[index][key] = old
                 save(self.root, path, data)
+
+    def test_roles_can_be_reviewed_before_any_samples(self):
+        self.fill()
+        for name in ("paths.csv", "matrix.csv", "checklist.csv"):
+            (self.root/name).unlink()
+        result = check_batch.review(self.root, roles_only=True)
+        self.assertEqual((result["state"], result["complete"]), ("REVIEW", 4))
+        self.assertFalse(result["dispatch"] or result["credit"])
+        data = rows(self.root, "roles.csv")
+        data[1].update(network_ref="NET-0", observed_country="SG")
+        data[2].update(clock_offset_ms="NaN")
+        save(self.root, "roles.csv", data)
+        result = check_batch.review(self.root, roles_only=True)
+        self.assertEqual((result["state"], result["complete"]), ("HOLD", 1))
+        self.assertEqual(result["roles"]["SG-A"], ["shared_network_ref"])
+        self.assertIn("observed_country", result["roles"]["JP-B"])
+        self.assertEqual(result["roles"]["SG-O"], ["clock_offset_ms"])
+        self.assertNotIn("NET-0", str(result))
+
+    def test_summary_keeps_missing_and_wrong_region_out_of_latency(self):
+        result = check_batch.review(self.root, True)
+        self.assertIsNone(result["groups"]["A"]["p95_ms"])
+        self.fill()
+        data = rows(self.root, "matrix.csv")
+        for i, r in enumerate(data[::4]):
+            r["duration_ms"] = str(i+1)
+        data[1]["actual_country"] = "SG"
+        save(self.root, "matrix.csv", data)
+        result = check_batch.review(self.root, True)
+        self.assertEqual((result["state"], result["complete"]), ("HOLD", 999))
+        self.assertEqual(result["groups"]["A"], dict(verified=250, expected=250,
+                         verified_pct=100, median_ms=125.5, p95_ms=238))
+        self.assertEqual(result["groups"]["B"]["verified_pct"], 99.6)
+        self.assertEqual(result["groups"]["C"]["verified"], 250)
