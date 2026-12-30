@@ -538,6 +538,10 @@ pub fn complete_join(
         return Err(InviteError::Conflict("endpoint_id does not match invite"));
     }
     if let Some(existing) = ownership.get(&req.endpoint_id) {
+        // A spent invite may retry an active enrollment, never undo opt-out.
+        if !existing.active && already_joined {
+            return Err(InviteError::Revoked);
+        }
         if existing.owner_id != invite.owner_id {
             return Err(InviteError::Conflict(
                 "edge already owned by another account",

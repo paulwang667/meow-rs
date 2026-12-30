@@ -146,6 +146,7 @@ fn sample_status() -> meow_iroh::EdgeStatus {
         owner_id: "owner-a".into(),
         running: true,
         paused: false,
+        remote_paused: false,
         connected: true,
         egress_ip: Some("203.0.113.7".into()),
         bytes_relayed: 2 * 1024 * 1024,

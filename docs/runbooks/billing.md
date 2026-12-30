@@ -140,18 +140,18 @@ spool 文件为追加日志（JSONL，目录 0700、文件 0600）：每条 fina
 
 ### 贡献者门户（`/portal`）
 
-> **状态（2026-12-24 阶段 B 解冻）：已重启并收窄。** 首版因与桌面 GUI 数据重叠、且 `wlt-` 令牌只存在本机 `~/.meow/edge.json` 无法跨机查账而冻结；阶段 A 账号体系落地后，门户改为**配对码接入**，并移除重复的概览指标卡与「撤销 edge 授权」入口，只保留 GUI 看不到的互补能力（积分流水明细、合规资格与原因、同 owner 多设备列表）与账号/申诉自助。统一账号体系方案见 `docs/specs/account-system-design.md`。
+> **历史（2026-12-24 阶段 B 解冻，现已由文末移动管理版扩展）。** 首版因与桌面 GUI 数据重叠、且 `wlt-` 令牌只存在本机 `~/.meow/edge.json` 无法跨机查账而冻结；阶段 A 账号体系落地后，门户改为**配对码接入**，并移除重复的概览指标卡与「撤销 edge 授权」入口，只保留 GUI 看不到的互补能力（积分流水明细、合规资格与原因、同 owner 多设备列表）与账号/申诉自助。统一账号体系方案见 `docs/specs/account-system-design.md`。
 
 `meow-controller` 内置单文件静态页（`crates/meow-controller/static/portal.html`，`src/portal.rs` 打包并在 `/portal`、`/portal/` 提供），面向边缘贡献者本人；外壳不携带数据、不鉴权。用户粘贴已授权设备生成的一次性 `pair-` 配对码（或兼容遗留 `dev-` / `wlt-` 设备凭证，先自动换发配对码再配对）进入门户；`acc-` 访问令牌仅存 `sessionStorage`，经 `Authorization: Bearer` 调用用户作用域接口，`rfr-` 刷新令牌仅存 `HttpOnly; Secure; SameSite=Strict` Cookie，不接受运营 RBAC 令牌，也不展示运营数据：
 
 - **wallet 作用域接口**（挂在无 RBAC 中间件的 `billing_join_router`，按前缀接受 `wlt-` / `dev-` / `acc-`；`wlt-` 对应邀请被撤销即 401，`dev-` 的 `revoke` 仅能撤销本设备 `edge_id`，运营 RBAC 令牌仍 401）：
-  - 既有 `GET /api/v1/billing/wallet/summary`、`POST /api/v1/billing/wallet/revoke`（门户不再调用 `revoke`，撤销授权留在桌面 GUI）；
+  - 既有 `GET /api/v1/billing/wallet/summary`、`POST /api/v1/billing/wallet/revoke`（移动门户在「我的设备」二次确认后可撤销本人设备）；
   - 只读 `GET /api/v1/billing/wallet/edges`：只列令牌 owner 名下的边缘（`active`、协议版本、接入/撤销时间）与脱敏后的合规资格（状态、原因、网络类型、ASN、`/24` 或 `/64` 网段）；不返回 `accepted_by`、`revoked_by`、`revoke_reason`、人工覆盖等运营字段；
   - 只读 `GET /api/v1/billing/wallet/entries?limit=`（默认 50、上限 200）：按时间倒序返回 `provider:<owner>` 账户的流水视图（`seq/ts_ms/kind/amount/state/edge_id/billable_bytes/reason/mature_ts_ms`），不含 `trace_id`、`credential_hash`、`rate_id`。
 - **账号作用域接口**（`/api/v1/account/*`，见阶段 A 小节）：门户使用 `pair`、`pairing-codes`、`refresh`、`logout`、`terms`、`announcements`、`connection`、`usage`、`statements`、`statements/dispute`、`notifications`、`notifications/read-all`、`notifications/preferences`、`notifications/{id}/read`、`invites`、`me`、`contacts`、`devices`、`sessions`、`appeals`、`wallet`、`transfers`、`credentials`、`claim`、`close`；`refresh` 与 `logout` 校验 `Origin` 同源，条款升级时 `me.must_accept_terms` 触发全页重确认横幅，写操作被 403 `terms_required` 拦截。
-- **页面分区（9 个，无概览指标卡）**：跨机配对（含自助邀请额度与一次性 `inv-` 邀请码）、积分流水、合规资格、我的设备、账号与安全（含统一钱包、消费凭证签发/轮换/吊销、登录会话列表与单点吊销）、连接配置（入口/端口、Clash 模板、一次性代理密码弹窗与按日用量）、站内通知（收件箱、订阅偏好、版本化公告）、结算对账（UTC 日贡献/消费/划转/手续费/调整与争议窗口申诉）、申诉与帮助。
+- **页面分区（10 个）**：概览（积分、用量与设备控制）、跨机配对（含自助邀请额度与一次性 `inv-` 邀请码）、积分流水、合规资格、我的设备、账号与安全（含统一钱包、消费凭证签发/轮换/吊销、登录会话列表与单点吊销）、连接配置（入口/端口、Clash 模板、一次性代理密码弹窗与按日用量）、站内通知（收件箱、订阅偏好、版本化公告）、结算对账（UTC 日贡献/消费/划转/手续费/调整与争议窗口申诉）、申诉与帮助。
 - **交互**：不出现验证码/密码输入框；401 清空会话回配对页；无会话时用公开 `GET /api/v1/account/terms` 探测，404 表示计费与账号模块未启用并在登录页提示；访问令牌临近过期前主动刷新，自动刷新每 15 秒一次；tab 支持方向键导航，弹窗具焦点陷阱；签发/轮换代理密码仅在一次性弹窗展示，关闭即销毁明文。
-- **测试**：`crates/meow-controller/tests/portal_ui_test.cjs`（17 项：脚本语法、九分区、无密码/OTP 输入、令牌只走 Bearer + `sessionStorage`、配对/刷新/条款流程、P0-3/P1 新分区与接口、无外链/内联事件、键盘无障碍）；`portal::tests::portal_shell_is_served_unauthenticated`；`meow-billing` 的 `wallet_edges_and_entries_are_owner_scoped_and_redacted`、`account_api.rs` 的 `refresh_rejects_cross_origin_cookie_requests` 与 `same_origin_accepts_same_host_and_rejects_cross_origin`。
+- **测试**：`crates/meow-controller/tests/portal_ui_test.cjs`（10 项：脚本语法、十分区、无密码/OTP 输入、令牌只走 Bearer + `sessionStorage`、配对/刷新/条款流程、P0-3/P1 新分区与接口、无外链/内联事件、键盘无障碍）；`portal::tests::portal_shell_is_served_unauthenticated`；`meow-billing` 的 `wallet_edges_and_entries_are_owner_scoped_and_redacted`、`account_api.rs` 的 `refresh_rejects_cross_origin_cookie_requests` 与 `same_origin_accepts_same_host_and_rejects_cross_origin`。
 
 ### 统一账号体系后端（阶段 A–D 已实施，含登录会话列表与单点吊销）
 
@@ -178,6 +178,12 @@ spool 文件为追加日志（JSONL，目录 0700、文件 0600）：每条 fina
 - **P1 条款/积分规则发布流程**：`GET/POST /api/v1/billing/announcements`（viewer 读 / admin 发布）支持 `terms`、`points_rules`、`announcement` 三类版本与 `notice_period_ms` 过渡期（上限 30 天），仅 `terms` 可设 `requires_reaccept`；`POST /api/v1/billing/announcements/{version}/activate` 供 admin 提前激活。生效判定为 `effective_ts_ms <= now`，过渡期内旧条款仍有效，提前激活与生效均推送站内通知。
 - **P1 自助邀请 / 社交分享**：`GET/POST /api/v1/account/invites` 按 `billing.experience.{self_invite_daily_limit=3,self_invite_total_limit=20,self_invite_min_account_age_ms=86400000,self_invite_gateway_id}` 限额签发一次性 `inv-` 邀请码；当前不返积分、不设多级分销，未配置 `self_invite_gateway_id` 时返回 `invite_bootstrap_unavailable`。自助邀请为受邀人生成独立随机 `owner-self-*` / `subj-self-*` 自然人身份，`Invite.account_id` 仅存邀请人账号用于归因；入网时 `AccountState.invite_attributions` 记录「邀请人 → 受邀人 + 邀请码哈希」（不含明文，单级、可撤销），为下一阶段邀请积分奖励预留。设备派生 `acc-` 会话经 `invites:read` / `invites:write` 最小作用域授权后可调用（`POST` 仍受 `terms_required` 约束）。桌面 GUI「贡献明细 → 邀请好友」已接通额度展示、一键生成、复制邀请口令、复制邀请链接 `https://www.ai4opc.com.cn/join/<code>` 与本地离线二维码海报（`poster.rs` + `qrcode`，保存到 `~/Pictures/MewEdge-invite.png`，不上传第三方）。官网 `/join/<inv-*>` 由 nginx `sub_filter` 注入动态 `og:url` / `og:description`，`og:image` 自托管且不含邀请码；微信内置浏览器提示「在浏览器打开」。条款允许社交渠道分享，但禁止批量发放、公开挂网自取、转售或商业推广。
 - 控制器配置：`billing.account.max_consumer_credentials`（默认 10）、`billing.consumption.{enabled,max_per_tx,max_per_day,fee_bps,portal_endpoint,portal_port}`、`billing.experience.*`；启动校验 `max_per_tx > 0`、`max_per_day >= max_per_tx`、`0 <= fee_bps < 10000`、`max_consumer_credentials > 0`、争议窗口 `1..=90`、自助邀请每日 `1..=100` 且累计 `>=` 每日、`<= 1000`。`consumption.enabled: false` 停止新划转、清空并停止推送消费授权快照，不影响贡献侧、账号查询与凭证吊销。
+
+### 移动管理门户与设备暂停（新版联调）
+
+配对会话通过 `/portal` 概览查看设备和积分。更新顺序为控制器 → 网关 → 桌面服务与 GUI。带设备凭证的新版边缘服务需要 `/api/v1/account/edge-heartbeat`，控制面不可达时将暂停贡献。远程暂停命令成功写入后需等待设备心跳确认，紧急停流使用本机暂停。撤销授权会使关联的设备凭证、派生会话和该设备尚未兑换的配对码失效，已独立配对的浏览器仍需单独退出。
+
+详见[设备扩展设计](../specs/edge-device-expansion.md)、[分批实施与回滚](../specs/edge-device-expansion-plan.md)和[独立算力试点分析](../specs/edge-compute-outlook.md)。算力功能未开启。
 
 ### 阶段 2 GUI 与本地控制（fenestra）
 

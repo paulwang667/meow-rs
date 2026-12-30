@@ -415,6 +415,25 @@ pub struct AccountState {
     /// Single-level invite attribution for social shares (first invite wins).
     #[serde(default)]
     pub invite_attributions: Vec<InviteAttribution>,
+    /// Remote holds are bound to one ownership agreement. Runtime telemetry
+    /// is deliberately excluded from the durable account snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_holds: Vec<EdgeHold>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeHold {
+    pub owner_id: String,
+    pub edge_id: String,
+    pub accepted_ts_ms: u64,
+}
+
+impl EdgeHold {
+    pub fn matches(&self, edge: &crate::api::EdgeOwnershipView) -> bool {
+        self.edge_id == edge.edge_id
+            && self.owner_id == edge.owner_id
+            && self.accepted_ts_ms == edge.accepted_ts_ms
+    }
 }
 
 fn default_state_version() -> u32 {
@@ -551,6 +570,16 @@ impl AccountState {
         {
             session.revoked_ts_ms = Some(ts_ms);
         }
+    }
+
+    pub fn device_control(&self, token_hash: &str) -> Option<(DeviceScope, Option<EdgeHold>)> {
+        let scope = self.resolve_device(token_hash)?;
+        let id = scope.edge_id.as_deref()?;
+        let hold = self
+            .edge_holds
+            .iter()
+            .find(|h| h.edge_id == id && h.owner_id == scope.owner_id);
+        Some((scope, hold.cloned()))
     }
 
     pub fn resolve_device(&self, token_hash: &str) -> Option<DeviceScope> {
@@ -717,6 +746,11 @@ impl AccountState {
 /// updates. No transient OTP state exists.
 pub trait AccountStore: Send + Sync {
     fn snapshot(&self) -> AccountState;
+    /// Heartbeats read only the credential and current hold. Durable stores
+    /// can serve both under a read lock without cloning the account history.
+    fn device_control(&self, token_hash: &str) -> Option<(DeviceScope, Option<EdgeHold>)> {
+        self.snapshot().device_control(token_hash)
+    }
     fn update(
         &self,
         f: &mut dyn FnMut(&mut AccountState) -> Result<(), String>,

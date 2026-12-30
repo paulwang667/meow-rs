@@ -29,7 +29,7 @@ pub const CONTROL_POLL_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlCommand {
-    /// Refuse new tunneled streams while staying connected to the gateway.
+    /// Cancel existing streams and refuse new streams while staying connected to the gateway.
     Pause,
     /// Resume accepting streams.
     Resume,
@@ -45,6 +45,8 @@ pub struct EdgeStatus {
     pub owner_id: String,
     pub running: bool,
     pub paused: bool,
+    #[serde(default)]
+    pub remote_paused: bool,
     pub connected: bool,
     pub egress_ip: Option<String>,
     pub bytes_relayed: u64,
@@ -153,12 +155,19 @@ fn send_command_to(path: &Path, command: ControlCommand) -> Result<u64, String> 
     Ok(n)
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct PauseSources {
+    local: bool,
+    remote: bool,
+}
+
 /// Runtime state shared between the edge data path and the control thread.
 #[derive(Debug)]
 pub struct EdgeControl {
     edge_id: String,
     owner_id: String,
-    paused: AtomicBool,
+    pause_sources: Mutex<PauseSources>,
+    paused: watch::Sender<bool>,
     bytes_relayed: AtomicU64,
     connected: AtomicBool,
     egress_ip: Mutex<Option<String>>,
@@ -184,7 +193,8 @@ impl EdgeControl {
         let state = Arc::new(Self {
             edge_id: edge_id.into(),
             owner_id: owner_id.into(),
-            paused: AtomicBool::new(false),
+            pause_sources: Mutex::default(),
+            paused: watch::channel(false).0,
             bytes_relayed: AtomicU64::new(0),
             connected: AtomicBool::new(false),
             egress_ip: Mutex::new(None),
@@ -201,8 +211,27 @@ impl EdgeControl {
         Ok(state)
     }
 
+    fn sync_pause(&self, sources: PauseSources) {
+        self.paused.send_if_modified(|paused| {
+            let next = sources.local || sources.remote || self.is_stopped();
+            let changed = *paused != next;
+            *paused = next;
+            changed
+        });
+    }
+
+    fn set_remote_pause(&self, paused: bool) {
+        let mut sources = self.pause_sources.lock();
+        sources.remote = paused;
+        self.sync_pause(*sources);
+    }
+
     pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Acquire)
+        *self.paused.borrow()
+    }
+
+    pub(crate) fn pause_receiver(&self) -> watch::Receiver<bool> {
+        self.paused.subscribe()
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -215,6 +244,78 @@ impl EdgeControl {
 
     pub fn stop(&self) {
         let _ = self.stop_tx.send(true);
+        self.paused.send_replace(true);
+    }
+
+    /// Only aggregate counters leave the device. A remote pause is independent
+    /// of a local pause, including while the gateway is reconnecting.
+    pub(crate) async fn sync_portal(&self, file: &crate::EdgeConfigFile) -> Result<(), String> {
+        #[derive(Deserialize)]
+        struct Desired {
+            edge_id: String,
+            paused: bool,
+        }
+        let mut client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5));
+        if let Some(pem) = &file.ca_cert_pem {
+            client = client.add_root_certificate(
+                reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|_| "invalid portal CA")?,
+            );
+        }
+        let client = client.build().map_err(|_| "cannot build portal client")?;
+        let url = reqwest::Url::parse(&format!(
+            "{}/api/v1/account/edge-heartbeat",
+            file.controller_url.trim_end_matches('/')
+        ))
+        .map_err(|_| "invalid portal URL")?;
+        if url.scheme() != "https"
+            && !(url.scheme() == "http"
+                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+        {
+            return Err("device heartbeat requires HTTPS".into());
+        }
+        let started = tokio::time::Instant::now();
+        let mut last_ok = None;
+        // A fresh process must learn any outstanding hold before forwarding.
+        self.set_remote_pause(true);
+        loop {
+            let flags = *self.pause_sources.lock();
+            let body = serde_json::json!({
+                "local_paused":flags.local, "remote_paused":flags.remote,
+                "uptime_secs":started.elapsed().as_secs(),
+                "active_streams":self.admission.read().active(),
+                "connected":self.connected.load(Ordering::Acquire),
+                "bytes_relayed":self.bytes_relayed.load(Ordering::Relaxed),
+            });
+            let response = client
+                .post(url.clone())
+                .bearer_auth(&file.device_token)
+                .json(&body)
+                .send()
+                .await;
+            let desired = match response {
+                Ok(r) if r.status().is_success() => r.json::<Desired>().await.ok(),
+                Ok(r) if matches!(r.status().as_u16(), 401 | 403) => {
+                    self.set_remote_pause(true);
+                    None
+                }
+                _ => None,
+            };
+            if let Some(d) = desired.filter(|d| d.edge_id == self.edge_id) {
+                last_ok = Some(tokio::time::Instant::now());
+                self.set_remote_pause(d.paused);
+                // Send a prompt acknowledgement after a change, once cancelled
+                // streams have had a chance to release their permits.
+                if flags.remote != d.paused {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            } else if last_ok.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                self.set_remote_pause(true);
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
     }
 
     pub fn add_bytes(&self, n: u64) {
@@ -242,7 +343,8 @@ impl EdgeControl {
             edge_id: self.edge_id.clone(),
             owner_id: self.owner_id.clone(),
             running,
-            paused: self.is_paused(),
+            paused: self.is_paused() && admission.active() == 0,
+            remote_paused: self.pause_sources.lock().remote,
             connected: self.connected.load(Ordering::Acquire),
             egress_ip: self.egress_ip.lock().clone(),
             bytes_relayed: self.bytes_relayed.load(Ordering::Relaxed),
@@ -274,8 +376,11 @@ impl EdgeControl {
     /// Apply a command received from the control panel.
     pub fn apply(&self, cmd: ControlCommand) {
         match cmd {
-            ControlCommand::Pause => self.paused.store(true, Ordering::Release),
-            ControlCommand::Resume => self.paused.store(false, Ordering::Release),
+            ControlCommand::Pause | ControlCommand::Resume => {
+                let mut sources = self.pause_sources.lock();
+                sources.local = cmd == ControlCommand::Pause;
+                self.sync_pause(*sources);
+            }
             ControlCommand::Stop => self.stop(),
         }
     }
@@ -327,6 +432,67 @@ mod tests {
 
     fn dir() -> Dir {
         Dir(tempfile::tempdir().unwrap())
+    }
+
+    #[tokio::test]
+    async fn portal_heartbeat_reports_only_counters_and_observes_holds() {
+        use axum::{http::HeaderMap, routing::post, Json, Router};
+        use serde_json::{json, Value};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let d = dir();
+        let state = EdgeControl::new("edge-1", "owner-1", Some(d.0.path().into())).unwrap();
+        state.set_egress_ip(Some("203.0.113.7".into()));
+        state.add_bytes(128);
+        let cfg: crate::EdgeConfigFile = serde_json::from_value(json!({
+            "version":1,"gateway_id":"gateway","key_path":"unused","relay_urls":[],
+            "controller_url":format!("http://{addr}"),"edge_id":"edge-1",
+            "report_token":"rpt-test","device_token":"dev-test","owner_id":"owner-1",
+            "subject_id":"subject","agreement_version":"test","terms_version":"test"
+        }))
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let app = Router::new().route(
+            "/api/v1/account/edge-heartbeat",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let tx = tx.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer dev-test");
+                    let paused = body["remote_paused"] == false;
+                    tx.send(body).await.unwrap();
+                    Json(json!({"paused":paused,"edge_id":"edge-1"}))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::select! {
+            res = state.sync_portal(&cfg) => panic!("unexpected end: {res:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5),async {
+                for paused in [true,false,true] {
+                    let beat = rx.recv().await.unwrap();
+                    assert_eq!(beat["remote_paused"],paused);
+                    assert_eq!(beat["bytes_relayed"],128);
+                    assert_eq!(beat.as_object().unwrap().len(),6);
+                    assert!(!beat.to_string().contains("203.0.113"));
+                }
+            }) => result.expect("no acknowledged hold")
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn independent_pause_sources() {
+        let d = dir();
+        let state = EdgeControl::new("edge-1", "owner-1", Some(d.0.path().into())).unwrap();
+        state.apply(ControlCommand::Pause);
+        state.set_remote_pause(true);
+        state.set_remote_pause(false);
+        assert!(state.is_paused());
+        state.set_remote_pause(true);
+        state.apply(ControlCommand::Resume);
+        assert!(state.is_paused());
+        state.set_remote_pause(false);
+        assert!(!state.is_paused());
     }
 
     #[test]

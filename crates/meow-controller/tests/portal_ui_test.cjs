@@ -11,9 +11,9 @@ test('inline script parses', () => {
   assert.doesNotThrow(() => new vm.Script(script));
 });
 
-test('shell ships six complementary panels and a pairing gate without OTP or password inputs', () => {
+test('shell ships the mobile overview and nine panels and a pairing gate without OTP or password inputs', () => {
   assert.match(html, /<title>MewEdge · 贡献者门户<\/title>/);
-  for (const tab of ['pair', 'ledger', 'eligibility', 'devices', 'account', 'appeals']) {
+  for (const tab of ['home', 'pair', 'ledger', 'eligibility', 'devices', 'account', 'connect', 'notifications', 'statements', 'appeals']) {
     assert.match(html, new RegExp(`data-tab="${tab}"`), `missing tab ${tab}`);
     assert.match(html, new RegExp(`id="panel-${tab}"`), `missing panel ${tab}`);
     assert.match(html, new RegExp(`aria-controls="panel-${tab}"`), `missing aria-controls for ${tab}`);
@@ -68,9 +68,11 @@ test('calls only user-scoped account and wallet endpoints with encoded segments'
   ]) {
     assert.ok(script.includes(call), `missing ${call}`);
   }
-  // No edge revocation entry and no operator-only surfaces in the portal.
-  assert.doesNotMatch(script, /walletPath\("revoke"\)/);
-  assert.doesNotMatch(html, /撤销授权/);
+  // Owner-only edge controls require explicit confirmation for destructive changes.
+  assert.match(script, /controls: accountPath\("edge-control"\)/);
+  assert.ok(script.includes('revoke ? walletPath("revoke") : accountPath("edge-control")'));
+  assert.ok(script.includes('okLabel: revoke ? "确认撤销" : "确认恢复"'));
+  assert.ok(script.includes('if (!ok || session !== state.session) return;'));
   for (const forbidden of ['billing/invites', 'billing/accounts', 'billing/edges', 'billing/risk', 'billing/compliance', 'billing/reports', 'billing/rates']) {
     assert.ok(!script.includes(forbidden), `portal references operator API ${forbidden}`);
   }

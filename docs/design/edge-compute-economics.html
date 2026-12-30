@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MewEdge · 算力成本试算</title>
+<style>
+*{box-sizing:border-box}body{background:#f3f6f4;color:#142f26;font:15px/1.65 system-ui,sans-serif;margin:0}
+main{max-width:1050px;margin:auto;padding:36px 20px}header,.line{display:flex;align-items:center;justify-content:space-between;gap:16px}
+h1,h2,p{margin:0 0 12px}h1{font-size:clamp(25px,4vw,38px);letter-spacing:-.03em}h2{font-size:18px}p,small{color:#51675f}button,input{border:1px solid #c8d6cf;border-radius:9px;font:inherit;color:inherit;background:#fcfefd;padding:8px 12px}
+button{cursor:pointer;white-space:nowrap}button:hover{background:#d7f1e0}input{width:100%;font-variant-numeric:tabular-nums}input:invalid{border-color:#bf5832}
+section,form{background:#fefefe;padding:24px;border-radius:18px;border:1px solid #dce6df}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:20px}label{font-size:14px;display:grid;align-content:end;gap:5px}#inputs{gap:12px 15px}
+aside{align-self:start;position:sticky;top:18px}.hero{background:#104d3a;color:#f2fff9;border-radius:18px;padding:24px;margin-bottom:16px}
+strong{display:block;font:600 42px/1.3 system-ui;font-variant-numeric:tabular-nums;margin:6px 0;overflow-wrap:anywhere}.bar{background:#edf1ef;height:10px;border-radius:6px;margin:5px 0 15px;overflow:hidden}
+.bar i{display:block;height:100%;background:#19845a}.bar:nth-of-type(4) i{background:#7693b2}b{font-variant-numeric:tabular-nums}
+footer{margin:22px 0}#result{font-size:16px}a{color:#106746}#message{color:#a03218}
+@media(max-width:760px){.grid{grid-template-columns:1fr}#inputs{grid-template-columns:1fr 1fr}aside{position:static;grid-row:1}section,form{padding:16px}main{padding:20px 12px}label{min-width:0}input{font-size:16px;min-width:0}}
+</style>
+<main>
+<header><b>MewEdge　/　可行性分析</b><button form="model" type="reset">恢复示例</button></header>
+<h1>交付一千个合格结果，要花多少钱？</h1>
+<p>以固定长度的文本向量为例。默认采用成本示例的 95% 综合合格率。复现产能示例时，将它改为 85.5%（按时率 90% × 质量通过率 95%）。参数仅在当前页面计算。金额单位为人民币。</p>
+<div class="grid">
+<form id="model"><h2>设备、任务与成本</h2><div id="inputs" class="grid"></div><p id="message" role="alert"></p></form>
+<aside aria-live="polite">
+<div class="hero">边缘成本 · 元 / 千个<strong id="price"></strong><div id="result"></div></div>
+<section><h2>成本对照</h2><div id="bars"></div>
+<div class="line">每日有效产量 <b id="volume"></b></div>
+<div class="line">每月净节约 <b id="saving"></b></div>
+<div class="line">达标所需原始吞吐 <b id="threshold"></b></div>
+<div class="line">允许的平均副本上限 <b id="copies"></b></div>
+<small>按每月 30 天折算。副本上限小于 1 时，即使不做额外复算也无法达标。</small>
+</section></aside>
+</div>
+<footer><p>有效产量按满足运行条件的设备小时计算，任务填充率包含需求不足造成的闲置，综合合格率包含逾期和错误。同等开销假设下，平均 1.1 份表示约 10% 的任务额外执行一次。复核若使用更贵的中心资源，应改为等价成本。固定投入按月摊销。</p>
+<p>按整机增量功耗计电费。用户净激励不含另计的电费和损耗补偿，转发流量积分不进入算力收益。<a href="../specs/edge-compute-outlook.md">阅读假设与试点方案</a></p></footer>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const fields = [
+ ['hosts','候选设备（台）',1000,1],['opt','自愿参加（%）',15,0,100],
+ ['hours','合格小时 / 天',6,0,24],['util','任务填充率（%）',60,0,100],
+ ['rate','原始结果 / 忙时',1200,1],['pass','综合合格率（%）',95,0,100],
+ ['replicas','平均执行份数',1.1,1],['watts','增量功耗（W）',120,0],
+ ['power','电价（元 / kWh）',0.6,0],['wear','损耗（元 / 忙时）',0.02,0],
+ ['reward','净激励（元 / 忙时）',0.05,0],['ops','调度（元 / 忙时）',0.015,0],
+ ['network','传输（元 / 千个）',0.03,0],['fixed','固定投入（元 / 月）',0,0],
+ ['base','中心成本（元 / 千个）',0.2,0.000001],['goal','目标节约（%）',20,0,100]
+];
+for (const [id,label,value,min,max] of fields) {
+ const el=document.createElement('label'), input=document.createElement('input');
+ el.textContent=label;
+ Object.assign(input,{id,type:'number',min,step:id==='hosts'?'1':'any',required:true,defaultValue:value});
+ if(max!==undefined) input.max=max;
+ el.append(input);$('inputs').append(el);
+}
+function calc(){
+ const n=Object.fromEntries(fields.map(([id])=>[id,$(id).valueAsNumber]));
+ const hours=n.hosts*n.opt/100*n.hours*n.util/100;
+ const throughput=n.rate*n.pass/100/n.replicas;
+ const units=hours*throughput/1000;
+ const valid=$('model').checkValidity() && units>0 && Number.isFinite(units);
+ $('message').textContent=valid?'':'请检查数值范围。没有有效产量时无法计算单位成本。';
+ if(!valid){
+   for(const id of ['price','result','volume','saving','threshold','copies']) $(id).textContent='—';
+   $('bars').replaceChildren(); return;
+ }
+ const busy=n.watts/1000*n.power+n.wear+n.reward+n.ops+n.fixed/(30*hours);
+ const cost=1000*busy/throughput+n.network;
+ const target=n.base*(1-n.goal/100),room=target-n.network;
+ const pct=100*(n.base-cost)/n.base;
+ $('price').textContent=cost.toFixed(4);
+ $('result').textContent=(pct>=0?'节约 ':'高出 ')+Math.abs(pct).toFixed(1)+'% · '+(cost<=target?'达到成本目标':'未达到成本目标');
+ $('volume').textContent=Math.round(units*1000).toLocaleString('zh-CN')+' 个';
+ $('saving').textContent=((n.base-cost)*units*30).toFixed(2)+' 元';
+ $('threshold').textContent=room>0?Math.ceil(1000*busy*n.replicas/(n.pass/100*room))+' 个/忙时':'传输已占满预算';
+ $('copies').textContent=room<=0?'0':busy===0?'无忙时成本':(n.rate*n.pass/100*room/(1000*busy)).toFixed(2);
+ const series=[['边缘',cost],['中心',n.base],['目标上限',target]];
+ $('bars').innerHTML=series.map(([label,x])=>'<div class="line">'+label+'<b>'+x.toFixed(4)+'</b></div><div class="bar"><i style="width:'+100*x/Math.max(cost,n.base)+'%"></i></div>').join('');
+}
+$('model').oninput=calc;
+$('model').onreset=()=>requestAnimationFrame(calc);
+$('model').onsubmit=e=>e.preventDefault();
+calc();
+</script>
+</html>

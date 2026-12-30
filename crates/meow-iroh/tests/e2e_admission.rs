@@ -409,3 +409,74 @@ async fn open_read_timeout_releases_permit_and_stream_slot() {
     let _ = gateway_ep.close().await;
     let _ = tokio::time::timeout(Duration::from_secs(5), edge_task).await;
 }
+
+/// A confirmed pause must stop traffic even on streams opened before the pause.
+#[tokio::test(flavor = "multi_thread")]
+async fn confirmed_pause_stops_existing_stream() {
+    use meow_iroh::{ControlCommand, EdgeControl};
+
+    let port = echo_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let control = EdgeControl::new("test-edge", "test-owner", Some(dir.path().to_owned())).unwrap();
+    let edge_control = Arc::clone(&control);
+    let gateway_ep = bind_endpoint(sk(0x71), transport_config(8)).await;
+    let gateway_addr = gateway_ep.addr();
+    let gateway = IrohGateway::new([0x71; 32], None, Duration::from_secs(10));
+    gateway.install_endpoint(gateway_ep.clone());
+    let edge_ep = bind_endpoint(sk(0x72), edge_transport_config(8)).await;
+    let edge_id = edge_ep.id();
+    let admission = Arc::new(StreamAdmission::new(8));
+    let edge_admission = Arc::clone(&admission);
+    let runner = edge_ep.clone();
+    let task = tokio::spawn(async move {
+        connect_and_serve_with_options(
+            &runner,
+            gateway_addr,
+            Arc::new(TestAcl(StrictAcl)),
+            Some(edge_control),
+            edge_admission,
+            EdgeTimeouts::default(),
+        )
+        .await
+    });
+    wait_edge(&gateway, &edge_id).await;
+    let mut live = dial_and_echo(&gateway, &edge_id, port, "before", 1).await;
+    control.apply(ControlCommand::Pause);
+    wait_until(
+        || admission.active() == 0,
+        "pause to release active streams",
+    )
+    .await;
+    assert!(control.is_paused());
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        gateway.dial(&edge_id, Target::Ipv4([127, 0, 0, 1]), port, [2; 16]),
+    )
+    .await
+    .expect("paused edge should refuse without waiting");
+    assert!(result.is_err_and(|e| e.is_edge_busy()));
+    control.apply(ControlCommand::Resume);
+    let resumed = dial_and_echo(&gateway, &edge_id, port, "resumed", 3).await;
+    let mut buf = [0; 5];
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), live.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    control.apply(ControlCommand::Pause);
+    control.apply(ControlCommand::Resume);
+    wait_until(
+        || admission.active() == 0,
+        "rapid pause/resume to cancel old streams",
+    )
+    .await;
+    drop(resumed);
+    control.stop();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::join!(edge_ep.close(), gateway_ep.close());
+}

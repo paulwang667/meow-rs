@@ -42,6 +42,29 @@ use crate::onboarding::{
 use crate::report::parse_utc_date;
 use crate::risk::utc_day;
 
+mod edge_control;
+
+// Return modules only in the one-time issuance response. No credentials in
+// page URLs, external image requests or third-party QR services.
+fn qr_rows(value: &str) -> Option<Vec<String>> {
+    let qr = qrcode::QrCode::new(value.as_bytes()).ok()?;
+    Some(
+        (0..qr.width())
+            .map(|y| {
+                (0..qr.width())
+                    .map(|x| {
+                        if qr[(x, y)] == qrcode::Color::Dark {
+                            '1'
+                        } else {
+                            '0'
+                        }
+                    })
+                    .collect()
+            })
+            .collect(),
+    )
+}
+
 const REFRESH_COOKIE: &str = "meow_rfr";
 const MAX_CONTACTS: usize = 3;
 const MAX_APPEALS: usize = 50;
@@ -50,6 +73,7 @@ const MAX_APPEAL_DETAIL: usize = 2000;
 /// Public account router (no operator RBAC Bearer middleware).
 pub fn account_router(state: BillingApiState) -> Router {
     Router::new()
+        .merge(edge_control::router())
         .route("/api/v1/account/terms", get(get_terms))
         .route("/api/v1/account/announcements", get(get_announcements))
         .route("/api/v1/account/connection", get(get_connection))
@@ -412,6 +436,7 @@ async fn post_pairing_code(
     );
     Ok(Json(json!({
         "pairing_code": code,
+        "qr_rows": qr_rows(&code),
         "expires_in_ms": PAIRING_CODE_TTL_MS,
         "expires_ts_ms": expires_ts_ms,
         "account_id": account_id,
@@ -557,6 +582,13 @@ async fn post_pair(
                 .position(|c| c.code_hash == hash_invite_code(code) && c.is_usable(ts))
                 .ok_or("invalid pairing code")?;
             let pairing = snapshot.pairing_codes[idx].clone();
+            if let Some(issuer) = pairing.issued_by_device_id.as_deref() {
+                if !snapshot.devices.iter().any(|d| {
+                    d.device_id == issuer && d.account_id == pairing.account_id && d.is_active()
+                }) {
+                    return Err("pairing device revoked".into());
+                }
+            }
             let account = snapshot
                 .find_account(&pairing.account_id)
                 .ok_or("account missing")?;
@@ -2593,8 +2625,11 @@ async fn post_self_invite(
         "ok",
         Some(json!({ "expires_ts_ms": invite.expires_ts_ms })),
     );
+    let invite_url = format!("https://www.ai4opc.com.cn/join/{code}");
     Ok(Json(json!({
         "invite_code": code,
+        "invite_url": invite_url,
+        "qr_rows": qr_rows(&invite_url),
         "code_hash": invite.code_hash,
         "expires_ts_ms": invite.expires_ts_ms,
         "max_uses": invite.max_uses,

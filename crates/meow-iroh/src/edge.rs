@@ -232,6 +232,34 @@ pub fn endpoint_id_from_key(path: &Path) -> Result<EndpointId> {
     Ok(SecretKey::from_bytes(&secret).public())
 }
 
+/// Joined devices synchronize the owner's remote hold even while the gateway
+/// is disconnected. Legacy configs without a device credential remain local.
+pub async fn run_enrolled(config: EdgeConfig, file: &crate::EdgeConfigFile) -> Result<()> {
+    if file.device_token.is_empty() {
+        return run(config).await;
+    }
+    let control = config
+        .control
+        .clone()
+        .ok_or_else(|| MeowError::Config("missing edge control".into()))?;
+    if config.compliance_required {
+        crate::compliance::enforce_edge_compliance(&crate::compliance::ConsentGate::new(
+            config.owner_consent.clone(),
+            config.accepts_tos,
+        ))?;
+    }
+    if endpoint_id_from_key(&config.key_path)?.to_string() != file.edge_id {
+        return Err(MeowError::Config(
+            "edge identity differs from enrollment".into(),
+        ));
+    }
+    tokio::select! {
+        biased;
+        result = control.sync_portal(file) => result.map_err(MeowError::Config),
+        result = run(config) => result,
+    }
+}
+
 /// Run the edge agent forever, reconnecting with exponential backoff.
 pub async fn run(config: EdgeConfig) -> Result<()> {
     // OBS-06: fail closed before touching any key or network when the caller
@@ -587,14 +615,12 @@ async fn serve_connection(
     timeouts: EdgeTimeouts,
 ) {
     loop {
-        if control
-            .as_ref()
-            .is_some_and(|c| c.is_paused() || c.is_stopped())
-        {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            continue;
-        }
-        let (send, recv) = match conn.accept_bi().await {
+        let accepted = tokio::select! {
+            biased;
+            _ = wait_stop(control.as_ref()) => return,
+            result = conn.accept_bi() => result,
+        };
+        let (send, recv) = match accepted {
             Ok(stream) => stream,
             Err(e) => {
                 debug!("iroh edge accept_bi ended: {e}");
@@ -602,14 +628,29 @@ async fn serve_connection(
             }
         };
         let conn_id = conn.remote_id();
-        let Some(permit) = admission.try_acquire() else {
+        // Subscribe before admission. Even if Resume follows Pause before the
+        // task runs, changed() still invalidates this stream's generation.
+        let mut pause = control.as_ref().map(|c| c.pause_receiver());
+        let paused = pause.as_ref().is_some_and(|rx| *rx.borrow());
+        let Some(permit) = (if paused {
+            None
+        } else {
+            admission.try_acquire()
+        }) else {
             // Admission is full: refuse immediately without parsing the OPEN.
             // The task is detached from the permit check and bounded by a write
             // timeout so a stalled peer cannot leak a task.
             let mut send = send;
             let _recv = recv;
             tokio::spawn(async move {
-                let reply = OpenReply::refused(wire::REPLY_BUSY, "edge stream capacity reached");
+                let reply = OpenReply::refused(
+                    wire::REPLY_BUSY,
+                    if paused {
+                        "edge paused"
+                    } else {
+                        "edge stream capacity reached"
+                    },
+                );
                 let replied = tokio::time::timeout(timeouts.open_read, async {
                     if wire::write_reply(&mut send, &reply).await.is_ok() {
                         let _ = send.finish();
@@ -629,9 +670,16 @@ async fn serve_connection(
         let control = control.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) =
-                handle_stream(send, recv, policy.as_ref(), control.as_deref(), timeouts).await
-            {
+            let relay = handle_stream(send, recv, policy.as_ref(), control.as_deref(), timeouts);
+            let result = match pause.as_mut() {
+                Some(rx) => tokio::select! {
+                    biased;
+                    _ = rx.changed() => return,
+                    result = relay => result,
+                },
+                None => relay.await,
+            };
+            if let Err(e) = result {
                 debug!(peer = %conn_id.fmt_short(), "iroh edge stream error: {e}");
             }
         });
@@ -818,6 +866,7 @@ async fn copy_direction<R, W>(
     reader: &mut R,
     writer: &mut W,
     progress: &AtomicU64,
+    control: Option<&EdgeControl>,
 ) -> io::Result<u64>
 where
     R: tokio::io::AsyncRead + Unpin + ?Sized,
@@ -837,6 +886,9 @@ where
         let n = n as u64;
         total = total.saturating_add(n);
         progress.fetch_add(n, Ordering::Relaxed);
+        if let Some(c) = control {
+            c.add_bytes(n);
+        }
         scratch.maybe_upgrade(total);
     }
 }
@@ -858,12 +910,12 @@ async fn copy_bidirectional(
     // opposite direction promptly so the handler (and its stream permit) is
     // released instead of waiting on a hung peer.
     let c2s = async {
-        let res = copy_direction(&mut *client_recv, &mut up_write, &c2s_progress).await;
+        let res = copy_direction(&mut *client_recv, &mut up_write, &c2s_progress, control).await;
         let _ = up_write.shutdown().await;
         res
     };
     let s2c = async {
-        let res = copy_direction(&mut up_read, &mut *client_send, &s2c_progress).await;
+        let res = copy_direction(&mut up_read, &mut *client_send, &s2c_progress, control).await;
         let _ = client_send.finish();
         res
     };
@@ -915,18 +967,10 @@ async fn copy_bidirectional(
             }
         }
     }
-    let c2s_bytes = match c2s_out {
-        Some(Ok(n)) => n,
-        Some(Err(e)) => return Err(MeowError::Proxy(format!("iroh edge c2s copy: {e}"))),
-        None => c2s_progress.load(Ordering::Relaxed),
-    };
-    let s2c_bytes = match s2c_out {
-        Some(Ok(n)) => n,
-        Some(Err(e)) => return Err(MeowError::Proxy(format!("iroh edge s2c copy: {e}"))),
-        None => s2c_progress.load(Ordering::Relaxed),
-    };
-    if let Some(c) = control {
-        c.add_bytes(c2s_bytes.saturating_add(s2c_bytes));
+    for (direction, result) in [("c2s", c2s_out), ("s2c", s2c_out)] {
+        if let Some(Err(e)) = result {
+            return Err(MeowError::Proxy(format!("iroh edge {direction} copy: {e}")));
+        }
     }
     Ok(())
 }

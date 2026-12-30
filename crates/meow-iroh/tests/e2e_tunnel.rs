@@ -183,4 +183,5 @@ async fn gateway_rejects_edge_not_connected() {
         Ok(_) => panic!("dial to an unconnected edge must fail"),
         Err(err) => assert!(err.to_string().contains("not connected")),
     }
+    gateway.shutdown().await;
 }

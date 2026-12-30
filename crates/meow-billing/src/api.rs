@@ -2418,25 +2418,46 @@ async fn post_wallet_revoke(
         .revoke(&body.edge_id, &scope.owner_id, reason, now_ms())
     {
         Ok(view) => {
-            // GUI "退出并撤销授权" calls wallet/revoke with its `dev-` token:
-            // invalidate that device credential and its derived acc- sessions
-            // too, so no desktop session survives an opt-out.
-            if let Some(token_hash) = device_token_hash {
-                let ts = now_ms();
-                let _ = state.accounts.update(&mut |snapshot| {
-                    let revoked = snapshot
+            // Retire every device credential for this binding, including
+            // older enrollments. Leave same-owner siblings and browsers alone.
+            let ts = now_ms();
+            if state
+                .accounts
+                .update(&mut |snapshot| {
+                    let revoked: Vec<_> = snapshot
                         .devices
                         .iter_mut()
-                        .find(|device| device.token_hash == token_hash)
+                        .filter(|device| {
+                            device.owner_id == scope.owner_id
+                                && (device.edge_id.as_deref() == Some(body.edge_id.as_str())
+                                    || device_token_hash.as_ref() == Some(&device.token_hash))
+                                && device.is_active()
+                        })
                         .map(|device| {
                             device.revoked_ts_ms = Some(ts);
                             device.device_id.clone()
-                        });
-                    if let Some(device_id) = revoked {
-                        snapshot.revoke_device_sessions(&device_id, ts);
+                        })
+                        .collect();
+                    for id in revoked {
+                        snapshot.revoke_device_sessions(&id, ts);
                     }
+                    snapshot.edge_holds.retain(|h| !h.matches(&owner));
                     Ok(())
-                });
+                })
+                .is_err()
+            {
+                audit_to(
+                    &state.audit,
+                    &format!("wallet:{}", scope.owner_id),
+                    "billing.wallet.revoke",
+                    &body.edge_id,
+                    "credential_cleanup_failed",
+                    None,
+                );
+                return Err(ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "edge_revoked_cleanup_failed",
+                ));
             }
             audit_to(
                 &state.audit,
@@ -2980,10 +3001,12 @@ async fn post_ingest_release(
 /// the next poll.
 async fn get_ingest_authorized_edges(State(state): State<BillingIngestState>) -> Json<Value> {
     let policy = state.authenticity.policy();
+    let holds = state.accounts.snapshot().edge_holds;
     let edges: Vec<_> = state
         .ownership
         .authorized()
         .into_iter()
+        .filter(|edge| !holds.iter().any(|h| h.matches(edge)))
         .filter(|record| state.authenticity.is_eligible(&record.edge_id))
         .collect();
     Json(json!({

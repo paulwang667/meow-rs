@@ -1135,6 +1135,16 @@ impl ControllerAccountStore {
 }
 
 impl AccountStore for ControllerAccountStore {
+    fn device_control(
+        &self,
+        token_hash: &str,
+    ) -> Option<(
+        meow_billing::DeviceScope,
+        Option<meow_billing::account::EdgeHold>,
+    )> {
+        self.read().device_control(token_hash)
+    }
+
     fn snapshot(&self) -> AccountState {
         self.read().clone()
     }

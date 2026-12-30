@@ -1443,6 +1443,51 @@ th.right {
 .ledger-limit { width: auto; min-width: 120px; }
 .ov-guide p { font-size: 13px; line-height: 1.75; color: var(--ink-2); }
 .ov-guide p + p { margin-top: 10px; }
+.home-grid { display:grid; grid-template-columns:1.2fr 1fr; gap:18px; }
+.split, .shortcuts, .balance-foot { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+.split h3 { margin:0; }
+.balance { display:flex; flex-direction:column; justify-content:space-between; padding:22px 26px; border-radius:var(--radius); color:#eafbf2; background:radial-gradient(ellipse at 95% -20%, #218866,transparent 70%),#084536; font-size:14px; }
+.balance .btn.ghost { color:inherit; border-color:#ffffff50; }
+.balance .btn.ghost:hover { background:#ffffff12; }
+.balance-sum { font:650 clamp(34px,6vw,52px)/1.25 var(--sans); font-variant-numeric:tabular-nums; letter-spacing:-.04em; margin:8px 0 18px; overflow-wrap:anywhere; }
+.balance-foot { justify-content:flex-start; border-top:1px solid #ffffff35; padding-top:14px; font-size:13px; color:#c0e4d4; }
+.balance-foot div { flex:1; min-width:0; overflow-wrap:anywhere; }
+.balance-foot b { display:block; margin-top:3px; font-size:19px; color:#f4fffb; }
+.device-line { padding-top:16px; border-top:1px solid var(--line); margin-top:16px; }
+.device-line .hint { margin:8px 0; }
+.device-line .hint strong { font-size:15px; color:var(--ink); }
+.device-line .mono { font-size:14px; }
+.edge-note { color:var(--warn-ink); background:var(--warn-soft); padding:10px 12px; border-radius:10px; font-size:13px; }
+.shortcuts { justify-content:flex-start; }
+.qr { background:white; display:block; width:180px; max-width:100%; margin:14px auto; }
+.modal video { width:100%; margin:12px 0; border-radius:12px; }
+#scan-pair { margin-top:12px; }
+@media(max-width:760px) {
+  .home-grid { grid-template-columns:minmax(0,1fr); gap:14px; }
+  .balance { padding:16px 18px; }
+  .panel { gap:14px; grid-template-columns:minmax(0,1fr); }
+  .gate { padding:16px; }
+  .gate-card { min-width:0; padding:22px 18px; }
+  .top-actions { flex-wrap:wrap; }
+  .top-actions #btn-refresh { font-size:0; gap:0; width:44px; }
+  .top-actions .chip { display:none; }
+  .top-actions .switch { display:none; }
+  .topbar-inner .brand { flex:1 1 auto; gap:6px; }
+  .topbar-inner .brand b { font-size:15px; }
+  .topbar-inner .top-actions { width:auto; margin-left:auto; }
+  .tabs button, .btn, .btn.sm, .btn.icon { min-height:44px; }
+  .btn.icon { min-width:44px; }
+  .tabs button { padding:0 11px; }
+  .gate-card input, .dialog-field input, .form-card input { font-size:16px; }
+  .shortcuts { gap:6px; }
+  .shortcuts .btn { padding:0 9px; }
+  .top-actions #btn-logout { padding:0 8px; }
+  .device-line .split { gap:6px; }
+  .device-line .btn { padding:0 12px; }
+  .secret-box, .modal-actions { flex-wrap:wrap; }
+  .secret-box code { min-width:0; overflow-wrap:anywhere; }
+  .modal { max-height:85dvh; overflow:auto; }
+}
 </style>
 </head>
 <body>
@@ -1467,6 +1512,7 @@ th.right {
     </label>
     <div id="gate-error" class="form-error"></div>
     <button type="submit" class="btn primary block">配对并进入</button>
+    <button id="scan-pair" type="button" class="btn block hidden" data-action="scan">扫码配对</button>
     <div class="gate-foot">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>
       <span>配对码 10 分钟内有效且仅可使用一次；会话令牌仅存当前标签页会话，刷新令牌仅存 HttpOnly Cookie，不写入 URL 或本地存储。</span>
@@ -1491,7 +1537,7 @@ th.right {
       </div>
       <div class="top-actions">
         <span id="mode-chip" class="chip"></span>
-        <button class="btn ghost" data-action="refresh" id="btn-refresh" title="立即刷新">
+        <button class="btn ghost" data-action="refresh" id="btn-refresh" aria-label="立即刷新" title="立即刷新">
           <svg class="icon-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
           刷新
         </button>
@@ -1504,7 +1550,8 @@ th.right {
       </div>
     </div>
     <nav class="tabs" id="tabs" role="tablist" aria-label="门户分区">
-      <button role="tab" aria-selected="true" aria-controls="panel-pair" data-action="tab" data-tab="pair" class="active">跨机配对</button>
+      <button role="tab" aria-selected="true" aria-controls="panel-home" data-action="tab" data-tab="home" class="active">概览</button>
+      <button role="tab" aria-selected="false" aria-controls="panel-pair" data-action="tab" data-tab="pair">配对与邀请</button>
       <button role="tab" aria-selected="false" aria-controls="panel-ledger" data-action="tab" data-tab="ledger">积分流水</button>
       <button role="tab" aria-selected="false" aria-controls="panel-eligibility" data-action="tab" data-tab="eligibility">合规资格</button>
       <button role="tab" aria-selected="false" aria-controls="panel-devices" data-action="tab" data-tab="devices">我的设备 <span class="tab-badge" id="tb-devices"></span></button>
@@ -1520,7 +1567,8 @@ th.right {
     <div id="terms-banner" class="banner hidden"></div>
     <div id="billing-banner" class="banner danger hidden">当前控制器未启用计费模块（<span class="mono">/api/v1/billing/*</span> 不可用），流水与设备数据暂时无法加载。</div>
 
-    <section class="panel" id="panel-pair" role="tabpanel">
+    <section class="panel" id="panel-home" role="tabpanel" aria-label="贡献概览"></section>
+    <section class="panel hidden" id="panel-pair" role="tabpanel">
       <div class="page-head">
         <div class="eyebrow">跨机配对</div>
         <h2 class="page-title">在设备间安全接入同一账号</h2>
@@ -1598,8 +1646,9 @@ th.right {
       <div class="page-head">
         <div class="eyebrow">我的设备</div>
         <h2 class="page-title">同一所有者名下的边缘设备</h2>
-        <p class="page-desc">列出该账号所有者名下的全部边缘设备与授权状态。撤销设备授权请在桌面客户端完成；设备凭证解绑见「账号与安全」。</p>
+        <p class="page-desc">列出该账号所有者名下的全部边缘设备与授权状态。暂停和恢复需设备确认。远程撤销仅停止贡献授权，设备凭证解绑见「账号与安全」。</p>
       </div>
+      <div class="card" id="device-control"></div>
       <div class="toolbar"><span id="devices-summary" class="muted"></span></div>
       <div class="table-wrap">
         <table>
@@ -1711,7 +1760,7 @@ th.right {
 </div>
 
 <div id="modal-root"></div>
-<div id="toast" class="toast"></div>
+<div id="toast" class="toast" role="status"></div>
 
 <script>
 (function () {
@@ -1720,7 +1769,7 @@ th.right {
   var TOKEN_KEY = "meow-portal-token";
   var THEME_KEY = "meow-portal-theme";
   var POLL_MS = 15000;
-  var TABS = ["pair", "ledger", "eligibility", "devices", "account", "connect", "notifications", "statements", "appeals"];
+  var TABS = ["home", "pair", "ledger", "eligibility", "devices", "account", "connect", "notifications", "statements", "appeals"];
 
   var REASON_TEXT = {
     "datacenter_asn": "机房 / 云网络 ASN",
@@ -1793,6 +1842,8 @@ th.right {
     "invite_limit_exceeded": "自助邀请额度已达上限",
     "invite_account_too_new": "账号需使用满 24 小时后再生成邀请码",
     "invite_bootstrap_unavailable": "运营尚未配置自助邀请入口",
+    "edge_revoked_cleanup_failed": "授权已撤销，设备凭证清理失败。请在账号与安全中检查。",
+    "edge_not_found": "设备授权已变更，请刷新列表。",
     "announcement_version_exists": "该版本号已发布"
   };
 
@@ -1803,7 +1854,8 @@ th.right {
     loading: false,
     billingDisabled: false,
     termsBlocked: false,
-    tab: "pair",
+    tab: "home",
+    session: 0, controls: null, controlReadAt: 0, updatedAt: 0, partial: false,
     auto: true,
     limit: 50,
     summary: null,
@@ -2112,9 +2164,11 @@ th.right {
   }
 
   function refreshSession() {
+    var session = state.session;
     if (!state.refreshing) {
       state.refreshing = api(accountPath("refresh"), { method: "POST", token: "" })
         .then(function (payload) {
+          if (session !== state.session) throw new Error("会话已切换");
           state.token = payload.access_token;
           state.accessExpiresAt = Date.now() + (Number(payload.expires_in_ms) || 900000);
           if (payload.must_accept_terms != null) {
@@ -2140,6 +2194,9 @@ th.right {
   }
 
   function adoptSession(payload) {
+    if (state.token) dropSession();
+    state.session++;
+    $("gate-token").value = "";
     state.token = payload.access_token;
     state.accessExpiresAt = Date.now() + (Number(payload.expires_in_ms) || 900000);
     state.termsBlocked = !!payload.must_accept_terms;
@@ -2154,6 +2211,7 @@ th.right {
   function fetchPaths() {
     return {
       summary: walletPath("summary"),
+      controls: accountPath("edge-control"),
       edges: walletPath("edges"),
       entries: walletPath("entries") + "?limit=" + encodeURIComponent(state.limit),
       unified: accountPath("wallet") + "?limit=" + encodeURIComponent(state.limit),
@@ -2174,19 +2232,23 @@ th.right {
   }
 
   function refreshAll() {
-    if (state.loading) return Promise.resolve();
+    if (state.loading) { state.reloadAfter = true; return Promise.resolve(); }
     if (state.billingDisabled) {
       renderAll();
       return Promise.resolve();
     }
+    state.reloadAfter = false;
     state.loading = true;
     var refreshBtn = $("btn-refresh");
     if (refreshBtn) refreshBtn.classList.add("loading");
     var paths = fetchPaths();
+    var session = state.session;
     return ensureAccess().then(function () {
       return Promise.all(Object.keys(paths).map(function (key) {
         return api(paths[key]).then(function (payload) {
-          if (key === "summary") state.summary = payload;
+          if (session !== state.session) return null;
+          if (key === "controls") { state.controls = payload; state.controlReadAt = Date.now(); }
+          else if (key === "summary") state.summary = payload;
           else if (key === "edges") state.edges = payload;
           else if (key === "entries") state.entries = payload;
           else if (key === "unified") state.unified = payload;
@@ -2205,7 +2267,9 @@ th.right {
           else state.appeals = payload;
           return null;
         }).catch(function (err) {
-          if ((key === "unified" || key === "credentials" || key === "sessions" ||
+          if (session !== state.session) return null;
+          if (key === "controls" || key === "edges" || key === "summary") state[key] = null;
+          if ((key === "controls" || key === "unified" || key === "credentials" || key === "sessions" ||
                key === "connection" || key === "usage" || key === "notifications" ||
                key === "notificationPrefs" || key === "announcements" ||
                key === "statements" || key === "inviteLimits") && err.status === 404) {
@@ -2216,12 +2280,15 @@ th.right {
         });
       }));
     }).then(function (results) {
+      if (session !== state.session) return;
       state.loading = false;
       if (refreshBtn) refreshBtn.classList.remove("loading");
       for (var i = 0; i < results.length; i += 1) {
         if (results[i] && results[i].err instanceof AuthError) { onUnauthorized(); return; }
       }
       var failed = results.filter(function (r) { return r && r.err; });
+      state.partial = failed.length > 0;
+      state.updatedAt = Date.now();
       var termsMissing = failed.some(function (r) { return r.err.code === "terms_required"; });
       state.termsBlocked = termsMissing || !!(state.me && state.me.must_accept_terms);
       var walletKeys = ["summary", "edges", "entries"];
@@ -2234,7 +2301,9 @@ th.right {
       }
       updateModeChip();
       renderAll();
+      if (state.reloadAfter) return refreshAll();
     }).catch(function (err) {
+      if (session !== state.session) return;
       state.loading = false;
       if (refreshBtn) refreshBtn.classList.remove("loading");
       if (err instanceof AuthError) onUnauthorized();
@@ -2243,6 +2312,10 @@ th.right {
   }
 
   function dropSession(message) {
+    state.session++;
+    state.refreshing = null;
+    closeModal();
+    state.controls = null; state.updatedAt = 0; state.partial = false;
     storageRemove(sessionStorage, TOKEN_KEY);
     state.token = "";
     state.accessExpiresAt = 0;
@@ -2265,6 +2338,7 @@ th.right {
     state.inviteLimits = null;
     state.pairCode = null;
     state.termsBlocked = false;
+    renderAll();
     showGate(message || "请重新配对后继续。");
   }
 
@@ -2279,6 +2353,7 @@ th.right {
     renderLedger();
     renderEligibility();
     renderDevices();
+    renderHome();
     renderAccount();
     renderConnect();
     renderNotifications();
@@ -2347,11 +2422,13 @@ th.right {
       '<button type="button" class="btn sm" data-action="copy-pair">复制配对码</button></div>' +
       '<div id="pair-code-meta" class="hint"></div>' +
       '<div class="form-actions"><button type="button" class="btn primary" data-action="issue-pair"' + (state.termsBlocked ? " disabled" : "") + '>生成配对码</button></div>';
+    if (state.pairCode && state.pairCode.expires_ts_ms <= Date.now()) state.pairCode = null;
     var code = state.pairCode;
     var box = $("pair-code-box");
     if (code && code.pairing_code) {
       box.classList.remove("hidden");
       $("pair-code-value").textContent = code.pairing_code;
+      box.insertAdjacentHTML("afterend",qrMarkup(code.qr_rows,"仅供本人扫码配对"));
       $("pair-code-meta").textContent = "有效期至 " + fmtTime(code.expires_ts_ms) + "，使用一次后立即失效。";
     } else {
       box.classList.add("hidden");
@@ -2477,6 +2554,147 @@ th.right {
         '<td class="nowrap">' + esc(fmtTime(edge.accepted_ts_ms)) + "</td>" +
         "</tr>";
     }).join("");
+  }
+
+  function jump(tab, title) {
+    return '<button class="btn ghost" data-action="tab" data-tab="'+tab+'">'+title+' ›</button>';
+  }
+
+  function qrMarkup(rows, label) {
+    if (!Array.isArray(rows) || !rows.length || rows.length > 177) return "";
+    var size = rows.length + 8, path = "";
+    rows.forEach(function(row,y) {
+      String(row).split("").forEach(function(bit,x) {
+        if (bit === "1") path += "M"+(x+4)+" "+(y+4)+"h1v1h-1z";
+      });
+    });
+    return '<svg class="qr" role="img" aria-label="'+esc(label)+'" viewBox="0 0 '+size+' '+size+'" shape-rendering="crispEdges"><path fill="#081411" d="'+path+'"/></svg>';
+  }
+
+  function deviceBlock(edge, detailed) {
+    var item = safeArray((state.controls || {}).edges).find(function(e) {
+      return e.edge_id === edge.edge_id && e.accepted_ts_ms === edge.accepted_ts_ms;
+    });
+    var data = item && item.status;
+    var fresh = item && item.online && Date.now() - state.controlReadAt < 35000;
+    var title = "未收到心跳", tone = "neutral", detail = "请更新并启动桌面服务。";
+    if (!edge.active) {
+      title = "授权已撤销"; detail = "如需重新贡献，请重新入网。";
+    } else if (!state.controls) {
+      title = "状态不可用"; detail = "暂时无法查询设备，请刷新重试。";
+    } else if (data && fresh) {
+      tone = "warn";
+      if (item.pending) title = "等待设备确认";
+      else if (data.local_paused) title = "本机已暂停";
+      else if (item.paused) title = "远程已暂停";
+      else if (!data.connected) title = "网关未连接";
+      else if (edge.eligibility && edge.eligibility.status !== "eligible") title = "资格异常";
+      else { title = "运行中"; tone = "ok"; }
+      detail = "服务已运行 " + Math.floor(data.uptime_secs / 3600) + " 小时 " +
+        Math.floor(data.uptime_secs / 60 % 60) + " 分钟 · 当前 " + Number(data.active_streams) + " 条连接";
+    } else if (data) {
+      title = "离线"; detail = "上次心跳 " + fmtTime(item.seen_ts_ms);
+    }
+    var buttons = "", note = "";
+    if (edge.active && item) {
+      if (item.pending) note = (item.paused ? "暂停" : "恢复") + "请求已保存，等待设备确认。";
+      else if (data && data.local_paused) note = "需在本机继续贡献。远程操作不会解除本机暂停。";
+      if (data && !item.pending && (item.paused || !data.local_paused)) {
+        buttons = '<button class="btn" data-action="hold-edge" data-id="'+esc(edge.edge_id)+'" data-agreement="'+esc(edge.accepted_ts_ms)+'" data-paused="'+item.paused+'"'+
+          (item.paused && (!fresh || state.termsBlocked) ? " disabled" : "")+'>'+(item.paused ? "恢复贡献" : "暂停贡献")+'</button>';
+      }
+    }
+    if (detailed && edge.active) buttons += '<button class="btn danger" data-action="revoke-edge" data-id="'+esc(edge.edge_id)+'">撤销授权</button>';
+    return '<article class="device-line"><div class="split"><b class="mono">'+esc(shortId(edge.edge_id))+'</b>'+badge(tone,title)+'</div>'+
+      '<p class="hint">'+esc(detail)+'</p>'+(note?'<p class="edge-note">'+esc(note)+'</p>':"")+
+      '<div class="split"><span class="hint">'+(data ? '本次转发 <strong>'+esc(fmtBytes(data.bytes_relayed))+'</strong>':"")+'</span>'+buttons+'</div></article>';
+  }
+
+  function renderHome() {
+    var summary = state.summary, usage = state.usage;
+    var devices = safeArray((state.edges || {}).edges);
+    var active = devices.filter(function(e){ return e.active; });
+    var available = !state.connection ? "—" : fmtPoints(safeArray(state.connection.credentials).reduce(function(n,c){
+      return n + (c.can_dial ? Number(c.available_points)||0 : 0);
+    },0));
+    var issues = active.filter(function(e){return e.eligibility && e.eligibility.status !== "eligible";}).length;
+    var alerts = safeArray((state.controls || {}).edges).filter(function(e){
+      return e.status && (!e.online || (!e.status.connected && !e.paused && !e.status.local_paused));
+    }).length;
+    var dashboard = $("panel-home");
+    dashboard.innerHTML =
+      '<div class="split"><h2 class="page-title">贡献概览</h2><span class="hint">'+
+      (state.updatedAt ? "更新于 " + fmtTime(state.updatedAt).slice(-8) : "正在同步…")+'</span></div>'+
+      '<div class="home-grid"><section class="balance"><div class="split"><span>可用积分</span>'+jump("ledger","积分流水")+'</div>'+
+      '<strong class="balance-sum">'+(summary?fmtPoints(summary.available):"—")+'</strong>'+
+      '<div class="balance-foot"><div>今日贡献 <b>'+(summary?fmtSigned(summary.today_contributed):"—")+'</b></div>'+
+      '<div>冻结中 <b>'+(summary?fmtPoints(summary.pending):"—")+'</b></div></div></section>'+
+      '<section class="card consumption"><div class="split"><h3>消费与用量</h3>'+jump("connect","查看明细")+'</div>'+
+      kv("可用消费额度",available+" 积分")+kv("近 7 天使用",usage ? fmtBytes(usage.total_billable_bytes) : "—")+
+      kv("近 7 天消耗",usage ? fmtPoints(usage.total_points)+" 积分" : "—")+'</section></div>'+
+      (state.partial ? '<p role="status" class="edge-note">部分数据未更新，请刷新后确认设备状态。</p>':"")+
+      (issues || alerts ? '<div class="split edge-note"><span>'+alerts+' 台连接异常 · '+issues+' 台资格异常</span>'+jump(issues?"eligibility":"devices","查看")+'</div>' : "")+
+      '<section class="card"><div class="split"><h3>我的设备 · '+active.length+'</h3>'+jump("devices","管理设备")+'</div>'+
+      (active.length ? active.slice(0,3).map(function(e){return deviceBlock(e,false);}).join("") :
+        '<p class="hint">'+(state.edges?"还没有已授权的贡献设备。请先在桌面客户端入网。":"暂未获取设备列表")+'</p>')+'</section>'+
+      '<div class="shortcuts">'+jump("pair","配对与邀请")+jump("notifications","通知中心")+jump("account","账号安全")+'</div>';
+    $("device-control").innerHTML = devices.map(function(e){return deviceBlock(e,true);}).join("");
+  }
+
+  function controlEdge(btn) {
+    var id = btn.dataset.id, revoke = btn.dataset.action === "revoke-edge";
+    var pause = btn.dataset.paused !== "true";
+    var confirm = !revoke && pause ? Promise.resolve(true) : formDialog({
+      title: revoke ? "撤销设备授权？" : "恢复设备贡献？",
+      body: shortId(id) + (revoke ? " 将失去贡献资格。关联设备凭证同时失效。此操作不会卸载本机服务或删除本地文件。" : " 将再次使用家庭宽带转发流量。本机暂停仍然有效。"),
+      danger: revoke, okLabel: revoke ? "确认撤销" : "确认恢复"
+    });
+    var session = state.session;
+    btn.disabled = true;
+    return confirm.then(function(ok){
+      if (!ok || session !== state.session) return;
+      return accountApi(revoke ? walletPath("revoke") : accountPath("edge-control"), {
+        method:"POST",body:revoke ? {edge_id:id} : {edge_id:id, accepted_ts_ms:Number(btn.dataset.agreement),paused:pause}
+      }).then(function(){
+        if (session !== state.session) return;
+        toast(revoke ? "已撤销贡献授权" : "请求已保存，等待设备确认", "success");
+        return refreshAll();
+      });
+    }).finally(function(){btn.disabled = false;});
+  }
+
+  async function scanPair() {
+    var stream, modal = openModal('<div class="modal-backdrop"><div role="dialog" aria-modal="true" class="modal" aria-label="扫码配对"><h3>扫描本人设备上的配对码</h3><video muted playsinline></video><button class="btn block">取消</button></div></div>');
+    var video = modal.querySelector("video");
+    function stop() {
+      if (stream) stream.getTracks().forEach(function(track){track.stop();});
+      if (modal.isConnected) closeModal();
+      document.removeEventListener("visibilitychange", stop);
+    }
+    attachModalKeys(modal,stop);
+    modal.querySelector("button").onclick = stop;
+    modal.querySelector("button").focus();
+    document.addEventListener("visibilitychange", stop);
+    try {
+      var detector = new BarcodeDetector({formats:["qr_code"]});
+      stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment"}});
+      if (!modal.isConnected) return;
+      video.srcObject = stream;
+      await video.play();
+      while (modal.isConnected) {
+        var codes = await detector.detect(video);
+        if (!modal.isConnected) break;
+        var pair = codes.find(function(c){return /^pair-[a-f0-9]{36}$/.test(c.rawValue);});
+        if (pair) {
+          $("gate-token").value = pair.rawValue;
+          $("gate-error").textContent = "已识别配对码，请确认来自本人设备后再进入。";
+          break;
+        }
+        await new Promise(function(resolve){setTimeout(resolve,200);});
+      }
+    } catch (_) {
+      $("gate-error").textContent = "无法使用相机，请粘贴一次性配对码。";
+    } finally { stop(); }
   }
 
   function renderDevices() {
@@ -2870,7 +3088,7 @@ th.right {
       el.innerHTML = '<div class="empty small">当前后端未提供自助邀请额度</div>';
       return;
     }
-    el.innerHTML = "<div class=\"card-head\"><h3>邀请好友贡献闲置算力</h3>" +
+    el.innerHTML = "<div class=\"card-head\"><h3>邀请好友贡献闲置网络</h3>" +
       (limits.eligible ? badge("ok", "可生成") : badge("neutral", "暂不可用")) + "</div>" +
       "<p class=\"hint\">老用户可限额生成一次性入网邀请码（每日 " + esc(limits.daily_limit) +
       " 个、累计 " + esc(limits.total_limit) + " 个）；邀请不产生积分返利，也不设多级分销。</p>" +
@@ -3065,7 +3283,19 @@ th.right {
 
   function handleAction(btn) {
     var action = btn.dataset.action;
-    if (action === "tab") { switchTab(btn.dataset.tab); return Promise.resolve(); }
+    if (action === "hold-edge" || action === "revoke-edge") return controlEdge(btn);
+    if (action === "scan") return scanPair();
+    if (action === "share") return navigator.share({title:"MewEdge 邀请", url:btn.dataset.url}).catch(function(err){
+      if (err.name !== "AbortError") toast("请复制邀请链接后分享","error");
+    });
+    if (action === "copy-link") return copyText(btn.dataset.url, "邀请链接已复制");
+    if (action === "tab") {
+      switchTab(btn.dataset.tab);
+      window.scrollTo({top:0,behavior:"instant"});
+      var selected = $("tabs").querySelector(".active");
+      if (selected) selected.scrollIntoView({block:"nearest",inline:"nearest"});
+      return Promise.resolve();
+    }
     if (action === "theme") {
       applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
       return Promise.resolve();
@@ -3159,8 +3389,11 @@ th.right {
           '<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true" aria-label="自助邀请码">' +
           "<h3>邀请码已生成</h3>" +
           "<p>此邀请码 24 小时内有效、仅限 1 台设备入网，请发给对方在客户端或入网引导中使用。</p>" +
+          qrMarkup(payload.qr_rows, "分享给好友的入网二维码") +
           '<div class="secret-box"><code>' + esc(payload.invite_code) + "</code></div>" +
           '<div class="modal-actions">' +
+          (payload.invite_url ? '<button class="btn" data-action="copy-link" data-url="'+esc(payload.invite_url)+'">复制链接</button>' +
+            (navigator.share ? '<button class="btn" data-action="share" data-url="'+esc(payload.invite_url)+'">分享</button>' : "") : "") +
           '<button type="button" class="btn" data-action="copy-secret" data-copy="' + esc(payload.invite_code) + '">复制邀请码</button>' +
           '<button type="button" class="btn primary" data-dialog="done">我已保存</button>' +
           "</div></div></div>"
@@ -3231,6 +3464,9 @@ th.right {
 
   // ── bootstrap ─────────────────────────────────────────────────
   function bootstrap() {
+    if (window.BarcodeDetector && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+      $("scan-pair").classList.remove("hidden");
+    }
     var savedTheme = storageGet(localStorage, THEME_KEY);
     if (savedTheme !== "light" && savedTheme !== "dark") {
       savedTheme = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
@@ -3362,8 +3598,15 @@ th.right {
       });
     }
 
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden && state.token) {
+        renderHome();
+        if (state.auto) refreshAll();
+      }
+    });
     setInterval(function () {
       if (state.auto && !document.hidden && state.token && !state.billingDisabled) refreshAll();
+      else if (!document.hidden && state.token) renderHome();
     }, POLL_MS);
 
     renderAll();

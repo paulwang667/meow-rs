@@ -565,6 +565,9 @@ async fn mint_pair_code(f: &Fixture, bearer: &str) -> String {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "pairing code failed: {body}");
+    assert!(body["qr_rows"]
+        .as_array()
+        .is_some_and(|rows| rows.len() >= 21));
     body["pairing_code"].as_str().unwrap().to_owned()
 }
 
@@ -2825,6 +2828,11 @@ async fn self_service_invite_quota_and_anti_abuse() {
         .await;
         assert_eq!(status, StatusCode::OK, "self invite {i} failed: {body}");
         assert!(body["invite_code"].as_str().unwrap().starts_with("inv-"));
+        assert!(body["qr_rows"].is_array());
+        assert!(body["invite_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(body["invite_code"].as_str().unwrap()));
     }
     let (status, body, _) = call(
         &f.router,
@@ -3486,4 +3494,206 @@ async fn console_manages_portal_endpoint_without_restart() {
     assert!(tpl.contains("sni: edge.example.com"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mobile_control_is_owner_only_and_requires_edge_acknowledgement() {
+    let f = fixture();
+    let joined = join_fresh(&f, EDGE1, "mobile-a").await;
+    let dev = joined["device_token"].as_str().unwrap();
+    let (access, _) = pair(&f, &mint_pair_code(&f, dev).await).await;
+    let other = join_fresh(&f, EDGE2, "mobile-b").await;
+    let (foreign, _) = pair(
+        &f,
+        &mint_pair_code(&f, other["device_token"].as_str().unwrap()).await,
+    )
+    .await;
+    let path = "/api/v1/account/edge-control";
+    let beat = "/api/v1/account/edge-heartbeat";
+    let heartbeat = |paused| {
+        json!({"connected":true, "local_paused":false, "remote_paused":paused,
+        "uptime_secs":35, "bytes_relayed":456, "active_streams":0})
+    };
+    let command = |paused| json!({"edge_id":EDGE1,"paused":paused, "accepted_ts_ms":1});
+    let (status, view, _) = call(
+        &f.router,
+        "POST",
+        beat,
+        Some(dev),
+        None,
+        Some(heartbeat(false)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["paused"], false);
+    for token in [dev, foreign.as_str(), "admin-token"] {
+        let (status, _, _) = call(
+            &f.router,
+            "POST",
+            path,
+            Some(token),
+            None,
+            Some(command(true)),
+        )
+        .await;
+        assert!(matches!(
+            status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ));
+    }
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        beat,
+        Some(&access),
+        None,
+        Some(heartbeat(true)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        path,
+        Some(&access),
+        None,
+        Some(command(true)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, view, _) = call(&f.router, "GET", path, Some(&access), None, None).await;
+    assert_eq!(view["edges"][0]["pending"], true);
+    assert_eq!(view["edges"][0]["online"], true);
+    assert_eq!(view["edges"][0]["status"]["bytes_relayed"], 456);
+    let (_, view, _) = call(&f.router, "GET", path, Some(&foreign), None, None).await;
+    assert!(!view.to_string().contains(EDGE1));
+    let (_, view, _) = call(
+        &f.router,
+        "POST",
+        beat,
+        Some(dev),
+        None,
+        Some(heartbeat(false)),
+    )
+    .await;
+    assert_eq!(view["paused"], true);
+    let (_, _, _) = call(
+        &f.router,
+        "POST",
+        beat,
+        Some(dev),
+        None,
+        Some(heartbeat(true)),
+    )
+    .await;
+    let (_, view, _) = call(&f.router, "GET", path, Some(&access), None, None).await;
+    assert_eq!(view["edges"][0]["pending"], false);
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        path,
+        Some(&access),
+        None,
+        Some(command(false)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, view, _) = call(
+        &f.router,
+        "POST",
+        beat,
+        Some(dev),
+        None,
+        Some(heartbeat(true)),
+    )
+    .await;
+    assert_eq!(view["paused"], false);
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/wallet/revoke",
+        Some(&access),
+        None,
+        Some(json!({"edge_id":EDGE1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        beat,
+        Some(dev),
+        None,
+        Some(heartbeat(false)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        path,
+        Some(&access),
+        None,
+        Some(command(false)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn revoked_edge_cannot_rejoin_with_its_spent_invite() {
+    let f = fixture();
+    let code = next_invite_code();
+    f.invites
+        .insert(fresh_invite(&code, "mobile-owner", "mobile-subj"))
+        .unwrap();
+    let join = json!({"invite_code":code, "endpoint_id":EDGE1, "owner_consent":"self-owned","accepts_tos":true});
+    let (status, joined, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/join",
+        None,
+        None,
+        Some(join.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let dev = joined["device_token"].as_str().unwrap();
+    let outstanding_code = mint_pair_code(&f, dev).await;
+    let (access, _) = pair(&f, &mint_pair_code(&f, dev).await).await;
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/wallet/revoke",
+        Some(&access),
+        None,
+        Some(json!({"edge_id":EDGE1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/billing/join",
+        None,
+        None,
+        Some(join),
+    )
+    .await;
+    let (pair_status, _, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/pair",
+        None,
+        None,
+        Some(json!({"pairing_code":outstanding_code})),
+    )
+    .await;
+    assert_eq!(pair_status, StatusCode::UNAUTHORIZED);
+    assert!(!status.is_success());
+    assert!(f
+        .accounts
+        .snapshot()
+        .resolve_device(&hash_invite_code(dev))
+        .is_none());
 }

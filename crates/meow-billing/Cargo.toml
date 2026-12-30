@@ -9,6 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+qrcode = { version = "0.14", default-features = false }
 meow-common = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }

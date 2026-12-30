@@ -1215,9 +1215,11 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
                 .enable_all()
                 .build()?;
             runtime.block_on(async {
-                meow_iroh::edge::run(edge)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))
+                match file_cfg.as_ref() {
+                    Some(file) => meow_iroh::edge::run_enrolled(edge, file).await,
+                    None => meow_iroh::edge::run(edge).await,
+                }
+                .map_err(|e| anyhow::anyhow!("{e}"))
             })
         }
         #[cfg(feature = "iroh")]

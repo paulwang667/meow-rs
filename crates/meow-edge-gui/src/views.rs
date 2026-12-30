@@ -657,7 +657,7 @@ fn main_view(m: &Model) -> Element<Msg> {
     let live = m.edge_status.as_ref();
     let running = live.is_some_and(|s| s.running);
     let paused = live.is_some_and(|s| s.paused);
-    let switch_disabled = m.busy.is_some() || !running;
+    let switch_disabled = m.busy.is_some() || !running || live.is_some_and(|s| s.remote_paused);
 
     let mut switch_side: Vec<Element<Msg>> = vec![switch(running && !paused)
         .label("贡献开关")
@@ -688,6 +688,7 @@ fn main_view(m: &Model) -> Element<Msg> {
     // A paused or reconnecting edge explains itself next to the status line,
     // so the quiet state never looks like missing data or a failure.
     let status_hint = match live {
+        Some(s) if s.running && s.remote_paused => Some("请在门户查看授权和网络状态"),
         Some(s) if s.running && s.paused => Some("打开右侧开关即可继续"),
         Some(s) if s.running && !s.connected => Some("稍候会自动刷新"),
         _ => None,
@@ -1525,6 +1526,28 @@ fn pairing_rows(m: &Model) -> Vec<Element<Msg>> {
                 ),
             ]),
         );
+        if let Ok(qr) = qrcode::QrCode::new(code.as_bytes()) {
+            let size = (qr.width() + 8) as f64 * 4.0;
+            let mut modules = BezPath::new();
+            for y in 0..qr.width() {
+                for x in 0..qr.width() {
+                    if qr[(x, y)] == qrcode::Color::Dark {
+                        let (x, y) = ((x + 4) as f64 * 4.0, (y + 4) as f64 * 4.0);
+                        modules.extend(Rect::new(x, y, x + 4.0, y + 4.0).to_path(0.1));
+                    }
+                }
+            }
+            rows.push(
+                div()
+                    .w(size as f32)
+                    .h(size as f32)
+                    .bg(light_rgb(0xffffff))
+                    .child(path(modules, (size, size), None).color(light_rgb(0x09150d))),
+            );
+            rows.push(secondary_text(
+                "用手机打开贡献者门户，选择「扫码配对」。仅限本人使用，请勿分享。",
+            ));
+        }
         rows.push(secondary_text(if m.pairing_copied {
             "已复制，10 分钟内粘贴到门户即可使用一次。"
         } else {
