@@ -1,6 +1,6 @@
 # SG / JP 跨地区实机验收方案
 
-2026-12-30 · 计划，尚未执行。适用代码为 `codex/geo-p2` 的 `3b5917af`。配套有[执行清单](geo-cross-region-checklist.csv)、[隔离验收及部署边界](geo-p2-isolated.md)、[P1 基线](geo-shadow-canary.md)和[策略](../specs/egress-location-policy.md)。
+2026-12-30 · 实机尚未执行。参见[资源盘点与隔离环境](geo-cross-region-lab.md)。适用代码为 `codex/geo-p2` 的 `3b5917af`。配套有[执行清单](geo-cross-region-checklist.csv)、[隔离验收及部署边界](geo-p2-isolated.md)、[P1 基线](geo-shadow-canary.md)和[策略](../specs/egress-location-policy.md)。
 
 ## 一、当前判断
 
