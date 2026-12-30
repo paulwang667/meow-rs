@@ -76,6 +76,9 @@ struct EdgeEntry {
     /// connection that never authenticates is held in the registry but is
     /// not returned by `edge_snapshot` / `dial`.
     authenticated: bool,
+    /// Digest verified during an opt-in HELLO. Recheck against the current
+    /// admission record on each geo selection to invalidate rotated tokens.
+    geo_token_hash: Option<TokenHash>,
 }
 
 /// The bound half of the gateway: endpoint + accept loop. Created once.
@@ -204,6 +207,8 @@ fn read_admission_file(path: &Path) -> std::result::Result<AdmissionStateFile, S
 /// Shared gateway runtime. Cloned as `Arc` into every `iroh` outbound adapter.
 pub struct IrohGateway {
     secret: SecretKeyBytes,
+    /// Derived once since every geo candidate must match the bound identity.
+    endpoint_id: EndpointId,
     /// `None` = accept any edge (Phase 0 / test mode). `Some` = only ids in
     /// the map may connect. The config parser registers one id per `type: iroh`
     /// proxy as it parses, so the set is complete before the first bind.
@@ -260,6 +265,7 @@ impl IrohGateway {
         });
         Arc::new(Self {
             secret,
+            endpoint_id: SecretKey::from_bytes(&secret).public(),
             allowed,
             admission_store: parking_lot::Mutex::new(None),
             open_timeout,
@@ -513,7 +519,7 @@ impl IrohGateway {
     /// Derive the gateway's stable EndpointId from its secret key — no bind
     /// required. Hand this to edges so they know whom to dial.
     pub fn endpoint_id(&self) -> EndpointId {
-        SecretKey::from_bytes(&self.secret).public()
+        self.endpoint_id
     }
 
     /// Install an already-bound endpoint as this runtime's bound half. Used by
@@ -570,6 +576,7 @@ impl IrohGateway {
                             egress_ip: String::new(),
                             connected_at: Instant::now(),
                             authenticated,
+                            geo_token_hash: None,
                         },
                     );
 
@@ -579,6 +586,7 @@ impl IrohGateway {
                     // lifetime and dispatch by the 2-byte frame header.
                     let ctl_edges = Arc::clone(&edges);
                     let ctl_conn = conn.clone();
+                    let generation = conn.stable_id();
                     tokio::spawn(async move {
                         loop {
                             let Ok(mut recv) = ctl_conn.accept_uni().await else {
@@ -612,18 +620,26 @@ impl IrohGateway {
                                             };
                                             if !token_ok {
                                                 warn!(peer = %id.fmt_short(), "iroh: edge HELLO token rejected");
-                                                ctl_edges.remove(&id);
+                                                ctl_edges.remove_if(&id, |_, e| {
+                                                    e.conn.stable_id() == generation
+                                                });
                                                 ctl_conn.close(0u32.into(), b"bad token");
                                                 return;
                                             }
-                                            if !hello.egress_ip.is_empty() {
-                                                let obs = crate::observability::observability();
-                                                obs.observe_egress(id, &hello.egress_ip);
-                                                obs.recompute_duplicates();
-                                            }
-                                            if let Some(mut entry) = ctl_edges.get_mut(&id) {
+                                            if let Some(mut entry) = ctl_edges
+                                                .get_mut(&id)
+                                                .filter(|e| e.conn.stable_id() == generation)
+                                            {
+                                                entry.geo_token_hash = expected_token
+                                                    .filter(|_| hello.advertises_geo());
                                                 entry.egress_ip = hello.egress_ip.clone();
                                                 entry.authenticated = true;
+                                                if !hello.egress_ip.is_empty() {
+                                                    let obs = crate::observability::observability();
+                                                    obs.observe_egress(id, &hello.egress_ip);
+                                                    drop(entry);
+                                                    obs.recompute_duplicates();
+                                                }
                                                 info!(
                                                     peer = %id.fmt_short(),
                                                     egress = %if hello.egress_ip.is_empty() { "unknown" } else { &hello.egress_ip },
@@ -640,20 +656,21 @@ impl IrohGateway {
                                 wire::CTRL_EGRESS_UPDATE => {
                                     // OBS-03: periodic egress re-probe. Only
                                     // authenticated edges may update their IP.
-                                    let authenticated =
-                                        ctl_edges.get(&id).is_some_and(|e| e.authenticated);
-                                    if !authenticated {
-                                        debug!(peer = %id.fmt_short(), "iroh: egress update from unauthenticated edge");
-                                        continue;
-                                    }
                                     match wire::read_egress_update_body(&mut recv).await {
                                         Ok(ip) if !ip.is_empty() => {
+                                            let Some(mut entry) =
+                                                ctl_edges.get_mut(&id).filter(|e| {
+                                                    e.authenticated
+                                                        && e.conn.stable_id() == generation
+                                                })
+                                            else {
+                                                continue;
+                                            };
+                                            entry.egress_ip = ip.clone();
                                             let obs = crate::observability::observability();
                                             let changed = obs.observe_egress(id, &ip);
+                                            drop(entry);
                                             obs.recompute_duplicates();
-                                            if let Some(mut entry) = ctl_edges.get_mut(&id) {
-                                                entry.egress_ip = ip.clone();
-                                            }
                                             if changed {
                                                 info!(peer = %id.fmt_short(), egress = %ip, "iroh: egress drift via re-probe");
                                             }
@@ -676,14 +693,13 @@ impl IrohGateway {
                     // from deleting a newer connection that reconnected under the
                     // same id.
                     let watch_edges = Arc::clone(&edges);
-                    let watch_stable = conn.stable_id();
                     tokio::spawn(async move {
                         let reason = conn.closed().await;
                         // `stable_id` uniquely identifies the QUIC connection;
                         // only remove if the registry still holds this exact
                         // generation (a reconnected edge may have replaced it).
                         let removed =
-                            watch_edges.remove_if(&id, |_, e| e.conn.stable_id() == watch_stable);
+                            watch_edges.remove_if(&id, |_, e| e.conn.stable_id() == generation);
                         if removed.is_some() {
                             // OBS-04: edge offline alert.
                             crate::observability::observability().emit(
@@ -767,6 +783,46 @@ impl IrohGateway {
         })
     }
 
+    /// Capture the exact live connection under the same registry guard as
+    /// its capability, admission and egress checks. Never fall back to v1.
+    fn checked_geo_connection(&self, id: &EndpointId, ip_digest: &str) -> Option<Connection> {
+        let bound = self.bound.get()?;
+        if bound.endpoint.id() != self.endpoint_id() {
+            return None;
+        }
+        let admission = self.allowed.as_ref()?.get(id)?;
+        let edge = bound.edges.get(id)?;
+        if !edge.authenticated
+            || edge.conn.close_reason().is_some()
+            || !bool::from(edge.geo_token_hash?.ct_eq(&admission.token_hash?))
+            || meow_common::geo::ip_digest(edge.egress_ip.parse().ok()?) != ip_digest
+        {
+            return None;
+        }
+        Some(edge.conn.clone())
+    }
+
+    pub(crate) fn geo_connection(&self, id: &EndpointId, ip_digest: &str) -> Option<usize> {
+        Some(self.checked_geo_connection(id, ip_digest)?.stable_id())
+    }
+
+    pub(crate) async fn dial_geo(
+        &self,
+        id: &EndpointId,
+        target: wire::Target,
+        port: u16,
+        trace_id: [u8; 16],
+        generation: usize,
+        ip_digest: &str,
+    ) -> Result<crate::conn::IrohStreamConn> {
+        let conn = self
+            .checked_geo_connection(id, ip_digest)
+            .filter(|c| c.stable_id() == generation)
+            .ok_or_else(|| MeowError::Proxy("iroh: geo edge no longer eligible".into()))?;
+        self.open_stream(id, conn, target, port, trace_id, Some(ip_digest))
+            .await
+    }
+
     /// Dial one logical TCP flow through edge `id` to `target`.
     pub async fn dial(
         &self,
@@ -788,6 +844,19 @@ impl IrohGateway {
                 ))
             })?;
 
+        self.open_stream(id, conn, target, port, trace_id, None)
+            .await
+    }
+
+    async fn open_stream(
+        &self,
+        id: &EndpointId,
+        conn: Connection,
+        target: wire::Target,
+        port: u16,
+        trace_id: [u8; 16],
+        geo_digest: Option<&str>,
+    ) -> Result<crate::conn::IrohStreamConn> {
         // UP-04/OBS-04: feed the LIVE iroh link type into the relay-ratio
         // window instead of leaving `record_edge_link` injection-only. One
         // sample per proxied connection gives the "relay fallback ratio" the
@@ -808,6 +877,15 @@ impl IrohGateway {
             .map_err(|_| MeowError::Proxy("iroh: open_bi timed out".into()))?
             .map_err(|e| MeowError::Proxy(format!("iroh: open_bi failed: {e}")))?;
 
+        // Opening a stream may block on QUIC flow control. Recheck before
+        // disclosing the destination if the edge changed while waiting.
+        if geo_digest
+            .is_some_and(|digest| self.geo_connection(id, digest) != Some(conn.stable_id()))
+        {
+            return Err(MeowError::Proxy(
+                "iroh: geo edge changed before OPEN".into(),
+            ));
+        }
         let remote_label = format!("{}:{}", target.host(), port);
         wire::write_open(&mut send, &open)
             .await
@@ -912,6 +990,104 @@ pub fn parse_secret_hex(text: &str) -> Result<SecretKeyBytes> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn geo_requires_matching_gateway_token_capability_ip_and_generation() {
+        use iroh::{endpoint::presets::Minimal, RelayMode};
+        use meow_common::geo::ip_digest;
+
+        async fn endpoint(key: u8) -> Endpoint {
+            Endpoint::builder(Minimal)
+                .secret_key(SecretKey::from_bytes(&[key; 32]))
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![wire::ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap()
+        }
+
+        for (key, token, capabilities, eligible) in [
+            (90, Some(hash_token("valid")), 3, true),
+            (90, Some(hash_token("valid")), 1, false),
+            (90, None, 3, false),
+            (91, Some(hash_token("valid")), 3, false),
+        ] {
+            let server = endpoint(key).await;
+            let client = endpoint(92).await;
+            let id = client.id();
+            let address = server.addr();
+            let gateway = IrohGateway::new([90; 32], Some(HashMap::new()), Duration::from_secs(1));
+            gateway.allow_edge_with_token(id, Arc::from("home"), token);
+            gateway.install_endpoint(server);
+            let conn = client.connect(address, wire::ALPN).await.unwrap();
+            let mut send = conn.open_uni().await.unwrap();
+            wire::write_hello(
+                &mut send,
+                &wire::HelloFrame {
+                    version: 1,
+                    egress_ip: "2001:db8:0::1".into(),
+                    capabilities,
+                    proto: "meow-edge/1".into(),
+                    token: "valid".into(),
+                },
+            )
+            .await
+            .unwrap();
+            send.finish().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !gateway
+                    .edge_snapshot()
+                    .iter()
+                    .any(|e| !e.egress_ip.is_empty())
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            let digest = ip_digest("2001:db8::1".parse().unwrap());
+            let generation = gateway.geo_connection(&id, &digest);
+            assert_eq!(generation.is_some(), eligible);
+            if let Some(generation) = generation {
+                let wrong = ip_digest("2001:db8::2".parse().unwrap());
+                assert_eq!(gateway.geo_connection(&id, &wrong), None);
+                for (expected, ip) in [(generation.wrapping_add(1), &digest), (generation, &wrong)]
+                {
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        gateway.dial_geo(
+                            &id,
+                            wire::Target::Ipv4([192, 0, 2, 5]),
+                            443,
+                            [0; 16],
+                            expected,
+                            ip,
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                    assert!(result.is_err());
+                }
+                let mut update = conn.open_uni().await.unwrap();
+                wire::write_egress_update(&mut update, "2001:db8::2")
+                    .await
+                    .unwrap();
+                update.finish().unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while gateway.geo_connection(&id, &wrong) != Some(generation) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(gateway.geo_connection(&id, &digest), None);
+                gateway.allow_edge_with_token(id, Arc::from("home"), Some(hash_token("rotated")));
+                assert_eq!(gateway.geo_connection(&id, &wrong), None);
+            }
+            gateway.shutdown().await;
+        }
+    }
 
     #[test]
     fn admission_register_and_query() {

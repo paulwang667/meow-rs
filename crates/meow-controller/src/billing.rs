@@ -796,6 +796,10 @@ impl ControllerAuthenticityControl {
 }
 
 impl BillingEdgeAuthenticity for ControllerAuthenticityControl {
+    fn unique_geo_ip(&self, edge_id: &str, ip: std::net::IpAddr) -> bool {
+        self.store.unique_geo_ip(edge_id, ip)
+    }
+
     fn policy(&self) -> AuthenticityPolicy {
         self.store.policy()
     }
@@ -1454,10 +1458,51 @@ pub fn build(
         accounts = %cfg.accounts_path().display(),
         "billing ledger, risk controls, rate table, authenticity store, invites and accounts ready"
     );
+    let mut join_router =
+        billing_join_router(api_state.clone()).merge(account_router(api_state.clone()));
+    let mut ingest_router = ingest_router;
+    if let Some(dir) = std::env::var_os("MEOW_GEO_PILOT_DIR") {
+        let dir = PathBuf::from(dir);
+        if !dir.is_absolute()
+            || !dir.is_dir()
+            || ingest_router.is_none()
+            || !api_state.consumption_enabled
+        {
+            return Err(
+                "geo pilot requires a private absolute directory, consumer auth and ingest".into(),
+            );
+        }
+        let evidence = PathBuf::from(
+            std::env::var_os("MEOW_GEO_PATHS_FILE")
+                .ok_or("geo pilot requires a separate MEOW_GEO_PATHS_FILE")?,
+        );
+        let consents = cfg.accounts_path().with_file_name("geo-consents");
+        if !evidence.is_absolute() || !consents.is_dir() {
+            return Err(
+                "geo pilot requires an absolute evidence path and private geo-consents directory"
+                    .into(),
+            );
+        }
+        #[cfg(unix)]
+        for path in [&dir, &consents] {
+            use std::os::unix::fs::MetadataExt;
+            let mode = fs::metadata(path).map_err(|e| e.to_string())?.mode();
+            if mode & 0o022 != 0 {
+                return Err(
+                    "geo config and consent directories must not be group or world writable".into(),
+                );
+            }
+        }
+        let pilot = axum::Extension(meow_billing::geo::GeoPilot::with_files(
+            &dir, &evidence, &consents,
+        ));
+        join_router = join_router.layer(pilot.clone());
+        ingest_router = ingest_router.map(|r| r.layer(pilot));
+    }
     Ok(Some(BillingRuntime {
         ledger,
-        router: billing_router(api_state.clone()),
-        join_router: billing_join_router(api_state.clone()).merge(account_router(api_state)),
+        router: billing_router(api_state),
+        join_router,
         ingest_router,
         queue_capacity: cfg.queue(),
         sweep_interval: cfg.sweep(),

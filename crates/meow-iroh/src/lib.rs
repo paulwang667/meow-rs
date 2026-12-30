@@ -24,6 +24,7 @@ pub mod control;
 pub mod edge;
 pub mod egress;
 pub mod gateway;
+pub mod geo;
 pub mod observability;
 pub mod onboarding;
 pub mod pool;

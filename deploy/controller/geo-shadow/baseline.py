@@ -22,13 +22,19 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def atomic(path, obj, mode=0o600):
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as f:
-        json.dump(obj, f, sort_keys=True)
-        f.flush()
-        os.fchmod(f.fileno(), mode)
-        os.fsync(f.fileno())
-    os.replace(f.name, path)
+def atomic(path, obj, mode=0o600, *, group=None):
+    file = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False)
+    try:
+        with file as f:
+            json.dump(obj, f, sort_keys=True)
+            f.flush()
+            if group is not None:
+                os.fchown(f.fileno(), -1, group)
+            os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+        os.replace(file.name, path)
+    finally:
+        Path(file.name).unlink(missing_ok=True)
 
 
 def captures(raw):

@@ -252,6 +252,10 @@ impl TestAuthenticity {
 }
 
 impl BillingEdgeAuthenticity for TestAuthenticity {
+    fn unique_geo_ip(&self, edge_id: &str, ip: std::net::IpAddr) -> bool {
+        self.inner.unique_geo_ip(edge_id, ip)
+    }
+
     fn policy(&self) -> AuthenticityPolicy {
         self.inner.policy()
     }
@@ -3696,4 +3700,228 @@ async fn revoked_edge_cannot_rejoin_with_its_spent_invite() {
         .snapshot()
         .resolve_device(&hash_invite_code(dev))
         .is_none());
+}
+
+const GEO_PATH: &str = "/api/v2/billing/ingest/edges/authorized";
+const CONSENT: &str = "/api/v1/account/geo-consent";
+
+#[tokio::test]
+async fn geo_v2_requires_ingest_and_explicit_activation() {
+    let f = fixture();
+    assert_eq!(
+        call(&f.router, "GET", GEO_PATH, None, None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&f.router, "GET", GEO_PATH, Some("ingest-token"), None, None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(
+        !call(&f.router, "POST", CONSENT, None, None, Some(json!({})))
+            .await
+            .0
+            .is_success()
+    );
+}
+
+#[tokio::test]
+async fn geo_binding_consent_and_lease_are_independent_from_v1_and_points() {
+    let mut f = fixture();
+    let joined = join_fresh(&f, EDGE1, "geo-owner").await;
+    let dev = joined["device_token"].as_str().unwrap();
+    let (access, _) = pair(&f, &mint_pair_code(&f, dev).await).await;
+    let other = join_fresh(&f, EDGE2, "other").await;
+    let (foreign, _) = pair(
+        &f,
+        &mint_pair_code(&f, other["device_token"].as_str().unwrap()).await,
+    )
+    .await;
+    let (_, cred, _) = call(
+        &f.router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&foreign),
+        None,
+        Some(json!({"label":"geo"})),
+    )
+    .await;
+    let hash = cred["credential_hash"].as_str().unwrap();
+    let owner = f.ownership.get(EDGE1).unwrap().owner_id;
+    let account = f
+        .accounts
+        .snapshot()
+        .find_by_consumer_credential(hash)
+        .unwrap()
+        .account_id
+        .clone();
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let dir = tempfile::tempdir().unwrap();
+    f.router = f
+        .router
+        .layer(axum::Extension(meow_billing::geo::GeoPilot::new(
+            dir.path(),
+        )));
+    let write = |name: &str, value: &Value| {
+        std::fs::write(dir.path().join(name), value.to_string()).unwrap();
+    };
+    let mut policy = json!({"geo_dispatch":false,"geo_credit":false,"gateway_id":GATEWAY,
+        "accounts":[account],"devices":[{"edge_id":EDGE1,"owner_id":owner,"accepted_ts_ms":1}],
+        "targets":["127.0.0.1:9099"],"approved_p1_end":time-60});
+    write("policy.json", &policy);
+    let mut report = json!({"state":"OBSERVING","checks_to_review":[],"start":time-60-604800,
+       "end":time-60,"last":time-65,"max_gap_s":30,"samples":21000,"pilots":{"first":{"proofs":3},"second":{"proofs":2}}});
+    write("final.json", &report);
+    let proof = json!({"gateway_id":GATEWAY,"at":time,"paths":[{"edge_id":EDGE1,"owner_id":owner,
+        "accepted_ts_ms":1,"country":"SG","kind":"datacenter","egress_ip":"203.0.113.11",
+        "epoch":"one","evidence_id":"proof1","verified_at":time,"valid_until":time+300}]});
+    write("paths.json", &proof);
+    f.state
+        .authenticity
+        .report(EDGE1, "203.0.113.11", "gw", time * 1000)
+        .unwrap();
+    let version = f.state.authenticity.policy().terms_version;
+    f.state
+        .authenticity
+        .accept_terms(EDGE1, &version, "device", time * 1000)
+        .unwrap();
+    let v1 = || {
+        call(
+            &f.router,
+            "GET",
+            "/api/v1/billing/ingest/edges/authorized",
+            Some("ingest-token"),
+            None,
+            None,
+        )
+    };
+    let before = v1().await.1;
+    let control = "/api/v1/account/edge-control";
+    let consent = |enabled| json!({"edge_id":EDGE1,"accepted_ts_ms":1,"version":"geo-pilot-v1","enabled":enabled,"revision":"initial"});
+    let (_, view, _) = call(&f.router, "GET", control, Some(&access), None, None).await;
+    assert_eq!(view["edges"][0]["geo"]["consented"], false);
+    let path=format!("{GEO_PATH}?version=2&gateway_id={GATEWAY}&nonce=0123456789abcdef0123456789abcdef&credential_hash={hash}");
+    let get = || call(&f.router, "GET", &path, Some("ingest-token"), None, None);
+    assert!(!get().await.0.is_success());
+    policy["geo_dispatch"] = json!(true);
+    write("policy.json", &policy);
+    assert!(!get().await.0.is_success());
+    report["state"] = json!("REVIEW");
+    write("final.json", &report);
+    assert!(!get().await.0.is_success(), "REVIEW alone cannot open P2");
+    use sha2::{Digest, Sha256};
+    write(
+        "approval.json",
+        &json!({"approved_at":time,"report_sha256":hex::encode(Sha256::digest(report.to_string())),
+        "gateway_id":GATEWAY,"ingest_sha256":hex::encode(Sha256::digest("ingest-token"))}),
+    );
+    assert_eq!(get().await.1["edges"], json!([]));
+    for token in [dev, &foreign] {
+        assert!(!call(
+            &f.router,
+            "POST",
+            CONSENT,
+            Some(token),
+            None,
+            Some(consent(true))
+        )
+        .await
+        .0
+        .is_success());
+    }
+    let mut stale = consent(true);
+    stale["accepted_ts_ms"] = json!(2);
+    assert!(
+        !call(&f.router, "POST", CONSENT, Some(&access), None, Some(stale))
+            .await
+            .0
+            .is_success()
+    );
+    assert_eq!(
+        call(
+            &f.router,
+            "POST",
+            CONSENT,
+            Some(&access),
+            None,
+            Some(consent(true))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    policy["targets"] = json!(["[::ffff:192.0.2.1]:443"]);
+    write("policy.json", &policy);
+    assert!(
+        !get().await.0.is_success(),
+        "mapped addresses cannot prove IPv6"
+    );
+    policy["targets"] = json!(["127.0.0.1:9099"]);
+    write("policy.json", &policy);
+    let snapshot = get().await.1;
+    assert_eq!(snapshot["edges"][0]["edge_id"], EDGE1, "{snapshot}");
+    assert_eq!(snapshot["credit_enabled"], false);
+    assert!(!snapshot.to_string().contains("203.0.113.11"));
+    assert_eq!(v1().await.1, before);
+    let hold = |paused| json!({"edge_id":EDGE1,"accepted_ts_ms":1,"paused":paused});
+    for paused in [true, false] {
+        assert_eq!(
+            call(
+                &f.router,
+                "POST",
+                control,
+                Some(&access),
+                None,
+                Some(hold(paused))
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            get().await.1["edges"].as_array().unwrap().is_empty(),
+            paused
+        );
+    }
+    policy["geo_credit"] = json!(true);
+    write("policy.json", &policy);
+    assert!(!get().await.0.is_success());
+    policy["geo_credit"] = json!(false);
+    write("policy.json", &policy);
+    assert_eq!(
+        call(
+            &f.router,
+            "POST",
+            CONSENT,
+            Some(&access),
+            None,
+            Some(consent(false))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(get().await.1["edges"], json!([]));
+    assert_eq!(
+        call(
+            &f.router,
+            "POST",
+            CONSENT,
+            Some(&access),
+            None,
+            Some(consent(true))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    report["last"] = json!(time - 64);
+    write("final.json", &report);
+    assert!(!get().await.0.is_success());
+    assert_eq!(f.ledger.counters().settled_events, 0);
+    assert_eq!(f.ledger.counters().open_reservations, 0);
 }

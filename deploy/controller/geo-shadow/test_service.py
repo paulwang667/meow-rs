@@ -100,3 +100,40 @@ class ServiceTests(unittest.TestCase):
         self.m.tick(NOW+6)
         self.assertFalse(self.m.engine.views(NOW+6)["a"]["candidate"])
         self.assertNotIn("a", self.m.engine.verified)
+
+    def test_opt_in_p2_projection_is_private_and_bound_to_verified_input(self):
+        from baseline import sha
+        from unittest.mock import patch
+        current = ("edge", "owner", 7)
+        gateway = sha(b"gateway")
+        binding = sha(json.dumps(current).encode())
+        identity = sha(b"edge")
+        self.ctx["gateway"] = self.body["gateway"] = self.m.cfg["gateway"] = gateway
+        self.m.cfg["pilots"]["a"].update(identity=identity, binding=binding)
+        self.ctx["rows"]["a"].update(identity=identity, binding=binding)
+        self.body["identity"] = identity
+        atomic(self.root/"context.json", self.ctx)
+        tickets = self.issue()
+        for site in ("cp", "www"):
+            self.m.call(site,"observe","", {"ticket":tickets[site]},SG,NOW)
+        private = self.root/"paths.json"
+        with patch("service.SOCKET", self.root/"observer.sock"):
+            self.m.tick(NOW+1)
+            self.assertFalse(private.exists())
+            self.m.cfg["p2_export"] = dict(gateway_id="gateway", devices={
+                "a":dict(edge_id="edge",owner_id="owner",accepted_ts_ms=7)})
+            self.m.tick(NOW+2)
+            result = json.loads(private.read_text())
+            self.assertEqual(result["paths"][0]["egress_ip"], SG)
+            self.assertEqual(result["paths"][0]["country"], "SG")
+            self.assertEqual(result["at"], NOW)
+            self.assertEqual(private.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn(SG, (self.root/"events.jsonl").read_text())
+            self.m.cfg["p2_export"]["devices"]["a"]["accepted_ts_ms"] += 1
+            self.m.tick(NOW+3)
+            self.assertEqual(json.loads(private.read_text())["paths"], [])
+            self.m.cfg["p2_export"]["devices"]["a"]["accepted_ts_ms"] = 7
+            self.ctx["rows"]["a"]["remote_pause"] = True
+            atomic(self.root/"context.json", self.ctx)
+            self.m.tick(NOW+4)
+            self.assertEqual(json.loads(private.read_text())["paths"], [])

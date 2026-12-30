@@ -135,3 +135,209 @@ test('page loads no external assets and uses no inline event handlers', () => {
   assert.doesNotMatch(html, /<link[^>]+rel="stylesheet"[^>]+href="https?:/i);
   assert.doesNotMatch(html, /\son(?:click|submit|change|input)=/i);
 });
+
+// Exercise the real device renderer, confirmation dialog and authenticated POST
+// without booting the polling loop or contacting a controller.
+function pilotPortal() {
+  const edge = { edge_id: 'edge-x', accepted_ts_ms: 1234, active: true, eligibility: { status: 'ineligible' } };
+  const geo = { version: 'geo-pilot-v1', revision: 'initial', consented: false, country: 'SG', kind: 'datacenter',
+    verified_at: 1760000000, available: false, credit_enabled: false };
+  const item = { ...edge, geo, online: true, paused: false, status: { connected: true, uptime_secs: 80, active_streams: 0 } };
+  const requests = [], root = {}, form = {}, cancel = { focus() { root.cancelFocused = true; } };
+  root.querySelector = () => ({
+    parentNode: { addEventListener() {} },
+    querySelector(selector) {
+      if (selector === '.dialog-form') return form;
+      if (selector === '[data-dialog="cancel"]') return cancel;
+      return null;
+    }
+  });
+  const ctx = vm.createContext({
+    document: { getElementById: () => root, addEventListener() {}, removeEventListener() {} },
+    fetch: async (path, init) => {
+      requests.push({ path, method: init.method, auth: init.headers.Authorization, body: JSON.parse(init.body) });
+      return { ok: true, headers: { get: () => 'application/json' }, json: async () => ({ enabled: JSON.parse(init.body).enabled }) };
+    }
+  });
+  vm.runInContext(script.slice(script.indexOf('"use strict";'), script.indexOf('  if (document.readyState')), ctx);
+  ctx.toast = () => {};
+  ctx.refreshAll = async () => {};
+  Object.assign(ctx.state, { token: 'session', accessExpiresAt: Date.now() + 300000,
+    controlReadAt: Date.now(), controls: { edges: [item] }, edges: { edges: [edge] } });
+  function click(action) {
+    const button = ctx.deviceBlock(edge, true).match(new RegExp('<button [^>]*data-action="' + action + '"[^>]*>'));
+    assert.ok(button, 'missing ' + action);
+    assert.doesNotMatch(button[0], /disabled/);
+    const dataset = Object.fromEntries(Array.from(button[0].matchAll(/data-(\w+)="([^"]*)"/g), m => [m[1], m[2]]));
+    return ctx.handleAction({ dataset });
+  }
+  return { edge, geo, item, root, requests, ctx, click, render: () => ctx.deviceBlock(edge, true),
+    confirm: () => form.onsubmit({ preventDefault() {} }), cancel: () => cancel.onclick() };
+}
+
+test('pilot status separates verified country, network type and residential eligibility', () => {
+  const { render, edge, item, ctx, geo } = pilotPortal();
+  assert.match(render(), /住宅资格异常/);
+  assert.match(render(), /SG.*数据中心/);
+  assert.ok(render().includes(ctx.fmtTime(geo.verified_at * 1000)));
+  assert.match(render(), /未加入.*不计积分/);
+  Object.assign(geo, { kind: 'unknown', available: true, consented: true });
+  assert.match(render(), /SG.*类型未识别.*可参与受控测试/);
+  item.paused = true;
+  assert.doesNotMatch(render(), /可参与受控测试/);
+  item.paused = false;
+  Object.assign(geo, { country: null, verified_at: null });
+  assert.match(render(), /地区待核验/);
+  assert.doesNotMatch(render(), /可参与受控测试/);
+  edge.active = false;
+  assert.doesNotMatch(render(), /geo-consent/);
+});
+
+test('old controllers, mismatched bindings and unsupported pilots keep the original controls', () => {
+  const { render, geo, item } = pilotPortal();
+  for (const value of [null, undefined, { ...geo, version: 'future' }, { ...geo, credit_enabled: true }]) {
+    item.geo = value;
+    assert.doesNotMatch(render(), /地区出口|geo-consent/);
+    assert.match(render(), /暂停贡献/);
+  }
+  item.geo = geo;
+  item.accepted_ts_ms++;
+  assert.doesNotMatch(render(), /geo-consent/);
+});
+
+test('joining needs informed confirmation for this device and does not resume contribution', async () => {
+  const p = pilotPortal();
+  p.item.paused = true;
+  const aborted = p.click('geo-consent');
+  assert.ok(p.root.cancelFocused);
+  for (const phrase of ['edge-x', 'SG', '数据中心', '网络授权', '云主机', '费用', '受控', '不计积分', '住宅', '暂停']) {
+    assert.ok(p.root.innerHTML.includes(phrase), 'missing ' + phrase);
+  }
+  p.cancel();
+  await aborted;
+  assert.equal(p.requests.length, 0);
+  const accepted = p.click('geo-consent');
+  p.confirm();
+  await accepted;
+  assert.deepEqual(p.requests, [{ path: '/api/v1/account/geo-consent', method: 'POST', auth: 'Bearer session',
+    body: { edge_id: 'edge-x', accepted_ts_ms: 1234, version: 'geo-pilot-v1', revision: 'initial', enabled: true } }]);
+  assert.equal(p.item.paused, true);
+});
+
+test('pilot withdrawal stays available offline and while terms or contribution are on hold', async () => {
+  const p = pilotPortal();
+  p.geo.consented = true;
+  p.geo.revision = 'a'.repeat(32);
+  p.ctx.state.termsBlocked = true;
+  Object.assign(p.item, { online: false, paused: true, status: null });
+  assert.match(p.render(), /撤回同意/);
+  const pending = p.click('geo-consent');
+  p.confirm();
+  await pending;
+  assert.deepEqual(p.requests.map(r => [r.path, r.body]), [['/api/v1/account/geo-consent',
+    { edge_id: 'edge-x', accepted_ts_ms: 1234, version: 'geo-pilot-v1', revision: 'a'.repeat(32), enabled: false }]]);
+});
+
+test('a consent revision is mandatory only for joining', async () => {
+  const p = pilotPortal();
+  for (const revision of [undefined, null, '', 'initial ', '0'.repeat(31), 'g'.repeat(32), ['initial']]) {
+    p.geo.revision = revision;
+    assert.match(p.render(), /data-action="geo-consent"[^>]*disabled/);
+  }
+  delete p.geo.revision;
+  p.geo.consented = true;
+  const pending = p.click('geo-consent');
+  p.confirm();
+  await pending;
+  assert.equal(p.requests[0].body.enabled, false);
+  assert.ok(!('revision' in p.requests[0].body));
+});
+
+test('an intervening grant and withdrawal invalidates the old confirmation even if still opted out', async () => {
+  const p = pilotPortal();
+  const old = p.click('geo-consent');
+  p.geo.revision = '0123456789abcdef0123456789abcdef';
+  p.confirm();
+  await old;
+  assert.equal(p.requests.length, 0);
+  // An old click event queued before the controls refreshed must not adopt the new revision.
+  await p.ctx.handleAction({ dataset: { action: 'geo-consent', id: 'edge-x', agreement: '1234',
+    enabled: 'true', revision: 'initial' } });
+  assert.equal(p.root.innerHTML, '');
+  const fresh = p.click('geo-consent');
+  p.confirm();
+  await fresh;
+  assert.deepEqual(p.requests.map(r => r.body.revision), [p.geo.revision]);
+});
+
+test('a rejected grant is never replayed with a refreshed revision', async () => {
+  const p = pilotPortal();
+  const sent = [];
+  p.ctx.fetch = async (path, init) => {
+    sent.push(JSON.parse(init.body).revision);
+    p.geo.revision = 'b'.repeat(32);
+    return { ok: false, status: 409, headers: { get: () => 'application/json' }, json: async () => ({ error: 'geo_version' }) };
+  };
+  const pending = p.click('geo-consent');
+  p.confirm();
+  await assert.rejects(pending, { status: 409 });
+  assert.deepEqual(sent, ['initial']);
+});
+
+test('an open pilot confirmation cannot carry across a session or binding change', async () => {
+  for (const change of [p => p.ctx.state.session++, p => p.item.accepted_ts_ms++, p => p.ctx.state.termsBlocked = true]) {
+    const p = pilotPortal();
+    const pending = p.click('geo-consent');
+    change(p);
+    p.confirm();
+    await pending;
+    assert.equal(p.requests.length, 0);
+  }
+});
+
+test('resume dialog names the current network and risk without modifying pilot consent', async () => {
+  const p = pilotPortal();
+  p.item.paused = true;
+  const pending = p.click('hold-edge');
+  assert.match(p.root.innerHTML, /SG.*数据中心.*费用/);
+  assert.doesNotMatch(p.root.innerHTML, /家庭宽带/);
+  p.confirm();
+  await pending;
+  assert.deepEqual(p.requests[0].body, { edge_id: 'edge-x', accepted_ts_ms: 1234, paused: false });
+});
+
+test('pilot checks network and availability again when the controller snapshot changes', async () => {
+  const p = pilotPortal();
+  const pending = p.click('geo-consent');
+  p.geo.kind = 'business';
+  p.confirm();
+  await pending;
+  assert.equal(p.requests.length, 0);
+  Object.assign(p.geo, { available: true, consented: true, country: '<SG>' });
+  assert.doesNotMatch(p.render(), /<SG>|可参与受控测试/);
+  p.geo.country = 'SG';
+  p.ctx.state.controlReadAt = 0;
+  assert.doesNotMatch(p.render(), /可参与受控测试/);
+  assert.match(p.render(), /撤回同意/);
+});
+
+test('no success message on an inconsistent consent response', async () => {
+  const p = pilotPortal();
+  const notices = [];
+  p.ctx.toast = (message, kind) => notices.push(kind);
+  p.ctx.fetch = async () => ({ ok: true, headers: { get: () => 'application/json' }, json: async () => ({ enabled: false }) });
+  const pending = p.click('geo-consent');
+  p.confirm();
+  await pending;
+  assert.deepEqual(notices, ['error']);
+  assert.equal(p.geo.consented, false);
+});
+
+test('device details show pilot pause and consent independently, even before opting in', () => {
+  const p = pilotPortal();
+  p.item.paused = true;
+  assert.match(p.render(), /未加入.*暂停状态.*远程已暂停/);
+  assert.match(p.render(), /出口地区.*SG.*网络类型.*数据中心/);
+  p.item.pending = true;
+  assert.match(p.render(), /暂停状态.*等待设备确认/);
+});

@@ -665,6 +665,15 @@ impl EdgeAuthenticityStore {
         self.read().terms.get(edge_id).cloned()
     }
 
+    pub fn unique_geo_ip(&self, edge_id: &str, ip: std::net::IpAddr) -> bool {
+        let state = self.read();
+        let mut same = state
+            .records
+            .values()
+            .filter(|r| r.egress_ip.parse::<std::net::IpAddr>() == Ok(ip));
+        same.next().is_some_and(|r| r.edge_id == edge_id) && same.next().is_none()
+    }
+
     pub fn record(&self, edge_id: &str) -> Option<EdgeEligibilityView> {
         self.read().records.get(edge_id).map(record_view)
     }

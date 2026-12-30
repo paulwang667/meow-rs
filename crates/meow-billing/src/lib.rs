@@ -11,6 +11,7 @@ pub mod account_experience;
 pub mod api;
 pub use api::PortalConfig;
 pub mod authenticity;
+pub mod geo;
 pub mod ledger;
 pub mod model;
 pub mod onboarding;

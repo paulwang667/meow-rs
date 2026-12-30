@@ -312,6 +312,11 @@ impl From<AuthenticityError> for AuthenticityControlError {
 /// Production wires the durable [`EdgeAuthenticityStore`]; mutations persist
 /// before returning and surface storage failures.
 pub trait BillingEdgeAuthenticity: Send + Sync {
+    /// Geo requires exact address equality and independent duplicate protection.
+    fn unique_geo_ip(&self, _edge_id: &str, _ip: std::net::IpAddr) -> bool {
+        false
+    }
+
     fn policy(&self) -> AuthenticityPolicy;
     fn record(&self, edge_id: &str) -> Option<EdgeEligibilityView>;
     fn records(&self) -> Vec<EdgeEligibilityView>;
@@ -357,6 +362,10 @@ pub trait BillingEdgeAuthenticity: Send + Sync {
 }
 
 impl BillingEdgeAuthenticity for EdgeAuthenticityStore {
+    fn unique_geo_ip(&self, edge_id: &str, ip: std::net::IpAddr) -> bool {
+        EdgeAuthenticityStore::unique_geo_ip(self, edge_id, ip)
+    }
+
     fn policy(&self) -> AuthenticityPolicy {
         EdgeAuthenticityStore::policy(self)
     }
@@ -3084,6 +3093,7 @@ async fn post_ingest_edge_egress(
 /// controller merges it only when `billing.ingest_token` is configured.
 pub fn billing_ingest_router(state: BillingIngestState) -> Router {
     Router::new()
+        .route(meow_common::geo::V2_PATH, get(crate::geo::authorized))
         .route("/api/v1/billing/ingest/reserve", post(post_ingest_reserve))
         .route(
             "/api/v1/billing/ingest/finalize",

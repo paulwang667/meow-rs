@@ -35,6 +35,7 @@ struct Report {
 
 pub(super) fn router() -> Router<BillingApiState> {
     Router::new()
+        .route("/api/v1/account/geo-consent", post(geo_consent))
         .route("/api/v1/account/edge-heartbeat", post(heartbeat))
         .route("/api/v1/account/edge-control", get(list).post(set_hold))
         .layer(Extension(Live::default()))
@@ -74,17 +75,20 @@ async fn heartbeat(
 }
 
 async fn list(
+    pilot: Option<Extension<crate::geo::GeoPilot>>,
     State(state): State<BillingApiState>,
     Extension(live): Extension<Live>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let scope = require_account(&headers, &state, false)?;
-    let holds = state.accounts.snapshot().edge_holds;
+    let accounts = state.accounts.snapshot();
+    let holds = &accounts.edge_holds;
     let now = now_ms();
     let records = state.ownership.list();
-    let mut reports = live.lock();
-    reports.retain(|_, r| now.saturating_sub(r.seen) < 86_400_000);
-    let edges: Vec<_> = records
+    let edges: Vec<_> = {
+        let mut reports = live.lock();
+        reports.retain(|_, r| now.saturating_sub(r.seen) < 86_400_000);
+        records
         .into_iter()
         .filter(|e| e.owner_id == scope.owner_id && e.active)
         .map(|e| {
@@ -94,11 +98,30 @@ async fn list(
             let pending = report.map_or(paused, |r| {
                 r.status.remote_paused != paused || (paused && r.status.active_streams != 0)
             });
-            json!({"edge_id":e.edge_id,"accepted_ts_ms":e.accepted_ts_ms,"online":online,
+            let item = json!({"edge_id":e.edge_id,"accepted_ts_ms":e.accepted_ts_ms,"online":online,
                "paused":paused,"pending":pending,"seen_ts_ms":report.map(|r|r.seen),
-               "status":report.map(|r|&r.status)})
+               "status":report.map(|r|&r.status)});
+            (e,paused,item)
         })
-        .collect();
+        .collect()
+    };
+    let edges = if let Some(Extension(pilot)) = pilot {
+        tokio::task::spawn_blocking(move || {
+            edges
+                .into_iter()
+                .map(|(e, paused, mut item)| {
+                    if let Some(v) = pilot.view(&e, paused, &state, &accounts) {
+                        item["geo"] = v;
+                    }
+                    item
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "geo_read_error"))?
+    } else {
+        edges.into_iter().map(|(_, _, item)| item).collect()
+    };
     Ok(Json(json!({"edges":edges})))
 }
 
@@ -111,6 +134,7 @@ struct Command {
 }
 
 async fn set_hold(
+    pilot: Option<Extension<crate::geo::GeoPilot>>,
     State(state): State<BillingApiState>,
     headers: HeaderMap,
     Json(cmd): Json<Command>,
@@ -139,6 +163,9 @@ async fn set_hold(
             Ok(())
         })
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "account_storage_error"))?;
+    if let Some(pilot) = pilot {
+        pilot.invalidate(&edge.edge_id);
+    }
     audit(
         &state,
         &account_actor(&scope),
@@ -148,4 +175,50 @@ async fn set_hold(
         Some(json!({"paused":cmd.paused})),
     );
     Ok(Json(json!({"paused":cmd.paused})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GeoConsent {
+    edge_id: String,
+    accepted_ts_ms: u64,
+    version: String,
+    revision: Option<String>,
+    enabled: bool,
+}
+
+async fn geo_consent(
+    State(state): State<BillingApiState>,
+    pilot: Option<Extension<crate::geo::GeoPilot>>,
+    headers: HeaderMap,
+    Json(cmd): Json<GeoConsent>,
+) -> Result<Json<Value>, ApiError> {
+    let Extension(pilot) = pilot.ok_or(ApiError(StatusCode::NOT_FOUND, "geo_disabled"))?;
+    let scope = require_account(&headers, &state, cmd.enabled)?;
+    if cmd.enabled && cmd.version != meow_common::geo::POLICY {
+        return Err(ApiError(StatusCode::CONFLICT, "geo_version"));
+    }
+    let e = state
+        .ownership
+        .get(&cmd.edge_id)
+        .filter(|e| {
+            e.active && e.owner_id == scope.owner_id && e.accepted_ts_ms == cmd.accepted_ts_ms
+        })
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "edge_not_found"))?;
+    let enabled = cmd.enabled;
+    let binding = e.clone();
+    tokio::task::spawn_blocking(move || {
+        pilot.set_consent(&binding, enabled, cmd.revision.as_deref())
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "geo_storage_error"))??;
+    audit(
+        &state,
+        &account_actor(&scope),
+        "billing.account.geo.consent",
+        &e.edge_id,
+        "ok",
+        Some(json!({"enabled":enabled,"version":cmd.version,"accepted_ts_ms":e.accepted_ts_ms})),
+    );
+    Ok(Json(json!({"enabled":enabled})))
 }

@@ -21,6 +21,70 @@ use serde::{Deserialize, Serialize};
 
 use crate::routes::AppState;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeoCheck {
+    country: String,
+    target: std::net::SocketAddr,
+    user: String,
+    password: String,
+    #[serde(default)]
+    residential: bool,
+}
+
+/// The only P2 ingress. Require admin auth even on a loopback-only controller.
+/// Both test credentials and the operator's switch are independent of v1.
+pub async fn geo_check(State(state): State<Arc<AppState>>, Json(req): Json<GeoCheck>) -> Response {
+    use meow_iroh::geo::{GeoDispatcher, GeoRequest};
+    static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    if state.secret.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if std::env::var("MEOW_GEO_CHECK").as_deref() != Ok("1") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(_permit) = LIMIT.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    if req.user.len() > 80
+        || req.password.len() > 128
+        || !meow_iroh::acl::check_ip(req.target.ip(), req.target.port()).is_allowed()
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(gateway) = meow_iroh::gateway_global() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(Ok(Some(cfg))) =
+        tokio::task::spawn_blocking(meow_iroh::RemoteBillingConfig::from_env).await
+    else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(dispatcher) = GeoDispatcher::from_remote(Arc::clone(gateway), &cfg) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let request = GeoRequest {
+        country: &req.country,
+        target: req.target,
+        residential: req.residential,
+        strict_edge: None,
+    };
+    match dispatcher
+        .check_echo(request, &req.user, &req.password)
+        .await
+    {
+        Ok(_) => {
+            Json(serde_json::json!({"country":req.country,"echo_bytes":32,"credit_enabled":false}))
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error":err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
 /// One connected edge, as seen by the gateway registry.
 #[derive(Debug, Serialize)]
 pub struct EdgeState {
@@ -801,6 +865,19 @@ mod tests {
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn geo_check_refuses_a_gateway_without_admin_auth() {
+        let state = state_with_pool();
+        let (status, _) = send_post_json(
+            &state,
+            "/api/iroh/geo/check",
+            serde_json::json!({"country":"SG","target":"127.0.0.1:9999",
+            "user":"cred_fixture","password":"fixture"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

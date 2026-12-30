@@ -1457,6 +1457,8 @@ th.right {
 .device-line .hint { margin:8px 0; }
 .device-line .hint strong { font-size:15px; color:var(--ink); }
 .device-line .mono { font-size:14px; }
+.geo-pilot { background:var(--bg); border:1px solid var(--line); border-radius:12px; margin-top:12px; padding:12px; }
+.geo-pilot .kv { grid-template-columns:6em 1fr; }
 .edge-note { color:var(--warn-ink); background:var(--warn-soft); padding:10px 12px; border-radius:10px; font-size:13px; }
 .shortcuts { justify-content:flex-start; }
 .qr { background:white; display:block; width:180px; max-width:100%; margin:14px auto; }
@@ -1844,6 +1846,10 @@ th.right {
     "invite_bootstrap_unavailable": "运营尚未配置自助邀请入口",
     "edge_revoked_cleanup_failed": "授权已撤销，设备凭证清理失败。请在账号与安全中检查。",
     "edge_not_found": "设备授权已变更，请刷新列表。",
+    "geo_version": "试点授权版本已变化，请刷新后重新确认",
+    "geo_unavailable": "当前设备暂不可参与地区出口试点",
+    "geo_storage_error": "无法保存试点同意，请刷新核对",
+    "geo_disabled": "地区出口试点暂未开放",
     "announcement_version_exists": "该版本号已发布"
   };
 
@@ -2074,7 +2080,7 @@ th.right {
         }
         done(result);
       };
-      var firstInput = modal.querySelector("input, select");
+      var firstInput = modal.querySelector(opts.focusCancel ? '[data-dialog="cancel"]' : "input, select");
       try { (firstInput || modal.querySelector("button[type=submit]")).focus(); } catch (e) { /* ignore */ }
     });
   }
@@ -2571,10 +2577,70 @@ th.right {
     return '<svg class="qr" role="img" aria-label="'+esc(label)+'" viewBox="0 0 '+size+' '+size+'" shape-rendering="crispEdges"><path fill="#081411" d="'+path+'"/></svg>';
   }
 
-  function deviceBlock(edge, detailed) {
-    var item = safeArray((state.controls || {}).edges).find(function(e) {
-      return e.edge_id === edge.edge_id && e.accepted_ts_ms === edge.accepted_ts_ms;
+  function edgeControl(id, agreement) {
+    return safeArray((state.controls || {}).edges).find(function(e) {
+      return e.edge_id === id && e.accepted_ts_ms === agreement;
     });
+  }
+
+  function geoPilot(item) {
+    var geo = item && item.geo;
+    return geo && geo.version === "geo-pilot-v1" && geo.credit_enabled === false &&
+      typeof geo.consented === "boolean" ? geo : null;
+  }
+
+  function consentRevision(geo) {
+    var revision = geo.revision;
+    return typeof revision === "string" && (revision === "initial" || /^[0-9a-fA-F]{32}$/.test(revision)) ?
+      revision : undefined;
+  }
+
+  function geoCountry(geo) {
+    return typeof geo.country === "string" && /^[A-Z]{2}$/.test(geo.country) &&
+      Number.isSafeInteger(geo.verified_at) && geo.verified_at > 0 ? geo.country : null;
+  }
+
+  function geoKind(geo) {
+    return geo.kind !== "unknown" && Object.hasOwn(NETWORK_TEXT, geo.kind) ? NETWORK_TEXT[geo.kind] : "类型未识别";
+  }
+
+  function geoNetwork(geo) {
+    return (geoCountry(geo) || "地区待核验") + " · " + geoKind(geo);
+  }
+
+  function geoBlock(item, geo, fresh) {
+    var country = geoCountry(geo);
+    var revision = consentRevision(geo);
+    var pause = "未暂停";
+    if (item.pending) pause = "等待设备确认";
+    else if (item.paused) pause = "远程已暂停";
+    else if (!fresh || !item.status) pause = "待确认";
+    else if (item.status.local_paused) pause = "本机已暂停";
+    var status = "暂不可用";
+    if (state.termsBlocked) status = "请先同意平台条款";
+    else if (!geo.consented && !revision) status = "授权版本未知，请刷新";
+    else if (!geo.consented) status = "需单独同意";
+    else if (!country) status = "地区待核验";
+    else if (!fresh || !item.status || !item.status.connected) status = "连接待确认";
+    else if (!item.pending && !item.paused && !item.status.local_paused && geo.available === true) status = "可参与受控测试";
+    return '<section class="geo-pilot"><div class="split"><b>通用地区出口试点</b>' +
+      badge(geo.consented ? "info" : "neutral", geo.consented ? "已同意" : "未加入") + '</div>' +
+      kv("出口地区", esc(country || "地区待核验")) +
+      kv("网络类型", esc(geoKind(geo))) +
+      kv("核验时间", esc(fmtTime(geo.verified_at * 1000))) +
+      kv("暂停状态", esc(pause)) +
+      kv("服务状态", esc(status)) +
+      '<div class="split"><span class="hint">仅限指定目标，不计积分</span>' +
+      '<button class="btn" data-action="geo-consent" data-id="' + esc(item.edge_id) +
+      '" data-agreement="' + esc(item.accepted_ts_ms) + '" data-enabled="' + !geo.consented + '"' +
+      ' data-revision="' + esc(revision) + '"' +
+      (!geo.consented && (state.termsBlocked || !revision) ? " disabled" : "") + '>' +
+      (geo.consented ? "撤回同意" : "了解并加入") + '</button></div></section>';
+  }
+
+  function deviceBlock(edge, detailed) {
+    var item = edgeControl(edge.edge_id, edge.accepted_ts_ms);
+    var geo = edge.active && geoPilot(item);
     var data = item && item.status;
     var fresh = item && item.online && Date.now() - state.controlReadAt < 35000;
     var title = "未收到心跳", tone = "neutral", detail = "请更新并启动桌面服务。";
@@ -2588,7 +2654,7 @@ th.right {
       else if (data.local_paused) title = "本机已暂停";
       else if (item.paused) title = "远程已暂停";
       else if (!data.connected) title = "网关未连接";
-      else if (edge.eligibility && edge.eligibility.status !== "eligible") title = "资格异常";
+      else if (edge.eligibility && edge.eligibility.status !== "eligible") title = geo ? "住宅资格异常" : "资格异常";
       else { title = "运行中"; tone = "ok"; }
       detail = "服务已运行 " + Math.floor(data.uptime_secs / 3600) + " 小时 " +
         Math.floor(data.uptime_secs / 60 % 60) + " 分钟 · 当前 " + Number(data.active_streams) + " 条连接";
@@ -2607,7 +2673,8 @@ th.right {
     if (detailed && edge.active) buttons += '<button class="btn danger" data-action="revoke-edge" data-id="'+esc(edge.edge_id)+'">撤销授权</button>';
     return '<article class="device-line"><div class="split"><b class="mono">'+esc(shortId(edge.edge_id))+'</b>'+badge(tone,title)+'</div>'+
       '<p class="hint">'+esc(detail)+'</p>'+(note?'<p class="edge-note">'+esc(note)+'</p>':"")+
-      '<div class="split"><span class="hint">'+(data ? '本次转发 <strong>'+esc(fmtBytes(data.bytes_relayed))+'</strong>':"")+'</span>'+buttons+'</div></article>';
+      '<div class="split"><span class="hint">'+(data ? '本次转发 <strong>'+esc(fmtBytes(data.bytes_relayed))+'</strong>':"")+'</span>'+buttons+'</div>'+
+      (geo && detailed ? geoBlock(item, geo, fresh) : "")+'</article>';
   }
 
   function renderHome() {
@@ -2641,12 +2708,52 @@ th.right {
     $("device-control").innerHTML = devices.map(function(e){return deviceBlock(e,true);}).join("");
   }
 
+  async function changeGeoConsent(btn) {
+    var id = btn.dataset.id, agreement = Number(btn.dataset.agreement);
+    var enabled = btn.dataset.enabled === "true", session = state.session;
+    var geo = geoPilot(edgeControl(id, agreement));
+    if (!geo || enabled === geo.consented || (enabled && state.termsBlocked)) return;
+    // Pin the revision shown to the owner. A later opt-out also has consented=false.
+    var revision = consentRevision(geo);
+    if (enabled && (!revision || revision !== btn.dataset.revision)) return;
+    var network = geoNetwork(geo);
+    btn.disabled = true;
+    try {
+      var confirmed = await formDialog({
+        title: enabled ? "加入通用地区出口试点？" : "撤回地区出口试点同意？",
+        body: shortId(id) + "（" + network + "）。" + (enabled ?
+          "我确认已取得设备和网络授权，同意平台核验公网出口地区，仅向指定目标转发受控测试流量。使用企业网络或转接出口须取得相应许可，云主机公网出流可能产生费用。试点不计积分，可随时撤回。" :
+          "仅撤回这台设备的试点同意，保留设备授权。") + "此操作不改变住宅服务资格或暂停状态。",
+        focusCancel: true, okLabel: enabled ? "我同意加入" : "确认撤回"
+      });
+      if (!confirmed || state.session !== session) return;
+      var current = geoPilot(edgeControl(id, agreement));
+      if (!current || current.consented === enabled ||
+          (enabled && (state.termsBlocked || current.revision !== revision || geoNetwork(current) !== network))) {
+        toast("设备或授权状态已变化，请刷新后重试", "error");
+        return;
+      }
+      var result = await accountApi(accountPath("geo-consent"), {
+        method: "POST", body: { edge_id: id, accepted_ts_ms: agreement, version: geo.version, revision: revision, enabled: enabled }
+      });
+      if (state.session !== session) return;
+      if (result && result.enabled === enabled) toast(enabled ? "已保存试点同意" : "已撤回试点同意", "success");
+      else toast("未能确认试点同意状态，请刷新核对", "error");
+      await refreshAll();
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   function controlEdge(btn) {
     var id = btn.dataset.id, revoke = btn.dataset.action === "revoke-edge";
     var pause = btn.dataset.paused !== "true";
+    var geo = geoPilot(edgeControl(id, Number(btn.dataset.agreement)));
+    var resume = geo ? "（" + geoNetwork(geo) + "）将恢复贡献。云主机公网出流可能产生费用。试点同意状态不变，本机暂停仍然有效。" :
+      " 将再次使用家庭宽带转发流量。本机暂停仍然有效。";
     var confirm = !revoke && pause ? Promise.resolve(true) : formDialog({
       title: revoke ? "撤销设备授权？" : "恢复设备贡献？",
-      body: shortId(id) + (revoke ? " 将失去贡献资格。关联设备凭证同时失效。此操作不会卸载本机服务或删除本地文件。" : " 将再次使用家庭宽带转发流量。本机暂停仍然有效。"),
+      body: shortId(id) + (revoke ? " 将失去贡献资格。关联设备凭证同时失效。此操作不会卸载本机服务或删除本地文件。" : resume),
       danger: revoke, okLabel: revoke ? "确认撤销" : "确认恢复"
     });
     var session = state.session;
@@ -3283,6 +3390,7 @@ th.right {
 
   function handleAction(btn) {
     var action = btn.dataset.action;
+    if (action === "geo-consent") return changeGeoConsent(btn);
     if (action === "hold-edge" || action === "revoke-edge") return controlEdge(btn);
     if (action === "scan") return scanPair();
     if (action === "share") return navigator.share({title:"MewEdge 邀请", url:btn.dataset.url}).catch(function(err){

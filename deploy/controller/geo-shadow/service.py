@@ -86,11 +86,49 @@ class Monitor:
             return tickets
         raise Reason("unauthorized")
 
+    def export_paths(self, now, ctx, views):
+        # An opt-in, private handoff for a NEW measurement window. Never infer
+        # a binding by joining events.jsonl with a newer address observation.
+        cfg = self.cfg["p2_export"]
+        gateway = cfg["gateway_id"]
+        paths = []
+        if not self.dataset_error and ctx["gateway"] == sha(gateway.encode()):
+            for alias, binding in cfg["devices"].items():
+                view = views.get(alias)
+                if not view or not view["candidate"] or not view["location_ok"] or view["reasons"]:
+                    continue
+                row = ctx["rows"][alias]
+                key = (binding["edge_id"], binding["owner_id"], binding["accepted_ts_ms"])
+                if (sha(key[0].encode()) != row["identity"]
+                        or sha(json.dumps(key).encode()) != row["binding"]):
+                    continue
+                data = self.engine.directory.lookup(row["ip"], now)
+                if not data or view["kind"] == "proxy_vpn":
+                    continue
+                if view["kind"] == "residential" and not view["residential"]:
+                    continue
+                paths.append(dict(edge_id=key[0], owner_id=key[1], accepted_ts_ms=key[2],
+                                  egress_ip=row["ip"], country=view["country"], kind=view["kind"],
+                                  epoch=view["epoch"], evidence_id=view["evidence"],
+                                  verified_at=view["verified_at"],
+                                  valid_until=min(data["valid_until"], self.cfg["end"],
+                                                  self.last_contact[alias]+90, view["verified_at"]+900)))
+        output = dict(gateway_id=gateway, at=ctx["at"], paths=paths)
+        if output != getattr(self, "last_export", None):
+            group = None
+            if cfg.get("reader_group"):
+                import grp
+                group = grp.getgrnam(cfg["reader_group"]).gr_gid
+            atomic(SOCKET.parent/"paths.json", output, 0o640 if group is not None else 0o600, group=group)
+            self.last_export = output
+
     def tick(self, now):
         if self.closed or now < self.cfg["start"]:
             return
         if now >= self.cfg["end"]:
             self.engine = Shadow(self.engine.directory, self.cfg["end"])
+            if self.cfg.get("p2_export"):
+                (SOCKET.parent/"paths.json").unlink(missing_ok=True)
             self.closed = True
             atomic(self.store/"latest.json", dict(at=now, mode="closed", rows={}))
             return
@@ -116,6 +154,8 @@ class Monitor:
                 view["candidate"] = view["residential"] = False
                 view["reasons"].append("witness_only")
             view["captures"] = row["captures"]
+        if self.cfg.get("p2_export"):
+            self.export_paths(now, ctx, rows)
         comparable = dict(rows=rows, input_fresh=healthy, directory_error=self.dataset_error,
                           v1_unchanged=ctx["v1_unchanged"], wal_unchanged=ctx["wal_unchanged"],
                           v1_hash=ctx.get("v1_hash"), wal_hash=ctx.get("wal_hash"))

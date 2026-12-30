@@ -28,3 +28,17 @@ class BaselineTests(unittest.TestCase):
         self.assertFalse(rows["c"]["online"])
         self.assertIsNone(rows["c"]["ip"])
         self.assertFalse(rows["c"]["terms_ok"])
+
+    def test_atomic_reader_group_does_not_affect_other_state(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from baseline import atomic
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/"paths.json"
+            atomic(path, {}, 0o640, group=os.getgid())
+            self.assertEqual(path.stat().st_gid, os.getgid())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+            atomic(path, {})
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)

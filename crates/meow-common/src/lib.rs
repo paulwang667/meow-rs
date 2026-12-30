@@ -37,6 +37,7 @@ pub mod dial;
 pub mod dns_mode;
 pub mod error;
 pub mod fs_util;
+pub mod geo;
 pub mod home_dir;
 pub mod inbound;
 pub mod logbook;

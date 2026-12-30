@@ -661,6 +661,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     // mihomo-compatible root namespace.
     #[cfg(feature = "iroh")]
     let api = api
+        .route("/api/iroh/geo/check", post(crate::iroh::geo_check))
         .route("/api/iroh/edges", get(crate::iroh::get_edges))
         .route("/api/iroh/admission", get(crate::iroh::get_admission))
         .route("/api/iroh/audit", get(crate::iroh::get_audit))

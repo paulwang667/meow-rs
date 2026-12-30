@@ -319,6 +319,7 @@ pub async fn run(config: EdgeConfig) -> Result<()> {
         c.set_admission(Arc::clone(&admission));
     }
     let timeouts = EdgeTimeouts::default();
+    let geo_pilot = std::env::var("MEOW_EDGE_GEO_PILOT").as_deref() == Ok("1");
 
     let mut backoff = config.reconnect_min;
     loop {
@@ -338,7 +339,7 @@ pub async fn run(config: EdgeConfig) -> Result<()> {
                         // Report identity + egress on a fresh control stream before
                         // serving data. Probe failures are non-fatal: HELLO carries an
                         // empty egress and the gateway keeps the edge usable.
-                        send_hello(&conn, probe.as_deref(), config.token.as_deref(), control.as_deref()).await;
+                        send_hello(&conn, probe.as_deref(), config.token.as_deref(), control.as_deref(), geo_pilot).await;
                         // OBS-03: periodic egress re-probe on this connection. The
                         // task opens fresh control streams and exits when the conn
                         // closes or is aborted on reconnect.
@@ -402,6 +403,7 @@ async fn send_hello(
     probe: Option<&dyn EgressProbe>,
     token: Option<&str>,
     control: Option<&EdgeControl>,
+    geo_pilot: bool,
 ) {
     let egress_ip = match probe {
         Some(p) => p.probe().await.unwrap_or_default(),
@@ -410,7 +412,11 @@ async fn send_hello(
     let hello = HelloFrame {
         version: wire::WIRE_VERSION,
         egress_ip: egress_ip.clone(),
-        capabilities: 0,
+        capabilities: if geo_pilot && token.is_some_and(|t| !t.trim().is_empty()) {
+            wire::CAP_GEO_PILOT
+        } else {
+            0
+        },
         proto: std::str::from_utf8(wire::ALPN)
             .unwrap_or("meow-edge")
             .to_owned(),
@@ -518,7 +524,7 @@ pub async fn connect_and_serve_with_acl(
     gateway_addr: iroh::EndpointAddr,
     policy: Arc<dyn AclPolicy>,
 ) -> Result<()> {
-    serve_once(endpoint, gateway_addr, policy, None).await
+    serve_once(endpoint, gateway_addr, policy, None, None, false).await
 }
 
 /// Test/advanced entry point: connect, report the given egress via HELLO, then
@@ -530,7 +536,7 @@ pub async fn connect_and_serve_with_probe(
     policy: Arc<dyn AclPolicy>,
     probe: &dyn EgressProbe,
 ) -> Result<()> {
-    serve_once(endpoint, gateway_addr, policy, Some(probe)).await
+    serve_once(endpoint, gateway_addr, policy, Some(probe), None, false).await
 }
 
 /// Test/advanced entry point: connect, send HELLO with an explicit admission
@@ -541,20 +547,33 @@ pub async fn connect_and_serve_with_token(
     policy: Arc<dyn AclPolicy>,
     token: &str,
 ) -> Result<()> {
-    let conn = endpoint
-        .connect(gateway_addr, wire::ALPN)
-        .await
-        .map_err(|e| MeowError::Proxy(format!("iroh edge connect failed: {e}")))?;
-    send_hello(&conn, None, Some(token), None).await;
-    serve_connection(
-        &conn,
+    serve_once(endpoint, gateway_addr, policy, None, Some(token), false).await
+}
+
+/// Explicit geo pilot opt-in for offline tests and callers managing their own endpoint.
+/// Production uses the configured egress probe and MEOW_EDGE_GEO_PILOT=1 in [`run`].
+pub async fn connect_and_serve_geo(
+    endpoint: &Endpoint,
+    gateway_addr: iroh::EndpointAddr,
+    policy: Arc<dyn AclPolicy>,
+    token: &str,
+    egress_ip: std::net::IpAddr,
+) -> Result<()> {
+    if token.trim().is_empty() {
+        return Err(MeowError::Config(
+            "iroh geo requires an admission token".into(),
+        ));
+    }
+    let probe = crate::egress::StaticEgressProbe(egress_ip.to_string());
+    serve_once(
+        endpoint,
+        gateway_addr,
         policy,
-        None,
-        default_admission(),
-        EdgeTimeouts::default(),
+        Some(&probe),
+        Some(token),
+        true,
     )
-    .await;
-    Ok(())
+    .await
 }
 
 /// Test/advanced entry point: connect to the gateway and serve data streams
@@ -587,13 +606,15 @@ async fn serve_once(
     gateway_addr: iroh::EndpointAddr,
     policy: Arc<dyn AclPolicy>,
     probe: Option<&dyn EgressProbe>,
+    token: Option<&str>,
+    geo_pilot: bool,
 ) -> Result<()> {
     let conn = endpoint
         .connect(gateway_addr, wire::ALPN)
         .await
         .map_err(|e| MeowError::Proxy(format!("iroh edge connect failed: {e}")))?;
-    if let Some(p) = probe {
-        send_hello(&conn, Some(p), None, None).await;
+    if probe.is_some() || token.is_some() {
+        send_hello(&conn, probe, token, None, geo_pilot).await;
     }
     serve_connection(
         &conn,

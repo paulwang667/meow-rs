@@ -124,7 +124,7 @@ pub struct HelloFrame {
     pub version: u8,
     /// Edge's publicly observed egress address (IPv4/IPv6 text), or empty.
     pub egress_ip: String,
-    /// Capability bitmask (reserved for future protocol features).
+    /// Capability bitmask, including CAP_TOKEN and CAP_GEO_PILOT.
     pub capabilities: u32,
     /// Protocol version the edge expects, e.g. "meow-edge/1".
     pub proto: String,
@@ -300,6 +300,20 @@ pub fn ensure_ok(reply: &OpenReply) -> Result<(), WireError> {
 
 /// Capability bit: the HELLO carries a non-empty admission token.
 pub const CAP_TOKEN: u32 = 1 << 0;
+/// Opt-in to the geo pilot. Valid only on a token-authenticated connection.
+pub const CAP_GEO_PILOT: u32 = 1 << 1;
+
+impl HelloFrame {
+    /// Protocol declaration only. The gateway must also verify the token
+    /// against the admission record for this exact peer.
+    pub(crate) fn advertises_geo(&self) -> bool {
+        let required = CAP_TOKEN | CAP_GEO_PILOT;
+        self.version == WIRE_VERSION
+            && self.proto.as_bytes() == ALPN
+            && self.capabilities & required == required
+            && !self.token.trim().is_empty()
+    }
+}
 
 /// Control-frame wire layout (edge → gateway, unidirectional stream):
 /// ```text
@@ -324,7 +338,7 @@ pub fn encode_hello(hello: &HelloFrame, out: &mut Vec<u8>) -> Result<(), WireErr
         return Err(WireError::TokenTooLong(token.len()));
     }
     let capabilities = if token.is_empty() {
-        hello.capabilities
+        hello.capabilities & !CAP_GEO_PILOT
     } else {
         hello.capabilities | CAP_TOKEN
     };
