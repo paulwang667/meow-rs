@@ -1154,15 +1154,23 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
                 ),
                 None => None,
             };
+            // Join requires explicit consent and returns both accepted versions.
+            // The user service starts with --config alone. run_enrolled also
+            // checks the key and waits for the controller before forwarding.
+            let enrolled = file_cfg.as_ref().is_some_and(|file| {
+                file.device_token.starts_with("dev-")
+                    && !file.agreement_version.trim().is_empty()
+                    && !file.terms_version.trim().is_empty()
+            });
+            let consent = owner_consent
+                .clone()
+                .or_else(|| std::env::var("MEOW_IROH_OWNER_CONSENT").ok())
+                .or_else(|| enrolled.then(|| "accepted-at-join".to_owned()));
             let mut edge = match (&file_cfg, gateway_id.as_deref()) {
-                (Some(file), _) => meow_iroh::edge_config_from_file(
-                    file,
-                    owner_consent
-                        .as_deref()
-                        .or(std::env::var("MEOW_IROH_OWNER_CONSENT").ok().as_deref())
-                        .unwrap_or("self-owned"),
-                )
-                .map_err(|e| anyhow::anyhow!("{e}"))?,
+                (Some(file), _) => {
+                    meow_iroh::edge_config_from_file(file, consent.as_deref().unwrap_or_default())
+                        .map_err(|e| anyhow::anyhow!("{e}"))?
+                }
                 (None, Some(id)) => {
                     let gateway =
                         meow_iroh::parse_endpoint_id(id).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1198,10 +1206,9 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
                 edge.max_streams = max_streams;
             }
             // OBS-06: the production CLI always enforces the consent/ToS gate.
-            edge.owner_consent = owner_consent
-                .clone()
-                .or_else(|| std::env::var("MEOW_IROH_OWNER_CONSENT").ok());
+            edge.owner_consent = consent;
             edge.accepts_tos = *accepts_tos
+                || enrolled
                 || std::env::var("MEOW_IROH_ACCEPTS_TOS")
                     .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             edge.compliance_required = true;

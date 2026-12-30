@@ -8,7 +8,7 @@
 # State files are copied into a 0700 staging dir, checked for 0600 permissions,
 # recorded in a canonical backup-manifest.json (sha256 + size + mode) and packed
 # into a 0600 tar.gz. If the passphrase env var is set, the archive is encrypted
-# with AES-256-GCM (PBKDF2, 200k iterations) before atomic rename.
+# with AES-256-CBC and HMAC-SHA256 (PBKDF2, 200k iterations) before atomic rename.
 set -euo pipefail
 
 usage() {
@@ -60,7 +60,10 @@ copy_file() {
   local src="$1" name="$2"
   [[ -f "$src" ]] || return 0
   local mode
-  mode="$(stat -f '%Lp' "$src" 2>/dev/null || stat -c '%a' "$src")"
+  # GNU stat -f can write filesystem details to stdout even on failure.
+  if ! mode="$(stat -f '%Lp' "$src" 2>/dev/null)"; then
+    mode="$(stat -c '%a' "$src")"
+  fi
   if [[ "$mode" != "600" ]]; then
     echo "refusing to back up $name with mode $mode (expected 600)" >&2
     return 1
