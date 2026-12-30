@@ -1392,6 +1392,16 @@ pub fn build(
             self_invite_min_account_age_ms: cfg.experience.self_invite_min_account_age_ms,
             self_invite_gateway_id: cfg.experience.self_invite_gateway_id.clone(),
         },
+        portal: Arc::new(parking_lot::RwLock::new(
+            meow_billing::PortalConfig::load_or(
+                &cfg.portal_path(),
+                meow_billing::PortalConfig::from_experience(
+                    cfg.consumption.portal_endpoint.clone(),
+                    cfg.consumption.portal_port,
+                ),
+            ),
+        )),
+        portal_file: Some(cfg.portal_path()),
     };
     // P2-1: gateway ingest is mounted only with a dedicated token. The token
     // lives in its own AuthStore so it is disjoint from RBAC principals.

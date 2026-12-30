@@ -465,6 +465,25 @@ impl OpQueue {
     }
 }
 
+/// Pick the platform-owned egress edge from the controller's authorized-edge
+/// feed. The controller already filters this feed to owned + eligible edges,
+/// so a `platform-datacenter` owner label is sufficient; sorting keeps the
+/// choice deterministic if several platform edges are authorized.
+fn select_platform_egress_edge(edges: &[SyncedEdge]) -> Option<String> {
+    edges
+        .iter()
+        .filter(|e| e.owner_id.as_deref() == Some(meow_common::billing::PLATFORM_EGRESS_OWNER))
+        .map(|e| e.edge_id.clone())
+        .min()
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct SyncedEdge {
+    edge_id: String,
+    #[serde(default)]
+    owner_id: Option<String>,
+}
+
 /// Synchronous remote `BillingSink`. Wrap in
 /// [`crate::billing::ChannelBillingSink`] before injecting into the gateway.
 /// `reserve` blocks on the reserve worker's reply; `finalize`/`release` only
@@ -1083,13 +1102,9 @@ impl RemoteCore {
     /// off) until the first successful sync.
     fn refresh_authorized_edges(&self, client: &Client, synced: &mut bool) {
         #[derive(Deserialize)]
-        struct Edge {
-            edge_id: String,
-        }
-        #[derive(Deserialize)]
         struct Body {
             #[serde(default)]
-            edges: Vec<Edge>,
+            edges: Vec<SyncedEdge>,
             #[serde(default)]
             blocked_domains: Option<Vec<String>>,
         }
@@ -1102,10 +1117,12 @@ impl RemoteCore {
             .and_then(reqwest::blocking::Response::json::<Body>);
         match result {
             Ok(body) => {
+                let egress_edge = select_platform_egress_edge(&body.edges);
                 let edges: std::collections::HashSet<String> =
                     body.edges.into_iter().map(|e| e.edge_id).collect();
                 let count = edges.len();
                 crate::authorization::set_authorized_edges(Some(edges));
+                meow_common::billing::set_synced_egress_edge_id(egress_edge.clone());
                 if let Some(domains) = body.blocked_domains {
                     let blocked: std::collections::HashSet<String> = domains.into_iter().collect();
                     crate::compliance::set_blocked_domains(Some(blocked));
@@ -1113,6 +1130,7 @@ impl RemoteCore {
                 if !*synced {
                     tracing::info!(
                         authorized_edges = count,
+                        egress_edge_id = egress_edge.as_deref().unwrap_or(""),
                         "billing edge authorization synced"
                     );
                 }
@@ -1615,6 +1633,30 @@ mod tests {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
         move |key: &str| map.get(key).cloned()
+    }
+
+    #[test]
+    fn select_platform_egress_edge_prefers_platform_owner_deterministically() {
+        let edges = vec![
+            SyncedEdge {
+                edge_id: "bb".into(),
+                owner_id: Some("owner-residential".into()),
+            },
+            SyncedEdge {
+                edge_id: "cc".into(),
+                owner_id: Some(meow_common::billing::PLATFORM_EGRESS_OWNER.into()),
+            },
+            SyncedEdge {
+                edge_id: "aa".into(),
+                owner_id: Some(meow_common::billing::PLATFORM_EGRESS_OWNER.into()),
+            },
+            SyncedEdge {
+                edge_id: "dd".into(),
+                owner_id: None,
+            },
+        ];
+        assert_eq!(select_platform_egress_edge(&edges), Some("aa".into()));
+        assert_eq!(select_platform_egress_edge(&edges[..1]), None);
     }
 
     #[test]

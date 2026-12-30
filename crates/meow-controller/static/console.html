@@ -1509,6 +1509,7 @@ th.right {
         <div class="card" id="ov-info"></div>
         <div class="card" id="ov-report"></div>
       </div>
+      <div class="card" id="ov-portal"></div>
       <div class="card note">
         <b>范围说明：</b>本页只调用 <span class="mono">/api/v1/billing/*</span> 管理接口。读取需要 viewer 及以上；绑定归属、身份关联、条款、对账与申诉结案需要 operator；签发/撤销邀请码、账户调整、撤销归属、身份解绑、合规审核与吊销自然人设备凭证需要 admin。联系方式仅显示掩码，所有写操作都写入控制面审计日志，本页不缓存业务数据。
       </div>
@@ -2240,6 +2241,7 @@ th.right {
       userAccounts: billingPath("user-accounts?limit=200"),
       appeals: billingPath("appeals?limit=200"),
       announcements: billingPath("announcements"),
+      portal: billingPath("consumption/portal"),
     };
     return paths;
   }
@@ -2317,11 +2319,13 @@ th.right {
     var stats = $("ov-stats");
     var info = $("ov-info");
     var reportBox = $("ov-report");
+    var portalBox = $("ov-portal");
     if (state.billingDisabled) {
       banner.innerHTML = '<div class="banner danger"><div><b>当前控制器未启用计费模块</b>（<span class="mono">billing.enabled=false</span> 或未配置），<span class="mono">/api/v1/billing/*</span> 路由不存在；运营后台无法读取业务数据。</div></div>';
       stats.innerHTML = "";
       info.innerHTML = "<h3>业务信息</h3><div class=\"muted\">计费模块未启用。</div>";
       reportBox.innerHTML = "<h3>最近结算日</h3><div class=\"muted\">计费模块未启用。</div>";
+      portalBox.innerHTML = "<h3>消费入口</h3><div class=\"muted\">计费模块未启用。</div>";
       return;
     }
     var invites = state.data.invites;
@@ -2330,6 +2334,7 @@ th.right {
       stats.innerHTML = '<div class="stat"><div class="label">加载中\u2026</div></div>';
       info.innerHTML = '<h3>平台配置</h3><div class="muted">正在读取快照\u2026</div>';
       reportBox.innerHTML = '<h3>最近结算日</h3><div class="muted">正在读取快照\u2026</div>';
+      portalBox.innerHTML = '<h3>消费入口</h3><div class="muted">正在读取快照\u2026</div>';
       return;
     }
     banner.innerHTML = "";
@@ -2393,6 +2398,15 @@ th.right {
           : "");
     }
   }
+
+    var portal = state.data.portal || {};
+    portalBox.innerHTML = "<h3>消费入口（后台管理）</h3>" +
+      '<p class="muted">客户端连接配置由此下发，修改后立即生效并持久化；无需编辑 controller.json 或重启控制器。</p>' +
+      '<div class="form-row">' +
+      '<label>入口域名 <input id="portal-endpoint" type="text" placeholder="edge.example.com" value="' + esc(portal.endpoint || "") + '"></label>' +
+      '<label>TLS 端口 <input id="portal-port" type="number" min="1" max="65535" value="' + esc(portal.port == null ? 443 : portal.port) + '"></label>' +
+      '<button type="button" class="btn primary sm" data-action="portal-save">保存入口</button>' +
+      "</div>";
 
   // ── invites ───────────────────────────────────────────────────
   function renderInvites() {
@@ -3574,6 +3588,24 @@ th.right {
       return Promise.resolve();
     }
     if (action === "refresh") { return refreshAll(); }
+    if (action === "portal-save") {
+      var endpointEl = $("portal-endpoint");
+      var portEl = $("portal-port");
+      return api(billingPath("consumption/portal"), {
+        method: "PUT",
+        body: {
+          endpoint: (endpointEl && endpointEl.value ? endpointEl.value : "").trim(),
+          port: Number(portEl && portEl.value ? portEl.value : 0),
+        },
+      }).then(function () {
+        toast("消费入口已更新", "success");
+        return refreshAll();
+      }).catch(function (err) {
+        if (err instanceof AuthError) { onUnauthorized(); return false; }
+        toast(err.message || "保存消费入口失败", "error");
+        return false;
+      });
+    }
     if (action === "change-key") {
       state.token = "";
       storageRemove(sessionStorage, TOKEN_KEY);

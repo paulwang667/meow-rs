@@ -1898,7 +1898,8 @@ struct UsageQuery {
 fn clash_snippet(endpoint: &str, port: u16, proxy_user: &str) -> String {
     format!(
         "# 将 <proxy_pass> 替换为签发/轮换时一次性显示的代理密码\n\
-         proxies:\n  - name: MewEdge\n    type: socks5\n    server: {endpoint}\n    port: {port}\n    username: {proxy_user}\n    password: <proxy_pass>\n    udp: true\n"
+         # 消费入口由 TLS 封装（nginx stream → mixed 入站），必须保留 tls: true\n\
+         proxies:\n  - name: MewEdge\n    type: socks5\n    server: {endpoint}\n    port: {port}\n    username: {proxy_user}\n    password: <proxy_pass>\n    tls: true\n    sni: {endpoint}\n    udp: true\n"
     )
 }
 
@@ -1912,7 +1913,8 @@ async fn get_connection(
 ) -> Result<Json<Value>, ApiError> {
     let scope = require_account_scope(&headers, &state, false, Some("connection:read"))?;
     let snap = state.accounts.snapshot();
-    let endpoint = state.experience.portal_endpoint.clone();
+    let portal = state.portal.read().clone();
+    let endpoint = portal.endpoint;
     let configured = endpoint.is_some();
     let server = endpoint.as_deref().unwrap_or("<YOUR_ENDPOINT>");
     let mut creds: Vec<Value> = snap
@@ -1951,11 +1953,11 @@ async fn get_connection(
         .unwrap_or("<proxy_user>");
     Ok(Json(json!({
         "endpoint": endpoint,
-        "port": state.experience.portal_port,
+        "port": portal.port,
         "configured": configured,
         "consumption_enabled": state.consumption_enabled,
         "credentials": creds,
-        "clash_template": clash_snippet(server, state.experience.portal_port, first_user),
+        "clash_template": clash_snippet(server, portal.port, first_user),
         "notice": "明文代理密码仅在签发或轮换时显示一次；如需新密码请轮换凭证。",
     })))
 }

@@ -558,6 +558,13 @@ impl BillingRuntimeConfig {
         })
     }
 
+    pub fn portal_path(&self) -> PathBuf {
+        self.wal_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("billing"))
+            .join("portal.json")
+    }
+
     pub fn accounts_path(&self) -> PathBuf {
         self.accounts_file.clone().unwrap_or_else(|| {
             self.wal_dir

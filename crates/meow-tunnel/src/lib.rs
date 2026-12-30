@@ -4,6 +4,7 @@
 //! [`Tunnel`] is the shared engine listeners hand connections to.
 
 mod app_lookup;
+pub mod billing;
 pub mod health_check;
 pub mod match_engine;
 pub mod nftset;

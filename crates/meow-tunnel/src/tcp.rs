@@ -1,9 +1,11 @@
+use crate::billing::{prepare_billing, TunnelBillingConn};
 use crate::relay::{
     copy_bidirectional_buf_tracked_wg, proxy_conn_tcp_view, proxy_conn_write_bytes_view,
     RELAY_BUF_SIZE,
 };
 use crate::statistics::Statistics;
 use crate::tunnel::{MatchedRule, ResolvedTarget, TunnelInner, UsingProxy};
+use meow_common::billing::BillingError;
 use meow_common::conn_note;
 use meow_common::conn_notes::{self, ConnNotes};
 use meow_common::traffic_ledger::Route;
@@ -530,6 +532,41 @@ async fn route_inbound_tcp_scoped<C>(
         return;
     };
 
+    // Consumer billing at the tunnel layer: reserve before dialing any
+    // outbound that does not already bill internally (residential-pool).
+    // Dropping `billing` on a failed dial releases the hold automatically.
+    let mut billing = match prepare_billing(&metadata, proxy.as_ref()).await {
+        Ok(billing) => billing,
+        Err(
+            BillingError::InsufficientPoints
+            | BillingError::Suspended(_)
+            | BillingError::RiskRejected(_),
+        ) => {
+            warn!(
+                "{} {} consumer billing authorization rejected",
+                metadata.conn_type,
+                metadata.remote_address()
+            );
+            return;
+        }
+        Err(e) => {
+            let fail_closed = meow_common::billing::billing_sink()
+                .is_some_and(|sink| sink.fail_closed())
+                || !crate::billing::billing_egress_configured();
+            if fail_closed {
+                warn!(
+                    "{} {} consumer billing unavailable (fail-closed): {}",
+                    metadata.conn_type,
+                    metadata.remote_address(),
+                    e
+                );
+                return;
+            }
+            debug!("tunnel billing reserve failed; degrading to unmetered: {e}");
+            None
+        }
+    };
+
     // Declare relay buffers on the future's stack frame — zero per-relay heap
     // allocation (ADR-0011 T6). Paid once at task-spawn, not at relay-call time.
     let mut buf_up = [0u8; RELAY_BUF_SIZE];
@@ -558,6 +595,13 @@ async fn route_inbound_tcp_scoped<C>(
             drop(route.take());
             match dial {
                 Ok(mut remote) => {
+                    if let Some(b) = billing.take() {
+                        remote = Box::new(TunnelBillingConn::new(
+                            remote,
+                            b,
+                            Arc::clone(guard.counters()),
+                        ));
+                    }
                     conn_note!(Dial, "Connected in {} ms", started.elapsed().as_millis());
                     let up = Arc::clone(guard.counters());
                     let dn = Arc::clone(guard.counters());

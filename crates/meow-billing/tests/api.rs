@@ -405,6 +405,8 @@ fn fixture_with(
         max_consumer_credentials: MAX_CONSUMER_CREDENTIALS,
         consumption_enabled: true,
         experience: Default::default(),
+        portal: Arc::new(parking_lot::RwLock::new(Default::default())),
+        portal_file: None,
     };
     Fixture {
         router: billing_router(state.clone()).merge(billing_join_router(state)),
@@ -1312,6 +1314,8 @@ async fn ingest_risk_rejections_are_429_and_pending_credit_is_visible() {
         max_consumer_credentials: MAX_CONSUMER_CREDENTIALS,
         consumption_enabled: true,
         experience: Default::default(),
+        portal: Arc::new(parking_lot::RwLock::new(Default::default())),
+        portal_file: None,
     };
     let ingest = billing_ingest_router(BillingIngestState {
         ledger: Arc::clone(&ledger),
@@ -2327,6 +2331,8 @@ async fn prometheus_exposes_maturity_and_ingest_failure_metrics() {
         max_consumer_credentials: MAX_CONSUMER_CREDENTIALS,
         consumption_enabled: true,
         experience: Default::default(),
+        portal: Arc::new(parking_lot::RwLock::new(Default::default())),
+        portal_file: None,
     };
     let api = billing_router(state);
     let (status, _, text) = call(

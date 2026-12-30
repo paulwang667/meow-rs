@@ -8,7 +8,13 @@
 //! `trace_id` is the idempotency key shared with `meow-iroh::AuditEvent`; no
 //! plaintext credential, target, or payload ever crosses this boundary.
 
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, OnceLock,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Dial outcome value that is eligible for settlement.
 pub const BILLABLE_OUTCOME: &str = "established";
@@ -86,4 +92,94 @@ pub trait BillingSink: Send + Sync + 'static {
     fn fail_closed(&self) -> bool {
         false
     }
+}
+
+/// Process-wide billing sink installed by the startup binary (or by tests).
+/// Kept in `meow-common` so both the residential pool (`meow-iroh`) and the
+/// tunnel layer (`meow-tunnel`) settle through the same authorization and
+/// ledger feed without a crate cycle.
+static BILLING_SINK: OnceLock<RwLock<Option<Arc<dyn BillingSink>>>> = OnceLock::new();
+
+pub fn set_billing_sink(sink: Option<Arc<dyn BillingSink>>) {
+    *BILLING_SINK.get_or_init(|| RwLock::new(None)).write() = sink;
+}
+
+pub fn billing_sink() -> Option<Arc<dyn BillingSink>> {
+    BILLING_SINK.get().and_then(|lock| lock.read().clone())
+}
+
+static TRACE_BOOT_MS: OnceLock<u64> = OnceLock::new();
+static TRACE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Generate a process-unique trace id shared by reservation, settlement and
+/// diagnostics.
+pub fn new_trace_id() -> String {
+    let boot = *TRACE_BOOT_MS.get_or_init(now_ms);
+    let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{boot:x}-{seq:x}")
+}
+
+/// RAII guard for an in-flight pre-dial point reservation. Dropping it
+/// without `disarm()` releases the hold, so every failed dial path (including
+/// task cancellation) releases points automatically.
+pub struct BillingReservation {
+    trace_id: String,
+    sink: Arc<dyn BillingSink>,
+    armed: bool,
+}
+
+impl BillingReservation {
+    pub fn new(trace_id: String, sink: Arc<dyn BillingSink>) -> Self {
+        Self {
+            trace_id,
+            sink,
+            armed: true,
+        }
+    }
+
+    /// Transfer settlement responsibility to a live connection wrapper.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BillingReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Err(err) = self.sink.release(&self.trace_id) {
+                tracing::warn!(trace_id = %self.trace_id, error = %err, "billing release error");
+            }
+        }
+    }
+}
+
+/// Owner id assigned to platform-owned datacenter egress edges in the
+/// controller's ownership store. The gateway recognizes its own settlement
+/// edge from this owner label in the authorized-edge feed instead of requiring
+/// a hand-written environment variable.
+pub const PLATFORM_EGRESS_OWNER: &str = "platform-datacenter";
+
+static SYNCED_EGRESS_EDGE_ID: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+/// Install the platform egress edge id learned from the controller's
+/// authorized-edge feed. `None` clears a previously synced value (for example
+/// when no eligible platform-owned edge is currently authorized).
+pub fn set_synced_egress_edge_id(edge_id: Option<String>) {
+    *SYNCED_EGRESS_EDGE_ID
+        .get_or_init(|| RwLock::new(None))
+        .write() = edge_id;
+}
+
+/// Platform egress edge id currently authorized by the controller.
+pub fn synced_egress_edge_id() -> Option<String> {
+    SYNCED_EGRESS_EDGE_ID
+        .get()
+        .and_then(|lock| lock.read().clone())
 }

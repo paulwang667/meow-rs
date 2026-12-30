@@ -417,6 +417,13 @@ fn fixture_with_experience(
         transfer_policy: DEFAULT_TRANSFER_POLICY,
         max_consumer_credentials: MAX_CONSUMER_CREDENTIALS,
         consumption_enabled: true,
+        portal: Arc::new(parking_lot::RwLock::new(
+            meow_billing::PortalConfig::from_experience(
+                experience.portal_endpoint.clone(),
+                experience.portal_port,
+            ),
+        )),
+        portal_file: None,
         experience,
     };
     let ingest_state = BillingIngestState {
@@ -2929,7 +2936,11 @@ async fn social_invite_attribution_binds_inviter_once_without_plaintext() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "second invitee join failed: {rejoined}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "second invitee join failed: {rejoined}"
+    );
     let second_account = rejoined["account_id"].as_str().unwrap().to_owned();
     assert_ne!(second_account, invitee_account);
     assert_ne!(second_account, inviter_account);
@@ -3392,4 +3403,87 @@ async fn device_session_expires_on_terms_upgrade_and_device_or_wallet_revoke() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn console_manages_portal_endpoint_without_restart() {
+    let mut f = fixture();
+    let joined = join_fresh(&f, EDGE1, "owner-exp-1").await;
+    let dev = joined["device_token"].as_str().unwrap().to_owned();
+    let code = mint_pair_code(&f, &dev).await;
+    let (acc, _) = pair(&f, &code).await;
+
+    let dir = std::env::temp_dir().join(format!("meow-portal-test-{}", std::process::id()));
+    let path = dir.join("portal.json");
+    let mut state = f.state.clone();
+    state.portal_file = Some(path.clone());
+    f.state = state.clone();
+    f.router = billing_router(state.clone())
+        .merge(billing_join_router(state.clone()))
+        .merge(account_router(state.clone()))
+        .merge(billing_ingest_router(BillingIngestState {
+            ledger: Arc::clone(&f.ledger),
+            auth: Arc::new(TestIngestAuth),
+            ownership: Arc::clone(&f.ownership) as Arc<dyn BillingEdgeOwnership>,
+            authenticity: Arc::new(TestAuthenticity::new()) as Arc<dyn BillingEdgeAuthenticity>,
+            audit: Arc::clone(&f.audit) as Arc<dyn BillingAudit>,
+            accounts: Arc::clone(&f.accounts) as Arc<dyn AccountStore>,
+        }));
+
+    let (status, _, _) = call(
+        &f.router,
+        "PUT",
+        "/api/v1/billing/consumption/portal",
+        Some("viewer-token"),
+        None,
+        Some(json!({ "endpoint": "edge.example.com", "port": 4433 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, _) = call(
+        &f.router,
+        "PUT",
+        "/api/v1/billing/consumption/portal",
+        Some("admin-token"),
+        None,
+        Some(json!({ "endpoint": "https://edge.example.com", "port": 4433 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, portal, _) = call(
+        &f.router,
+        "PUT",
+        "/api/v1/billing/consumption/portal",
+        Some("admin-token"),
+        None,
+        Some(json!({ "endpoint": "edge.example.com", "port": 4433 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update failed: {portal}");
+    assert_eq!(portal["endpoint"], "edge.example.com");
+    assert_eq!(portal["port"], 4433);
+
+    let saved = meow_billing::PortalConfig::load_or(&path, meow_billing::PortalConfig::default());
+    assert_eq!(saved.endpoint.as_deref(), Some("edge.example.com"));
+    assert_eq!(saved.port, 4433);
+
+    let (status, conn, _) = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/connection",
+        Some(&acc),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(conn["endpoint"], "edge.example.com");
+    assert_eq!(conn["port"], 4433);
+    let tpl = conn["clash_template"].as_str().unwrap();
+    assert!(tpl.contains("tls: true"));
+    assert!(tpl.contains("sni: edge.example.com"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

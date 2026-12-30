@@ -7,7 +7,11 @@
 //! record. Responses never contain plaintext credentials, targets or tokens.
 
 use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
+
+use parking_lot::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
@@ -467,6 +471,92 @@ impl Default for AccountExperienceConfig {
     }
 }
 
+/// Client-facing consumption entry point, managed from the admin console.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortalConfig {
+    /// FQDN advertised in `GET /api/v1/account/connection` and TLS SNI.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// TLS proxy port (default 443).
+    #[serde(default = "default_portal_config_port")]
+    pub port: u16,
+}
+
+fn default_portal_config_port() -> u16 {
+    443
+}
+
+impl Default for PortalConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            port: default_portal_config_port(),
+        }
+    }
+}
+
+impl PortalConfig {
+    pub fn from_experience(endpoint: Option<String>, port: u16) -> Self {
+        Self { endpoint, port }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.port == 0 {
+            return Err("portal port must be 1..=65535".into());
+        }
+        match self.endpoint.as_deref() {
+            None => Ok(()),
+            Some(host) => validate_portal_host(host),
+        }
+    }
+
+    /// Load a console-saved override, falling back to the controller config.
+    pub fn load_or(path: &FsPath, fallback: Self) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return fallback;
+        };
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(cfg) if cfg.validate().is_ok() => cfg,
+            _ => fallback,
+        }
+    }
+
+    pub fn save(&self, path: &FsPath) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("cannot create portal dir: {e}"))?;
+        }
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| format!("portal config serialization failed: {e}"))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, bytes).map_err(|e| format!("cannot write portal config: {e}"))?;
+        fs::rename(&tmp, path).map_err(|e| format!("cannot commit portal config: {e}"))?;
+        Ok(())
+    }
+}
+
+fn validate_portal_host(host: &str) -> Result<(), String> {
+    if host.is_empty() || host.len() > 253 {
+        return Err("portal endpoint must be a DNS hostname".into());
+    }
+    let ascii = host.trim_end_matches('.');
+    if ascii.is_empty() {
+        return Err("portal endpoint must be a DNS hostname".into());
+    }
+    for label in ascii.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err("portal endpoint must be a DNS hostname".into());
+        }
+    }
+    Ok(())
+}
+
 /// Shared state behind every billing handler.
 #[derive(Clone)]
 pub struct BillingApiState {
@@ -491,6 +581,10 @@ pub struct BillingApiState {
     pub consumption_enabled: bool,
     /// P0-3 / P1: connection endpoint, dispute window and self-invite policy.
     pub experience: AccountExperienceConfig,
+    /// Runtime-mutable consumption entry point managed from the admin console.
+    pub portal: Arc<RwLock<PortalConfig>>,
+    /// Optional durable path for console portal updates. `None` in tests.
+    pub portal_file: Option<PathBuf>,
 }
 
 /// Default transfer policy used when the controller does not override it.
@@ -1991,6 +2085,10 @@ pub fn billing_router(state: BillingApiState) -> Router {
             post(post_compliance_review),
         )
         .route(
+            "/api/v1/billing/consumption/portal",
+            get(get_portal).put(put_portal),
+        )
+        .route(
             "/api/v1/billing/invites",
             get(get_invites).post(post_invite_issue),
         )
@@ -2496,6 +2594,96 @@ async fn get_wallet_entries(
         "total": total,
         "limit": limit,
         "entries": entries,
+    })))
+}
+
+/// `GET /api/v1/billing/consumption/portal` — current client-facing endpoint.
+async fn get_portal(State(state): State<BillingApiState>) -> Json<Value> {
+    let cfg = state.portal.read().clone();
+    Json(json!({
+        "endpoint": cfg.endpoint,
+        "port": cfg.port,
+        "configured": cfg.endpoint.is_some(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PortalUpdateRequest {
+    endpoint: String,
+    port: u16,
+}
+
+/// `PUT /api/v1/billing/consumption/portal` — admin updates the client-facing
+/// proxy endpoint and port without editing controller.json or restarting.
+async fn put_portal(
+    State(state): State<BillingApiState>,
+    CurrentPrincipal(actor): CurrentPrincipal,
+    Json(body): Json<PortalUpdateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if let Err(e) = require(&actor, BillingRole::Admin) {
+        audit(
+            &state,
+            &actor.id,
+            "billing.consumption.portal.update",
+            "portal",
+            e.1,
+            None,
+        );
+        return Err(e);
+    }
+    let next = PortalConfig {
+        endpoint: Some(body.endpoint.trim().to_owned()),
+        port: body.port,
+    };
+    if let Err(err) = next.validate() {
+        audit(
+            &state,
+            &actor.id,
+            "billing.consumption.portal.update",
+            "portal",
+            "invalid_portal_config",
+            Some(json!({"error": err})),
+        );
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_portal_config"));
+    }
+    if let Some(path) = &state.portal_file {
+        if let Err(err) = next.save(path) {
+            audit(
+                &state,
+                &actor.id,
+                "billing.consumption.portal.update",
+                "portal",
+                "storage_error",
+                Some(json!({"error": err})),
+            );
+            return Err(ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "portal_config_storage_error",
+            ));
+        }
+    }
+    let previous = {
+        let mut guard = state.portal.write();
+        std::mem::replace(&mut *guard, next.clone())
+    };
+    audit(
+        &state,
+        &actor.id,
+        "billing.consumption.portal.update",
+        "portal",
+        "ok",
+        Some(json!({
+            "previous_endpoint": previous.endpoint,
+            "previous_port": previous.port,
+            "endpoint": next.endpoint,
+            "port": next.port,
+        })),
+    );
+    Ok(Json(json!({
+        "endpoint": next.endpoint,
+        "port": next.port,
+        "configured": true,
     })))
 }
 

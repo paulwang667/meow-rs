@@ -9,6 +9,7 @@ pub mod account_admin;
 pub mod account_api;
 pub mod account_experience;
 pub mod api;
+pub use api::PortalConfig;
 pub mod authenticity;
 pub mod ledger;
 pub mod model;

@@ -1054,20 +1054,17 @@ impl Drop for ActiveStreamGuard {
 
 // ─── Injected billing sink ─────────────────────────────────────────────────
 
-static BILLING_SINK: OnceLock<parking_lot::RwLock<Option<Arc<dyn BillingSink>>>> = OnceLock::new();
-
-/// Install (or remove with `None`) the process-wide billing sink used by the
-/// residential pool. Startup wiring injects a channel-backed `Ledger` sink;
-/// when absent, the data plane runs unmetered and never blocks on billing.
+/// Install (or remove with `None`) the process-wide billing sink shared by
+/// the residential pool and the tunnel layer. Startup wiring injects a
+/// channel-backed `Ledger` sink; when absent, the data plane runs unmetered
+/// and never blocks on billing.
 pub fn set_billing_sink(sink: Option<Arc<dyn BillingSink>>) {
-    *BILLING_SINK
-        .get_or_init(|| parking_lot::RwLock::new(None))
-        .write() = sink;
+    meow_common::billing::set_billing_sink(sink);
 }
 
 /// Current billing sink, if billing is enabled.
 pub fn billing_sink() -> Option<Arc<dyn BillingSink>> {
-    BILLING_SINK.get().and_then(|lock| lock.read().clone())
+    meow_common::billing::billing_sink()
 }
 
 #[cfg(test)]
