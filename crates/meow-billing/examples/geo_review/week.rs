@@ -11,11 +11,15 @@ struct DaySummary {
     day_start_ms: u64,
     issues: BTreeMap<&'static str, usize>,
     regions: BTreeMap<String, Region>,
+    differences: Vec<serde_json::Value>,
+    carry_in: usize,
+    carry_out: usize,
 }
 
 /// Fold raw daily inputs, never trust a caller-supplied "matched" flag.
 /// Retain only aggregate statistics and the cross-day idempotency keys.
 pub(super) fn weekly(days: impl Iterator<Item = Result<Batch>>) -> Result<Week> {
+    let mut carry = BTreeMap::new();
     let mut previous = None;
     let mut seen = BTreeSet::new();
     let mut rates = BTreeMap::new();
@@ -46,7 +50,8 @@ pub(super) fn weekly(days: impl Iterator<Item = Result<Batch>>) -> Result<Week> 
             let price = (rate.consumer_per_mib, rate.provider_per_mib);
             changed |= *rates.entry(key).or_insert(price) != price;
         }
-        let mut report = review(batch)?;
+        let carry_in = carry.len();
+        let mut report = review_day(batch, &mut carry, week.days.len() < 6)?;
         if repeated {
             report.flag("trace_reused_in_window");
         }
@@ -61,7 +66,10 @@ pub(super) fn weekly(days: impl Iterator<Item = Result<Batch>>) -> Result<Week> 
         }
         week.days.push(DaySummary {
             day_start_ms: start,
+            carry_in,
+            carry_out: carry.len(),
             issues: report.issues,
+            differences: report.differences,
             regions: report.regions,
         });
     }

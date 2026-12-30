@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::{json, Value};
 
-fn fixture() -> Value {
+pub(super) fn fixture() -> Value {
     serde_json::from_str(include_str!(
         "../../../../docs/runbooks/geo-review-sample.json"
     ))
@@ -232,4 +232,56 @@ fn old_evidence_cannot_extend_over_a_new_epoch() {
     d["supply"][1]["from_ms"] = json!(1500);
     d["supply"][1]["epoch"] = json!("e2");
     assert_eq!(run(d)["status"], "hold");
+}
+
+#[test]
+fn midnight_preserves_rate_and_never_tops_up_next_day() {
+    let mut a = fixture();
+    a["supply"][1]["to_ms"] = json!(DAY);
+    a["events"][0]["at_ms"] = json!(DAY - 1000);
+    a["events"][0]["expires_ms"] = json!(DAY + 4000);
+    a["events"].as_array_mut().unwrap().truncate(1);
+    a["statement"] = json!([]);
+    let mut b = fixture();
+    b["day_start_ms"] = json!(DAY);
+    b["events"] = json!([b["events"][1]]);
+    b["events"][0]["at_ms"] = json!(DAY + 500);
+    b["supply"] = json!([b["supply"][0]]);
+    b["supply"][0]["from_ms"] = json!(DAY);
+    b["supply"][0]["to_ms"] = json!(DAY + 10000);
+    b["regions"][0]["rate_version"] = json!(4);
+    b["regions"][0]["consumer_per_mib"] = json!(20);
+    b["regions"][0]["limit"] = json!(1);
+    let check = |b: Value| {
+        let mut carry = BTreeMap::new();
+        let first =
+            review_day(serde_json::from_value(a.clone()).unwrap(), &mut carry, true).unwrap();
+        assert_eq!(first.status, "matched");
+        assert_eq!(carry.len(), 1);
+        let second = review_day(serde_json::from_value(b).unwrap(), &mut carry, false).unwrap();
+        assert!(carry.is_empty());
+        second
+    };
+    assert_eq!(check(b.clone()).status, "matched");
+    let mut changed = b.clone();
+    changed["supply"][0]["epoch"] = json!("other");
+    assert_eq!(check(changed).status, "hold");
+    let mut late = b.clone();
+    late["events"][0]["at_ms"] = json!(DAY + 5000);
+    assert_eq!(check(late).status, "hold");
+    let mut extra = a["events"][0].clone();
+    extra["trace"] = json!("t4");
+    extra["hold"] = json!(2);
+    extra["at_ms"] = json!(DAY + 600);
+    b["events"].as_array_mut().unwrap().push(extra);
+    assert_eq!(check(b).issues["limit"], 1);
+}
+
+#[test]
+fn report_shows_trace_and_fields_for_an_operator() {
+    let mut batch = fixture();
+    batch["statement"][0]["credit"] = json!(6);
+    let report = run(batch);
+    assert_eq!(report["differences"][0]["trace"], "t1");
+    assert_eq!(report["differences"][0]["fields"]["credit"], json!([7, 6]));
 }

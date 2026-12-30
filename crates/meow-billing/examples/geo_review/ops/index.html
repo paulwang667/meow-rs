@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>运营对账 · MewEdge</title>
+<link rel="stylesheet" href="/ui.css">
+<script defer src="/ui.js"></script>
+</head>
+<body>
+<header><div class="wrap row">
+<div class="brand"><svg aria-hidden="true" viewBox="0 0 40 40"><path d="M5 9q0-5 4-3l7 5h8l7-5q4-2 4 3v15q0 11-15 11T5 24Z" fill="#83e4b4"/><path d="M13 19v4m14-4v4m-10 4q3 3 6 0" stroke="#113829" stroke-width="3" fill="none" stroke-linecap="round"/></svg>MewEdge <span>运营中心</span></div>
+<div class="guard">调度关闭 <i></i> 积分结算关闭</div>
+<button id="logout" hidden>退出</button>
+</div></header>
+<main class="wrap">
+<form id="login">
+<span class="tag">本机隔离环境</span>
+<h1>运营对账</h1><p>使用当前演练目录的只读凭证查看账务记录。</p>
+<label for="token">查看凭证</label>
+<input type="password" id="token" autocomplete="off" required maxlength="64" placeholder="access.json 中的 viewer 值">
+<button class="primary">进入对账台</button>
+</form>
+<p id="error" role="alert" hidden></p>
+<section id="panel" hidden>
+<div class="row top">
+<div><div class="row"><h1>运营对账</h1><span class="tag">隔离演练</span></div>
+<p id="asof"></p></div>
+<div class="actions"><button id="reload"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>刷新</button>
+<button id="upload" class="primary"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 15V3M7 8l5-5 5 5M4 14v6h16v-6"/></svg>导入对账单</button>
+<input type="file" accept=".json,application/json" id="file" hidden></div>
+</div>
+<div class="metrics">
+<section><h2>账户积分分布</h2><div class="figures" id="figures"></div>
+<svg class="strip" viewBox="0 0 1000 8" preserveAspectRatio="none" aria-hidden="true" id="strip"></svg>
+</section>
+<section class="summary"><h2>预扣去向 <small id="num"></small></h2><div class="row"><svg viewBox="0 0 44 44" class="donut" aria-hidden="true" id="ring"></svg><div id="legend"></div></div></section>
+</div>
+<article>
+<nav aria-label="对账视图"><button data-tab="holds">预扣流水</button><button data-tab="accounts">账户余额</button><button data-tab="events">审批与风控</button><button data-tab="report">对账结果</button></nav>
+<div class="filters row" id="filters">
+<input id="query" type="search" placeholder="搜索账户或追踪号" aria-label="搜索记录">
+<select id="status" aria-label="筛选状态"></select>
+<span class="spacer"></span>
+<button id="export">导出 JSON</button>
+</div>
+<div id="report" hidden></div>
+<div id="grid"></div>
+<div id="pages" class="row"><span id="count" aria-live="polite"></span><span class="spacer"></span><button id="prev">上一页</button><button id="next">下一页</button></div>
+</article>
+<footer>仅展示本地测试账户与导入的试算结果。所有时间均为 UTC。</footer>
+</section>
+</main>
+<dialog id="detail"><form method="dialog"><button aria-label="关闭详情">关闭</button></form><h2 id="heading"></h2><dl id="facts"></dl></dialog>
+</body></html>

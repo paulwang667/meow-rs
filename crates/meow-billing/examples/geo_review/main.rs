@@ -1,4 +1,4 @@
-//! Offline geo accounting rehearsal. No sink, live policy, wallet or network.
+//! Offline geo accounting rehearsal. Only serve/demo bind a loopback socket.
 use meow_billing::{points, MIN_BILLABLE_BYTES};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -7,6 +7,7 @@ use std::{
     path::Path,
 };
 
+mod ops;
 mod probes;
 mod week;
 use probes::probes;
@@ -149,6 +150,7 @@ struct Report {
     day_start_ms: u64,
     issues: BTreeMap<&'static str, usize>,
     expected: Vec<Line>,
+    differences: Vec<serde_json::Value>,
     open_holds: BTreeMap<String, i64>,
     regions: BTreeMap<String, Region>,
 }
@@ -237,9 +239,22 @@ struct Pending {
     line: Line,
     start: u64,
     until: u64,
+    expires_ms: u64,
+    terms: String,
+    consumer: u32,
+    provider: u32,
 }
 
 fn review(batch: Batch) -> Result<Report> {
+    review_day(batch, &mut BTreeMap::new(), false)
+}
+
+// Only the immediately following day can finish a lease (maximum 30 seconds).
+fn review_day(
+    batch: Batch,
+    carry: &mut BTreeMap<String, Pending>,
+    allow_carry: bool,
+) -> Result<Report> {
     let start = batch.day_start_ms;
     let end = start.checked_add(DAY).ok_or("invalid_window")?;
     if !valid_id(&batch.required_terms)
@@ -258,6 +273,7 @@ fn review(batch: Batch) -> Result<Report> {
         day_start_ms: start,
         issues: BTreeMap::new(),
         expected: vec![],
+        differences: vec![],
         open_holds: BTreeMap::new(),
         regions: BTreeMap::new(),
     };
@@ -283,6 +299,19 @@ fn review(batch: Batch) -> Result<Report> {
     let supply = SupplyIndex::build(batch.supply, start, end, &report.regions)?;
     let mut seen = BTreeSet::new();
     let mut open = BTreeMap::new();
+    for (trace, mut pending) in std::mem::take(carry) {
+        let l = &pending.line;
+        let until = supply.until(&l.exit, &l.country, &l.epoch, &l.evidence, start);
+        if pending.terms != batch.required_terms || pending.until != start || until.is_none() {
+            report.flag("carry_invalid");
+            report.open_holds.insert(trace, l.hold);
+            continue;
+        }
+        pending.until = pending.expires_ms.min(until.unwrap());
+        seen.insert(trace.clone());
+        report.regions.get_mut(&l.country).unwrap().requests += 1;
+        open.insert(trace, pending);
+    }
     let mut stopped = BTreeMap::new();
     let mut disputes = BTreeSet::new();
     let mut completed = BTreeMap::new();
@@ -367,6 +396,10 @@ fn review(batch: Batch) -> Result<Report> {
                         line,
                         start: at,
                         until: until.min(expires_ms),
+                        expires_ms,
+                        terms,
+                        consumer: rate.consumer_per_mib,
+                        provider: rate.provider_per_mib,
                     },
                 );
             }
@@ -382,12 +415,15 @@ fn review(batch: Batch) -> Result<Report> {
                     mut line,
                     start: begin,
                     until,
+                    consumer,
+                    provider,
+                    ..
                 }) = open.remove(&trace)
                 else {
                     report.flag("unmatched_close");
                     continue;
                 };
-                let rate = &rates[&line.country];
+
                 if line.country != country
                     || line.epoch != epoch
                     || line.evidence != evidence
@@ -396,8 +432,8 @@ fn review(batch: Batch) -> Result<Report> {
                 {
                     report.flag("invalid_delivery");
                 } else if outcome == Outcome::Delivered && bytes >= MIN_BILLABLE_BYTES {
-                    let debit = points(bytes, rate.consumer_per_mib.into());
-                    let credit = points(bytes, rate.provider_per_mib.into());
+                    let debit = points(bytes, consumer.into());
+                    let credit = points(bytes, provider.into());
                     if debit > line.hold {
                         report.flag("over_hold");
                     } else {
@@ -413,13 +449,21 @@ fn review(batch: Batch) -> Result<Report> {
                             .delivered_bytes
                             .checked_add(bytes)
                             .ok_or("byte_overflow")?;
-                        region.provider_points += credit;
-                        region.consumer_points += debit;
+                        region.provider_points = region
+                            .provider_points
+                            .checked_add(credit)
+                            .ok_or("amount_overflow")?;
+                        region.consumer_points = region
+                            .consumer_points
+                            .checked_add(debit)
+                            .ok_or("amount_overflow")?;
                     }
                 } else if outcome != Outcome::Delivered && bytes != 0 {
                     report.flag("partial_delivery_needs_review");
                 }
-                *available.get_mut(&line.country).unwrap() += line.release;
+                if begin >= start {
+                    *available.get_mut(&line.country).unwrap() += line.release;
+                }
                 completed.insert(trace, line.country.clone());
                 report.expected.push(line);
             }
@@ -444,22 +488,64 @@ fn review(batch: Batch) -> Result<Report> {
         }
     }
     for (trace, pending) in open {
+        if allow_carry
+            && pending.start >= start
+            && pending.until == end
+            && pending.expires_ms > end
+            && !stopped.contains_key(&pending.line.exit)
+        {
+            // A fulfilled request is counted on the completion day only.
+            report
+                .regions
+                .get_mut(&pending.line.country)
+                .unwrap()
+                .requests -= 1;
+            carry.insert(trace, pending);
+            continue;
+        }
         report.open_holds.insert(trace, pending.line.hold);
         report.flag("unclosed_hold");
     }
     let mut actual = BTreeMap::new();
     for line in batch.statement {
-        if actual.insert(line.trace.clone(), line).is_some() {
+        if !valid_id(&line.trace)
+            || !valid_id(&line.exit)
+            || !valid_id(&line.evidence)
+            || !valid_id(&line.epoch)
+            || !valid_country(&line.country)
+        {
+            return Err("invalid_statement");
+        }
+        if let Some(duplicate) = actual.insert(line.trace.clone(), line) {
+            report
+                .differences
+                .push(serde_json::json!({"trace":duplicate.trace,"reason":"duplicate_statement"}));
             report.flag("duplicate_statement");
         }
     }
     for i in 0..report.expected.len() {
         let row = &report.expected[i];
-        if actual.remove(&row.trace).as_ref() != Some(row) {
+        let observed = actual.remove(&row.trace);
+        if observed.as_ref() != Some(row) {
+            let mut diff = serde_json::json!({"trace":row.trace,"reason":"missing_statement"});
+            if let Some(observed) = observed {
+                let expected = serde_json::json!(row);
+                let actual = serde_json::json!(observed);
+                diff["reason"] = "statement_mismatch".into();
+                for (key, value) in expected.as_object().unwrap() {
+                    if value != &actual[key] {
+                        diff["fields"][key] = serde_json::json!([value, actual[key]]);
+                    }
+                }
+            }
+            report.differences.push(diff);
             report.flag("statement_mismatch");
         }
     }
-    for _ in actual {
+    for trace in actual.keys() {
+        report
+            .differences
+            .push(serde_json::json!({"trace":trace,"reason":"extra_statement"}));
         report.flag("extra_statement");
     }
     for (exit, windows) in supply.windows {
@@ -501,6 +587,9 @@ fn output(r: &impl Serialize, ok: bool) -> Result<bool> {
 fn run_cli() -> Result<bool> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
+        [mode, path] if mode == "serve" || mode == "demo" => {
+            ops::http::serve(Path::new(path), mode == "demo")
+        }
         [mode, path] if mode == "probes" => {
             let r = probes(Path::new(path))?;
             output(&r, r.verified > 0 && r.incomplete == 0 && r.failed == 0)
@@ -513,7 +602,9 @@ fn run_cli() -> Result<bool> {
             let r = weekly(days.iter().map(|p| load(p)))?;
             output(&r, r.status == "matched")
         }
-        _ => Err("usage: geo_review day FILE | week DAY1 ... DAY7 | probes DIR"),
+        _ => Err(
+            "usage: geo_review day FILE | week DAY1 ... DAY7 | probes DIR | serve DIR | demo DIR",
+        ),
     }
 }
 fn main() -> std::process::ExitCode {
