@@ -1141,6 +1141,32 @@ impl Ledger {
         ))
     }
 
+    /// One append-only prefix and matching balances, even if writers continue.
+    pub(crate) fn review_snapshot<'a>(
+        &self,
+        ids: impl Iterator<Item = &'a String>,
+    ) -> (u64, usize, HashMap<&'a String, AccountSnapshot>) {
+        let state = self.state.lock();
+        (
+            state.seq,
+            state.entries.len(),
+            ids.filter_map(|id| state.snapshots.get(id).map(|s| (id, *s)))
+                .collect(),
+        )
+    }
+
+    /// Borrow a short bounded chunk. The visitor must never re-enter the ledger.
+    pub(crate) fn review_chunk(
+        &self,
+        offset: usize,
+        end: usize,
+        visit: impl FnOnce(&[LedgerEntry]),
+    ) {
+        debug_assert!(end - offset <= 2048);
+        let state = self.state.lock();
+        visit(&state.entries[offset..end]);
+    }
+
     pub fn entries(
         &self,
         account_id: &str,

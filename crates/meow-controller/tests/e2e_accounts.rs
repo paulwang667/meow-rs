@@ -354,6 +354,7 @@ async fn join_and_pair(router: &Router) -> (String, String, String) {
 
 // Scope the opt-in switch to the test child. Never mutate process-global
 // environment while another controller test might be initializing.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn geo_review_controller() {
     if std::env::var_os("MEOW_TEST_REVIEW_CHILD").is_none() {
@@ -363,7 +364,35 @@ async fn geo_review_controller() {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
+        use meow_billing::geo_ops::witness::Witness;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let audit = tempfile::Builder::new()
+            .prefix("geo")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let storage = audit.path().join("private");
+        std::fs::create_dir(&storage).unwrap();
+        std::fs::set_permissions(
+            &storage,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
+        let socket = audit.path().join("w.sock");
+        Witness::init(&storage).unwrap();
+        let mut witness = Witness::open(&storage).unwrap();
+        let listener = witness.bind(&socket).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let halt = Arc::clone(&done);
+        let worker = std::thread::spawn(move || {
+            while !halt.load(Ordering::Relaxed) {
+                witness.accept(&listener).unwrap();
+            }
+        });
         let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("MEOW_GEO_WITNESS_SOCKET", &socket)
             .env("MEOW_TEST_REVIEW_CHILD", "1")
             .env("MEOW_GEO_REVIEW_DIR", root.path())
             .env_remove("MEOW_GEO_PILOT_DIR")
@@ -371,7 +400,16 @@ async fn geo_review_controller() {
             .args(["--exact", "geo_review_controller", "--nocapture"])
             .status()
             .unwrap();
+        done.store(true, Ordering::Relaxed);
+        drop(std::os::unix::net::UnixStream::connect(socket));
+        worker.join().unwrap();
         assert!(status.success());
+        let seq = if std::env::var_os("MEOW_TEST_GEO_BROWSER").is_some() {
+            7
+        } else {
+            3
+        };
+        assert_eq!(Witness::open(&storage).unwrap().sequence(), seq);
         assert!(root.path().join("review.json").is_file());
         return;
     }
@@ -427,6 +465,14 @@ async fn geo_review_controller() {
         .ledger
         .release("controller-private", start + 60_000)
         .unwrap();
+    for n in 0..12 {
+        let id = format!("page-{n}");
+        billing
+            .ledger
+            .reserve(&id, hash, 5, start + 61_000 + n * 2)
+            .unwrap();
+        billing.ledger.release(&id, start + 61_001 + n * 2).unwrap();
+    }
     let before = billing.ledger.counters().seq;
     let owner = "/api/v1/account/geo-review";
     let ops = "/api/v1/billing/geo-review";
@@ -480,11 +526,14 @@ async fn geo_review_controller() {
     let router = mount(&state, &billing);
     let (status, r, _) = call(&router, "GET", ops, Some("viewer-secret"), None, None).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(r["audit"]["independent"], true);
+    assert_eq!(r["totals"]["holds"], 13);
     assert_eq!(r["accounts"][0]["available"], 620);
     assert_eq!(r["holds"][0]["status"], "released");
     assert_eq!(before, billing.ledger.counters().seq);
     assert_eq!(billing.ledger.counters().settled_events, 0);
 }
+#[cfg(unix)]
 async fn browser_review(app: Router, pair_code: &str) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());

@@ -23,10 +23,11 @@ const actor = name => ({gateway:'测试网关',risk:'风控',clock:'到期任务
 const amounts = ['可用积分','预扣积分',integrated?'待成熟积分':'冻结积分']
 const colors={green:'#159766',amber:'#d9972f',blue:'#5883b8',rust:'#c06443'}
 const mark=code=>make('span',undefined,'dot '+code)
+let navigation=0,cursors=['']
 let key='',tab='holds',data=null,report=null,page=0,filtered=[],session=0
 const error=message=>{by('error').textContent=message;by('error').hidden=!message}
 function logout(){
-  session++
+  session++;navigation++;cursors=['']
   key='';data=null;report=null;filtered=[]
   by('login').reset()
   by('file').value=''
@@ -44,7 +45,12 @@ async function request(path,body){
   const res=await fetch(path,options)
   const result=await res.json().catch(()=>null)
   if(generation!==session)throw Error('会话已结束')
-  if(res.status===401||res.status===403){logout();throw Error(integrated?'权限不足或控制台凭证已失效。':'请使用本次演练的 viewer 凭证。')}
+  if(res.status===401||res.status===403){
+    const message=integrated?'权限不足或控制台凭证已失效。':'请使用本次演练的 viewer 凭证。'
+    logout()
+    error(message)
+    throw Error(message)
+  }
   if(res.status===409 && integrated)throw Error('记录已更新，请刷新后重新核对。')
   if(!res.ok||!result) throw Error('无法核对，请检查输入文件或服务状态。 '+(result?.error||res.status))
   return result
@@ -61,8 +67,8 @@ function svg(tag,props){
 }
 function summary(){
   const accounts=data.accounts
-  by('asof').textContent=(integrated?'已授权钱包 '+accounts.filter(a=>a.status==='approved').length+' / '+accounts.length+'   ·   ':'本机测试账本   ·   ')+utc(data.at)+' UTC'
-  const nums=['available','hold',integrated?'pending':'locked'].map(k=>accounts.reduce((sum,a)=>sum+(k==='locked'?(a.frozen?a.balance:0):a[k]),0))
+  by('asof').textContent=(integrated?'已授权钱包 '+data.totals.approved+' / '+data.totals.accounts+'   ·   '+(data.audit.independent?'独立存证已核验':'本地存证')+' #'+data.audit.seq+'   ·   归档 '+data.audit.archives+' 段   ·   ':'本机测试账本   ·   ')+utc(data.at)+' UTC'
+  const nums=['available','hold',integrated?'pending':'locked'].map(k=>integrated?data.totals[k]:accounts.reduce((sum,a)=>sum+(k==='locked'?(a.frozen?a.balance:0):a[k]),0))
   const total=nums.reduce((a,b)=>a+b,0)
   for (const id of ['figures','strip','ring','legend']) by(id).replaceChildren()
   let x=0
@@ -75,7 +81,7 @@ function summary(){
     by('strip').append(svg('rect',{x,y:0,width,height:8,fill:colors[code]}))
     x+=width
   })
-  const count=data.holds.length
+  const count=integrated?data.totals.holds:data.holds.length
   by('num').textContent='共 '+count+' 笔'
   const ring=by('ring')
   const base={cx:22,cy:22,r:17,fill:'none','stroke-width':6,pathLength:100}
@@ -83,7 +89,7 @@ function summary(){
   let at=0
   const groups=integrated? [['已释放',['released'],'green'],['已扣款',['captured'],'blue'],['预扣中',['open'],'amber']]:[['主动释放',['released'],'green'],['超时释放',['expired'],'blue'],['冻结或撤回',['frozen','revoked'],'rust'],['预扣中',['open'],'amber']]
   for(const [title,states,code] of groups){
-    const n=data.holds.filter(r=>states.includes(r.status)).length
+    const n=integrated?data.totals[states[0]]:data.holds.filter(r=>states.includes(r.status)).length
     const size=100*n/(count||1)
     if(n) ring.append(svg('circle',{...base,stroke:colors[code],'stroke-dasharray':size+' '+(100-size),'stroke-dashoffset':-at}))
     const line=make('div');line.append(mark(code),title,make('b',n))
@@ -219,7 +225,9 @@ if(integrated){
   meta.accounts.head[4]='预扣核对'
   meta.accounts.cells=r=>[r.account,fmt(r.balance),fmt(r.available),fmt(r.hold),
     r.hold_check==='matched'?'一致':r.hold_check?make('span','需复核','pill rust'):'—']
-  by('query').placeholder='搜索账户或交易代号'
+  by('query').placeholder='在本页搜索账户或交易代号'
+  by('export').textContent='导出本页'
+  by('status').setAttribute('aria-label','筛选本页状态')
   for(const m of Object.values(meta))m.head=m.head.map(h=>({'测试账户':'账户代号','追踪号':'交易代号','释放时间':'关闭时间','冻结工单':'冻结序号'})[h]||h)
 }
 function draw(){
@@ -233,6 +241,12 @@ function draw(){
   const part=filtered.slice(page*10,page*10+10)
   const rows=part.map(r=>[...m.cells(r),make('span',labels[m.status(r)],'pill '+tone(m.status(r)))])
   grid([...m.head,'操作详情'],rows,part)
+  if(integrated){
+    const total=data.totals[tab]
+    by('count').textContent='共 '+fmt(total)+' 条  ·  '+(1+data.offset/data.limit)+' / '+Math.max(1,Math.ceil(total/data.limit))+' 页'+(q||filter?' · 本页匹配 '+n+' 条':'')
+    by('prev').disabled=!data.offset;by('next').disabled=!data.next;by('export').disabled=!n
+    return
+  }
   by('count').textContent='共 '+n+' 条  ·  '+(page+1)+' / '+Math.max(1,Math.ceil(n/10))+' 页'
   by('prev').disabled=!page;by('next').disabled=(page+1)*10>=n;by('export').disabled=!n
 }
@@ -240,15 +254,42 @@ function switchTab(name){
   tab=name;page=0
   document.querySelectorAll('[data-tab]').forEach(btn=>btn.setAttribute('aria-pressed',String(btn.dataset.tab===tab)))
   by('query').value=''
-  by('status').replaceChildren(new Option('全部状态',''))
+  by('status').replaceChildren(new Option(integrated?'本页全部状态':'全部状态',''))
   if(tab!=='report')for(const s of new Set(data[tab].map(meta[tab].status)))by('status').add(new Option(labels[s],s))
   draw()
 }
-async function load(){
-  try{data=await request(integrated?endpoint:'/api/overview')}
-  catch(e){if(integrated)logout();throw e}
+function pageUrl(name,cursor){
+  return endpoint+'?view='+(name==='report'?'accounts':name)+'&limit=10'+(cursor?'&cursor='+encodeURIComponent(cursor):'')
+}
+async function load(name=tab,trail=['']){
+  const id=++navigation
+  const same=tab===name&&data
+  const previous=by('query').value,filter=by('status').value
+  let fresh
+  try{fresh=await request(integrated?pageUrl(name,trail.at(-1)):'/api/overview')}
+  catch(e){
+    if(id!==navigation)return
+    if(integrated&&key&&trail.length>1){
+      await load(name)
+      throw Error('数据已变化，已返回首页，请重新核对。')
+    }
+    if(integrated)logout()
+    throw e
+  }
+  if(id!==navigation)return
+  data=fresh;cursors=trail
+  by('detail').close()
   by('login').hidden=true;by('panel').hidden=by('logout').hidden=false
-  by('token').value='';summary();switchTab(tab)
+  by('token').value='';summary();switchTab(name)
+  if(same&&integrated&&trail.length>1){
+    by('query').value=previous
+    if([...by('status').options].some(o=>o.value===filter))by('status').value=filter
+    draw()
+  }
+}
+function navigate(name,trail){
+  error('')
+  load(name,trail).catch(e=>error(e.message))
 }
 by('login').onsubmit=e=>{
   e.preventDefault();key=by('token').value.trim();tab=integrated?'accounts':'holds'
@@ -260,11 +301,11 @@ if(integrated){
   const refresh=async()=>{
     if(!key||!data||document.hidden)return
     try{
-      const next=await request(endpoint)
-      if(next.events.length!==data.events.length||next.ledger_seq!==data.ledger_seq||
-         JSON.stringify(next.accounts)!==JSON.stringify(data.accounts)){
+      const id=navigation
+      const next=await request(pageUrl(tab,''))
+      if(id===navigation&&next.epoch!==data.epoch){
         by('detail').close()
-        data=next;summary();switchTab(tab)
+        data=next;cursors=[''];summary();switchTab(tab)
       }
     }catch(e){logout();error(e.message)}
   }
@@ -286,13 +327,17 @@ by('export').onclick=()=>{
   if(!integrated)return download(filtered)
   const current=tab
   task(by('export'),async()=>{
-    const fresh=await request(endpoint)
-    if(tab!==current)return
+    const id=navigation
+    let fresh
+    try{fresh=await request(pageUrl(current,cursors.at(-1)))}
+    catch(e){if(key&&id===navigation)await load();throw e}
+    if(tab!==current||id!==navigation)return
+    if(fresh.epoch!==data.epoch){await load();throw Error('数据已变化，请确认后重新导出。')}
     data=fresh;summary();draw()
     if(filtered.length)download(filtered)
   })
 }
-by('prev').onclick=()=>{page--;draw()}
-by('next').onclick=()=>{page++;draw()}
+by('prev').onclick=()=>{if(integrated)return navigate(tab,cursors.slice(0,-1));page--;draw()}
+by('next').onclick=()=>{if(integrated)return navigate(tab,[...cursors,data.next]);page++;draw()}
 by('query').oninput=by('status').onchange=()=>{page=0;draw()}
-document.querySelectorAll('[data-tab]').forEach(btn=>btn.onclick=()=>switchTab(btn.dataset.tab))
+document.querySelectorAll('[data-tab]').forEach(btn=>btn.onclick=()=>integrated?navigate(btn.dataset.tab,['']):switchTab(btn.dataset.tab))

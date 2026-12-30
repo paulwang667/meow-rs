@@ -1501,8 +1501,13 @@ pub fn build(
     }
     let mut router = billing_router(api_state.clone());
     if let Some(dir) = std::env::var_os("MEOW_GEO_REVIEW_DIR") {
-        let review =
-            meow_billing::geo_ops::Review::open(&PathBuf::from(dir), &api_state.account_secret)?;
+        let socket = std::env::var_os("MEOW_GEO_WITNESS_SOCKET")
+            .ok_or("review requires independent MEOW_GEO_WITNESS_SOCKET")?;
+        let review = meow_billing::geo_ops::Review::open_witnessed(
+            &PathBuf::from(dir),
+            &api_state.account_secret,
+            &PathBuf::from(socket),
+        )?;
         let (owner, admin) = review.routes(api_state);
         join_router = join_router
             .layer(axum::Extension(review.clone()))

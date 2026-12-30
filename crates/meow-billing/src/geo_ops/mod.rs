@@ -2,6 +2,8 @@
 pub mod engine;
 mod store;
 mod wallet;
+#[cfg(unix)]
+pub mod witness;
 use crate::{
     account_api::require_account,
     api::{
@@ -74,7 +76,7 @@ impl Review {
         }
         let snap = state.accounts.snapshot();
         let scope = self.scope(state, &snap, snap.find_account(id).ok_or(DENIED)?);
-        let last = events.iter().rev().find(|e| e.account == scope.alias);
+        let last = events.latest.get(&scope.alias);
         Ok(Json(
             json!({"revision":last.map_or(0,|e|e.seq),"binding":scope.binding,
             "digest":digest(),"terms":TERMS,"status":status(last,Some(&scope)),
@@ -92,8 +94,8 @@ impl Review {
         use Op::*;
         let mut events = self.0.events.lock();
         self.0.ready(&events)?;
-        let seq = events.len() as u64 + 1;
-        let prev = events.iter().rev().find(|e| e.account == alias);
+        let seq = events.seq + 1;
+        let prev = events.latest.get(alias);
         if prev.map_or(0, |e| e.seq) != cmd.revision {
             return Err(CONFLICT);
         }
@@ -277,9 +279,10 @@ async fn overview(
     State(s): State<BillingApiState>,
     Extension(r): Extension<Review>,
     CurrentPrincipal(p): CurrentPrincipal,
+    axum::extract::Query(page): axum::extract::Query<wallet::Page>,
 ) -> Response {
     require(&p, BillingRole::Viewer)?;
-    blocking(move || r.overview(&s, &p)).await
+    blocking(move || r.overview(&s, &p, &page)).await
 }
 async fn decide(
     State(s): State<BillingApiState>,

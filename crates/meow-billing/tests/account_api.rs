@@ -4106,6 +4106,55 @@ async fn review_real_wallet_two_person_approval_restart_and_revocation() {
     let released = request_review(&app, "viewer-token", REVIEW, None, 200).await;
     assert_eq!(released["holds"][0]["status"], "released");
     assert_eq!(released["accounts"][0]["available"], 620);
+    drop(app);
+    bulk_review_pages(&state, &root, hash).await;
+    let app = review_app(&state, &root);
+    for i in 0..24 {
+        let id = format!("p3-{i}");
+        state.ledger.reserve(&id, hash, 2, 10 + i * 2).unwrap();
+        state.ledger.release(&id, 11 + i * 2).unwrap();
+    }
+    let base = format!("{REVIEW}?view=holds&limit=10");
+    let a = request_review(&app, "viewer-token", &base, None, 200).await;
+    assert_eq!(a["totals"]["holds"], 25);
+    assert_eq!(a["holds"].as_array().unwrap().len(), 10);
+    assert_eq!(a["totals"]["released"], 25);
+    let next = format!("{base}&cursor={}", a["next"].as_str().unwrap());
+    let b = request_review(&app, "viewer-token", &next, None, 200).await;
+    let last = format!("{base}&cursor={}", b["next"].as_str().unwrap());
+    let c = request_review(&app, "viewer-token", &last, None, 200).await;
+    assert_eq!(c["holds"].as_array().unwrap().len(), 5);
+    assert!(c["next"].is_null());
+    let unique: std::collections::HashSet<_> = [&a, &b, &c]
+        .iter()
+        .flat_map(|v| v["holds"].as_array().unwrap())
+        .map(|h| h["trace"].as_str().unwrap())
+        .collect();
+    assert_eq!(unique.len(), 25);
+    request_review(&app, "viewer-token", &format!("{next}f"), None, 409).await;
+    request_review(&app, "reviewer-token", &next, None, 409).await;
+    request_review(
+        &app,
+        "viewer-token",
+        &next.replace("holds", "events"),
+        None,
+        409,
+    )
+    .await;
+    request_review(
+        &app,
+        "viewer-token",
+        &format!("{REVIEW}?limit=101"),
+        None,
+        400,
+    )
+    .await;
+    state.ledger.reserve("late", hash, 2, 90).unwrap();
+    request_review(&app, "viewer-token", &next, None, 409).await;
+    let after = request_review(&app, "viewer-token", &base, None, 200).await;
+    assert_eq!(after["totals"]["open"], 1);
+    assert_eq!(after["accounts"][0]["hold_check"], "matched");
+    state.ledger.release("late", 91).unwrap();
     let changed = request_review(
         &app,
         &access,
@@ -4176,4 +4225,71 @@ async fn review_real_wallet_two_person_approval_restart_and_revocation() {
     assert!(!raw.contains(hash) && !raw.contains("admin-token"));
     std::fs::write(file, raw.replace("approved", "revoked")).unwrap();
     assert!(meow_billing::geo_ops::Review::open(&root, &state.account_secret).is_err());
+}
+
+// Replay a separate file made from real reservation and release templates.
+// Walk the complete result set over the authenticated HTTP router.
+async fn bulk_review_pages(state: &BillingApiState, root: &std::path::Path, hash: &str) {
+    use meow_billing::{EntryKind, LedgerStore, WalLedger};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("bulk.wal");
+    let mut store = WalLedger::open(&path).unwrap();
+    let entries = state
+        .ledger
+        .entries(&meow_billing::consumer_account(hash), None, None);
+    let pair: Vec<_> = entries
+        .into_iter()
+        .filter(|e| matches!(e.kind, EntryKind::Reservation | EntryKind::Release))
+        .collect();
+    assert_eq!(pair.len(), 2);
+    for batch in 0..100 {
+        let mut chunk = Vec::with_capacity(1000);
+        for n in batch * 500..batch * 500 + 500 {
+            for (k, e) in pair.iter().enumerate() {
+                let mut entry = e.clone();
+                entry.seq = 2 * n + 1 + k as u64;
+                entry.event_id = format!("synthetic-{n}");
+                entry.trace_id = entry.event_id.clone();
+                entry.ts_ms = entry.seq;
+                chunk.push(entry);
+            }
+        }
+        store.append(&chunk).unwrap();
+    }
+    drop(store);
+    let mut bulk = state.clone();
+    bulk.ledger = Arc::new(Ledger::open(&path).unwrap());
+    let before = bulk.ledger.counters();
+    assert_eq!(before.entries, 100_000);
+    let app = review_app(&bulk, root);
+    let start = std::time::Instant::now();
+    let base = format!("{REVIEW}?view=holds&limit=100");
+    let mut next = base.clone();
+    let mut seen = std::collections::HashSet::new();
+    let mut largest = 0;
+    for page in 0..500 {
+        let r = request_review(&app, "viewer-token", &next, None, 200).await;
+        assert_eq!(r["totals"]["released"], 50_000);
+        assert_eq!(r["accounts"][0]["hold_check"], "matched");
+        let rows = r["holds"].as_array().unwrap();
+        assert_eq!(rows.len(), 100);
+        assert_eq!(rows[0]["start"], 99_999 - 200 * page);
+        for row in rows {
+            assert!(seen.insert(row["trace"].as_str().unwrap().to_owned()));
+        }
+        largest = largest.max(r.to_string().len());
+        if page == 499 {
+            assert!(r["next"].is_null());
+        } else {
+            next = format!("{base}&cursor={}", r["next"].as_str().unwrap());
+        }
+    }
+    assert!(largest < 64 * 1024);
+    assert_eq!(seen.len(), 50_000);
+    assert_eq!(before.seq, bulk.ledger.counters().seq);
+    assert_eq!(bulk.ledger.counters().settled_events, 0);
+    eprintln!(
+        "P3 bulk: 100000 WAL entries, 500 pages, 50000 unique holds, max {largest} bytes, {:?}",
+        start.elapsed()
+    );
 }
