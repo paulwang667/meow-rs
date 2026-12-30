@@ -62,4 +62,4 @@ node crates/meow-billing/examples/geo_review/ops/browser-test.cjs "$review"
 
 最后一项需要 Node 可解析 playwright-core 并通过 CHROME_BIN 指向可用的 Chrome 可执行文件。使用临时目录和无头浏览器，保留桌面和移动布局截图，不需要真实手机。HTTP 脚本在新目录连续启动三次，在中间完成两次进程重启，检查并发预扣、冻结恢复、解冻后旧授权拒绝及开关状态。浏览器与 HTTP 脚本均关闭自己启动的服务。
 
-[账户与日志逻辑](../../crates/meow-billing/examples/geo_review/ops/mod.rs) · [本机 HTTP 入口](../../crates/meow-billing/examples/geo_review/ops/http.rs) · [运营页面](../../crates/meow-billing/examples/geo_review/ops/index.html) · [跨日处理](../../crates/meow-billing/examples/geo_review/week.rs)
+[账户与日志逻辑](../../crates/meow-billing/examples/geo_review/ops/mod.rs) · [本机 HTTP 入口](../../crates/meow-billing/examples/geo_review/ops/http.rs) · [运营页面](../../crates/meow-billing/examples/geo_review/ops/index.html) · [跨日处理](../../crates/meow-billing/src/geo_ops/engine/week.rs)

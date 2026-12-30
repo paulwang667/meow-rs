@@ -164,81 +164,28 @@ async fn join_pairing_and_account_state_survive_restart_and_corruption_fails_clo
 
     let (state, billing) = build_all(cfg.clone()).await;
     let router = mount(&state, &billing);
-    let (status, invite, _) = call(
+    let (device_token, access, cookie) = join_and_pair(&router).await;
+    let (status, me, _) = call(
         &router,
-        "POST",
-        "/api/v1/billing/invites",
-        Some("admin-secret"),
+        "GET",
+        "/api/v1/account/me",
+        Some(&access),
         None,
-        Some(json!({
-            "owner_id": "owner-e2e",
-            "subject_id": "subj-e2e",
-            "bootstrap": { "gateway_id": GATEWAY, "relay_urls": [] },
-        })),
+        None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "invite failed: {invite}");
-    let invite_code = invite["invite_code"].as_str().unwrap().to_owned();
-    assert!(invite_code.starts_with("inv-"));
-
-    let (status, joined, _) = call(
-        &router,
-        "POST",
-        "/api/v1/billing/join",
-        None,
-        None,
-        Some(json!({
-            "invite_code": invite_code,
-            "endpoint_id": EDGE,
-            "egress_ip": "203.0.113.10",
-            "owner_consent": "self-owned",
-            "accepts_tos": true,
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "join failed: {joined}");
-    let device_token = joined["device_token"].as_str().unwrap().to_owned();
-    let account_id = joined["account_id"].as_str().unwrap().to_owned();
-    assert!(device_token.starts_with("dev-"));
-    assert!(!account_id.is_empty());
-
-    // RBAC tokens are rejected on public account endpoints.
+    assert_eq!(status, StatusCode::OK);
+    assert!(me.get("geo_review").is_none());
     let (status, _, _) = call(
         &router,
-        "POST",
-        "/api/v1/account/pairing-codes",
+        "GET",
+        "/api/v1/billing/geo-review",
         Some("admin-secret"),
         None,
-        Some(json!({})),
+        None,
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-    let (status, code, _) = call(
-        &router,
-        "POST",
-        "/api/v1/account/pairing-codes",
-        Some(&device_token),
-        None,
-        Some(json!({ "label": "browser" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "pairing code failed: {code}");
-    let pairing_code = code["pairing_code"].as_str().unwrap().to_owned();
-    let (status, paired, set_cookie) = call(
-        &router,
-        "POST",
-        "/api/v1/account/pair",
-        None,
-        None,
-        Some(json!({ "pairing_code": pairing_code })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "pair failed: {paired}");
-    let access = paired["access_token"].as_str().unwrap().to_owned();
-    assert_eq!(paired["account_id"], account_id);
-    assert!(set_cookie.contains("HttpOnly"));
-    let cookie = set_cookie.split(';').next().unwrap().to_owned();
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // Contact hints use the configured HMAC key; they survive a restart too.
     let (status, contact, _) = call(
@@ -323,4 +270,238 @@ async fn join_pairing_and_account_state_survive_restart_and_corruption_fails_clo
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn join_and_pair(router: &Router) -> (String, String, String) {
+    let (status, invite, _) = call(
+        router,
+        "POST",
+        "/api/v1/billing/invites",
+        Some("admin-secret"),
+        None,
+        Some(json!({
+            "owner_id": "owner-e2e",
+            "subject_id": "subj-e2e",
+            "bootstrap": { "gateway_id": GATEWAY, "relay_urls": [] },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "invite failed: {invite}");
+    let invite_code = invite["invite_code"].as_str().unwrap().to_owned();
+    assert!(invite_code.starts_with("inv-"));
+
+    let (status, joined, _) = call(
+        router,
+        "POST",
+        "/api/v1/billing/join",
+        None,
+        None,
+        Some(json!({
+            "invite_code": invite_code,
+            "endpoint_id": EDGE,
+            "egress_ip": "203.0.113.10",
+            "owner_consent": "self-owned",
+            "accepts_tos": true,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "join failed: {joined}");
+    let device_token = joined["device_token"].as_str().unwrap().to_owned();
+    let account_id = joined["account_id"].as_str().unwrap().to_owned();
+    assert!(device_token.starts_with("dev-"));
+    assert!(!account_id.is_empty());
+
+    // RBAC tokens are rejected on public account endpoints.
+    let (status, _, _) = call(
+        router,
+        "POST",
+        "/api/v1/account/pairing-codes",
+        Some("admin-secret"),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, code, _) = call(
+        router,
+        "POST",
+        "/api/v1/account/pairing-codes",
+        Some(&device_token),
+        None,
+        Some(json!({ "label": "browser" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "pairing code failed: {code}");
+    let pairing_code = code["pairing_code"].as_str().unwrap().to_owned();
+    let (status, paired, set_cookie) = call(
+        router,
+        "POST",
+        "/api/v1/account/pair",
+        None,
+        None,
+        Some(json!({ "pairing_code": pairing_code })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "pair failed: {paired}");
+    let access = paired["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(paired["account_id"], account_id);
+    assert!(set_cookie.contains("HttpOnly"));
+    let cookie = set_cookie.split(';').next().unwrap().to_owned();
+
+    (device_token, access, cookie)
+}
+
+// Scope the opt-in switch to the test child. Never mutate process-global
+// environment while another controller test might be initializing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn geo_review_controller() {
+    if std::env::var_os("MEOW_TEST_REVIEW_CHILD").is_none() {
+        let root = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("MEOW_TEST_REVIEW_CHILD", "1")
+            .env("MEOW_GEO_REVIEW_DIR", root.path())
+            .env_remove("MEOW_GEO_PILOT_DIR")
+            .env_remove("MEOW_GEO_CHECK")
+            .args(["--exact", "geo_review_controller", "--nocapture"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(root.path().join("review.json").is_file());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let (state, billing) = build_all(cfg.clone()).await;
+    let router = mount(&state, &billing)
+        .merge(meow_controller::portal::portal_router())
+        .merge(meow_controller::console::console_router());
+    let (dev, access, _) = join_and_pair(&router).await;
+    let (status, cred, _) = call(
+        &router,
+        "POST",
+        "/api/v1/account/credentials",
+        Some(&access),
+        None,
+        Some(json!({"label":"isolated"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cred}");
+    let hash = cred["credential_hash"].as_str().unwrap();
+    let start = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+        - 90_000;
+    billing
+        .ledger
+        .adjust(
+            &meow_billing::provider_account("owner-e2e"),
+            120,
+            "fixture",
+            start,
+        )
+        .unwrap();
+    billing
+        .ledger
+        .adjust(
+            &meow_billing::consumer_account(hash),
+            500,
+            "fixture",
+            start + 1,
+        )
+        .unwrap();
+    billing
+        .ledger
+        .reserve("controller-private", hash, 70, start + 2)
+        .unwrap();
+    billing
+        .ledger
+        .release("controller-private", start + 60_000)
+        .unwrap();
+    let before = billing.ledger.counters().seq;
+    let owner = "/api/v1/account/geo-review";
+    let ops = "/api/v1/billing/geo-review";
+    if std::env::var_os("MEOW_TEST_GEO_BROWSER").is_some() {
+        let (status, code, _) = call(
+            &router,
+            "POST",
+            "/api/v1/account/pairing-codes",
+            Some(&dev),
+            None,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        browser_review(router.clone(), code["pairing_code"].as_str().unwrap()).await;
+        let (_, r, _) = call(&router, "GET", ops, Some("viewer-secret"), None, None).await;
+        assert_eq!(r["accounts"][0]["status"], "revoked");
+        assert!(r["accounts"][0]["available"].is_null());
+    }
+    let (status, v, _) = call(&router, "GET", owner, Some(&access), None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status,first,_)=call(&router,"POST",owner,Some(&access),None,Some(json!({"revision":v["revision"],"binding":v["binding"],"digest":v["digest"],"op":"consent"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, r, _) = call(&router, "GET", ops, Some("viewer-secret"), None, None).await;
+    let path = format!("{ops}/{}", r["accounts"][0]["account"].as_str().unwrap());
+    let (status, next, _) = call(
+        &router,
+        "POST",
+        &path,
+        Some("operator-secret"),
+        None,
+        Some(json!({"op":"endorse","revision":first["revision"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
+        &router,
+        "POST",
+        &path,
+        Some("admin-secret"),
+        None,
+        Some(json!({"op":"approve","revision":next["revision"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(before, billing.ledger.counters().seq);
+    drop(router);
+    drop(billing);
+    drop(state);
+    let (state, billing) = build_all(cfg).await;
+    let router = mount(&state, &billing);
+    let (status, r, _) = call(&router, "GET", ops, Some("viewer-secret"), None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(r["accounts"][0]["available"], 620);
+    assert_eq!(r["holds"][0]["status"], "released");
+    assert_eq!(before, billing.ledger.counters().seq);
+    assert_eq!(billing.ledger.counters().settled_events, 0);
+}
+async fn browser_review(app: Router, pair_code: &str) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let pair_code = pair_code.to_owned();
+    let result = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("node")
+            .args([
+                "../meow-billing/examples/geo_review/ops/integration-test.cjs",
+                &url,
+            ])
+            .env("SYNTHETIC_PAIR", pair_code)
+            .status()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert!(result.success());
 }

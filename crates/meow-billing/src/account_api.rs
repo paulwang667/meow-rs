@@ -232,7 +232,7 @@ fn same_origin(headers: &HeaderMap) -> bool {
     origin_host.eq_ignore_ascii_case(host)
 }
 
-fn require_account(
+pub(crate) fn require_account(
     headers: &HeaderMap,
     state: &BillingApiState,
     require_terms: bool,
@@ -729,6 +729,8 @@ struct ContactView {
 
 #[derive(Serialize)]
 struct MeView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    geo_review: Option<Value>,
     account_id: String,
     owner_id: String,
     subject_id: String,
@@ -751,6 +753,7 @@ fn contact_view(c: &Contact) -> ContactView {
 }
 
 async fn get_me(
+    review: Option<axum::Extension<crate::geo_ops::Review>>,
     State(state): State<BillingApiState>,
     headers: HeaderMap,
 ) -> Result<Json<MeView>, ApiError> {
@@ -759,7 +762,22 @@ async fn get_me(
     let account = snap
         .find_account(&scope.account_id)
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    let geo_review = if let Some(axum::Extension(r)) =
+        review.filter(|_| scope.session_kind == SessionKind::Pairing)
+    {
+        let state = state.clone();
+        let id = scope.account_id.clone();
+        Some(
+            tokio::task::spawn_blocking(move || r.view(&state, &id))
+                .await
+                .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "review_failed"))??
+                .0,
+        )
+    } else {
+        None
+    };
     Ok(Json(MeView {
+        geo_review,
         account_id: account.account_id.clone(),
         owner_id: account.owner_id.clone(),
         subject_id: account.subject_id.clone(),
@@ -849,25 +867,16 @@ struct WalletQuery {
     limit: Option<usize>,
 }
 
-/// `GET /api/v1/account/wallet` — a single `subject_id`-scoped wallet view
-/// aggregating contribution (`provider:<owner_id>`) and bound consumption
-/// (`consumer:<credential_hash>`) ledgers. Never mutates the ledger or the
-/// identity graph, and never exposes plaintext credentials or contact hints.
-async fn get_wallet(
-    State(state): State<BillingApiState>,
-    headers: HeaderMap,
-    Query(q): Query<WalletQuery>,
-) -> Result<Json<UnifiedWalletView>, ApiError> {
-    let scope = require_account_scope(&headers, &state, true, Some("account:me:read"))?;
-    let snap = state.accounts.snapshot();
-    let account = snap
-        .find_account(&scope.account_id)
-        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+pub(crate) fn wallet_links(
+    state: &BillingApiState,
+    snap: &crate::AccountState,
+    account: &crate::UserAccount,
+) -> (BTreeSet<String>, BTreeMap<String, (String, String)>) {
     let mut owners = BTreeSet::new();
     owners.insert(account.owner_id.clone());
     let mut credentials: BTreeMap<String, (String, String)> = BTreeMap::new();
     for link in state.risk.list() {
-        if link.subject_id != scope.subject_id {
+        if link.subject_id != account.subject_id {
             continue;
         }
         match link.kind.as_str() {
@@ -885,7 +894,7 @@ async fn get_wallet(
     for cred in snap
         .consumer_credentials
         .iter()
-        .filter(|cred| cred.account_id == scope.account_id)
+        .filter(|cred| cred.account_id == account.account_id)
     {
         credentials.insert(
             cred.credential_hash.clone(),
@@ -893,6 +902,24 @@ async fn get_wallet(
         );
     }
 
+    (owners, credentials)
+}
+
+/// `GET /api/v1/account/wallet` — a single `subject_id`-scoped wallet view
+/// aggregating contribution (`provider:<owner_id>`) and bound consumption
+/// (`consumer:<credential_hash>`) ledgers. Never mutates the ledger or the
+/// identity graph, and never exposes plaintext credentials or contact hints.
+async fn get_wallet(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+    Query(q): Query<WalletQuery>,
+) -> Result<Json<UnifiedWalletView>, ApiError> {
+    let scope = require_account_scope(&headers, &state, true, Some("account:me:read"))?;
+    let snap = state.accounts.snapshot();
+    let account = snap
+        .find_account(&scope.account_id)
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    let (owners, credentials) = wallet_links(&state, &snap, account);
     let today = utc_day(now_ms());
     let mut providers = Vec::new();
     let mut consumers = Vec::new();

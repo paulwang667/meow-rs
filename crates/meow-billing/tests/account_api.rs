@@ -3925,3 +3925,255 @@ async fn geo_binding_consent_and_lease_are_independent_from_v1_and_points() {
     assert_eq!(f.ledger.counters().settled_events, 0);
     assert_eq!(f.ledger.counters().open_reservations, 0);
 }
+
+const OWNER_REVIEW: &str = "/api/v1/account/geo-review";
+const REVIEW: &str = "/api/v1/billing/geo-review";
+
+struct ReviewAuth;
+impl BillingAuth for ReviewAuth {
+    fn authenticate(&self, token: &str) -> Option<BillingPrincipal> {
+        let (id, role) = match token {
+            "viewer-token" => ("reader", BillingRole::Viewer),
+            "reviewer-token" => ("first", BillingRole::Operator),
+            "same-admin" => ("first", BillingRole::Admin),
+            "admin-token" => ("second", BillingRole::Admin),
+            _ => return None,
+        };
+        Some(BillingPrincipal {
+            id: id.into(),
+            role,
+        })
+    }
+}
+fn review_app(state: &BillingApiState, root: &std::path::Path) -> Router {
+    let review = meow_billing::geo_ops::Review::open(root, &state.account_secret).unwrap();
+    let (public, ops) = review.routes(state.clone());
+    billing_router(state.clone())
+        .merge(billing_join_router(state.clone()))
+        .merge(account_router(state.clone()))
+        .merge(public)
+        .merge(ops)
+        .layer(axum::Extension(review))
+}
+async fn request_review(
+    app: &Router,
+    actor: &str,
+    url: &str,
+    body: Option<Value>,
+    expected: u16,
+) -> Value {
+    let (status, r, _) = call(
+        app,
+        if body.is_some() { "POST" } else { "GET" },
+        url,
+        Some(actor),
+        None,
+        body,
+    )
+    .await;
+    assert_eq!(status.as_u16(), expected, "{url} {r}");
+    r
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_real_wallet_two_person_approval_restart_and_revocation() {
+    let f = fixture();
+    let joined = join_fresh(&f, EDGE1, "review-user").await;
+    let dev = joined["device_token"].as_str().unwrap();
+    let (access, _) = pair(&f, &mint_pair_code(&f, dev).await).await;
+    let second = join_fresh(&f, EDGE2, "foreign").await;
+    let (foreign, _) = pair(
+        &f,
+        &mint_pair_code(&f, second["device_token"].as_str().unwrap()).await,
+    )
+    .await;
+    let credential = request_review(
+        &f.router,
+        &access,
+        "/api/v1/account/credentials",
+        Some(json!({"label":"private-label"})),
+        200,
+    )
+    .await;
+    let hash = credential["credential_hash"].as_str().unwrap();
+    let me = request_review(&f.router, &access, "/api/v1/account/me", None, 200).await;
+    let account = me["account_id"].as_str().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("review");
+    std::fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let wal = temp.path().join("billing/ledger.wal");
+    let mut state = f.state.clone();
+    state.auth = Arc::new(ReviewAuth);
+    state.ledger = Arc::new(Ledger::open(&wal).unwrap());
+    state
+        .ledger
+        .adjust(
+            &meow_billing::provider_account("review-user"),
+            120,
+            "seed",
+            1,
+        )
+        .unwrap();
+    state
+        .ledger
+        .adjust(&meow_billing::consumer_account(hash), 500, "seed", 2)
+        .unwrap();
+    state.ledger.reserve("private-trace", hash, 70, 3).unwrap();
+    let original = std::fs::read(&wal).unwrap();
+    request_review(
+        &account_router(state.clone()),
+        &access,
+        OWNER_REVIEW,
+        None,
+        404,
+    )
+    .await;
+    let app = review_app(&state, &root);
+    assert!(me.get("geo_review").is_none());
+    let enabled = request_review(&app, &access, "/api/v1/account/me", None, 200).await;
+    assert_eq!(enabled["geo_review"]["status"], "waiting");
+    let users = request_review(
+        &app,
+        "viewer-token",
+        "/api/v1/billing/user-accounts",
+        None,
+        200,
+    )
+    .await;
+    assert_eq!(users["geo_review_enabled"], true);
+    assert!(meow_billing::geo_ops::Review::open(&root, &state.account_secret).is_err());
+    let wallet = request_review(&app, &access, "/api/v1/account/wallet", None, 200).await;
+    assert_eq!(wallet["total_available"], 550);
+    let v = request_review(&app, &access, OWNER_REVIEW, None, 200).await;
+    request_review(&app, dev, OWNER_REVIEW, None, 401).await;
+    request_review(&app, &access, REVIEW, None, 401).await;
+    let consent = json!({"op":"consent","revision":v["revision"],"digest":v["digest"],"binding":v["binding"]});
+    request_review(&app, &foreign, OWNER_REVIEW, Some(consent.clone()), 409).await;
+    let mine = request_review(&app, &access, OWNER_REVIEW, Some(consent.clone()), 200).await;
+    request_review(&app, &access, OWNER_REVIEW, Some(consent), 409).await;
+    let list = request_review(&app, "viewer-token", REVIEW, None, 200).await;
+    assert_eq!(list["accounts"].as_array().unwrap().len(), 1);
+    let alias = list["accounts"][0]["account"].as_str().unwrap();
+    let path = format!("{REVIEW}/{alias}");
+    assert!(list["accounts"][0]["balance"].is_null());
+    let first = json!({"op":"endorse","revision":mine["revision"]});
+    request_review(&app, "viewer-token", &path, Some(first.clone()), 403).await;
+    let approved = request_review(&app, "reviewer-token", &path, Some(first), 200).await;
+    let approve = json!({"op":"approve","revision":approved["revision"]});
+    request_review(&app, "reviewer-token", &path, Some(approve.clone()), 403).await;
+    request_review(&app, "same-admin", &path, Some(approve.clone()), 403).await;
+    let ok = request_review(&app, "admin-token", &path, Some(approve.clone()), 200).await;
+    request_review(&app, "admin-token", &path, Some(approve), 409).await;
+    drop(app);
+    let app = review_app(&state, &root);
+    let r = request_review(&app, "viewer-token", REVIEW, None, 200).await;
+    assert_eq!(r["credit_enabled"], false);
+    assert_eq!(r["dispatch_enabled"], false);
+    assert_eq!(r["accounts"][0]["available"], wallet["total_available"]);
+    assert_eq!(r["accounts"][0]["hold"], 70);
+    assert_eq!(r["accounts"][0]["hold_check"], "matched");
+    assert_eq!(r["holds"][0]["status"], "open");
+    for private in [
+        hash,
+        account,
+        dev,
+        EDGE1,
+        "private-trace",
+        "private-label",
+        "review-user",
+    ] {
+        assert!(!r.to_string().contains(private));
+    }
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../docs/runbooks/geo-review-sample.json"
+    ))
+    .unwrap();
+    let checked = request_review(
+        &app,
+        "viewer-token",
+        &format!("{REVIEW}/reconcile"),
+        Some(sample),
+        200,
+    )
+    .await;
+    assert_eq!(checked["status"], "matched");
+    assert_eq!(original, std::fs::read(&wal).unwrap());
+    state.ledger.release("private-trace", 5).unwrap();
+    let released = request_review(&app, "viewer-token", REVIEW, None, 200).await;
+    assert_eq!(released["holds"][0]["status"], "released");
+    assert_eq!(released["accounts"][0]["available"], 620);
+    let changed = request_review(
+        &app,
+        &access,
+        "/api/v1/account/credentials",
+        Some(json!({"label":"scope-change"})),
+        200,
+    )
+    .await;
+    assert!(changed["credential_hash"].is_string());
+    let stale = request_review(&app, "viewer-token", REVIEW, None, 200).await;
+    assert_eq!(stale["accounts"][0]["status"], "stale");
+    assert!(stale["accounts"][0]["available"].is_null());
+    assert_eq!(stale["holds"], json!([]));
+    let frozen = request_review(
+        &app,
+        "reviewer-token",
+        &path,
+        Some(json!({"op":"freeze","revision":ok["revision"]})),
+        200,
+    )
+    .await;
+    let blocked = request_review(&app, "viewer-token", REVIEW, None, 200).await;
+    assert!(blocked["accounts"][0]["available"].is_null());
+    assert_eq!(blocked["holds"], json!([]));
+    request_review(
+        &app,
+        &access,
+        OWNER_REVIEW,
+        Some(json!({"op":"revoke","revision":frozen["revision"]})),
+        200,
+    )
+    .await;
+    let revoked = request_review(&app, &access, OWNER_REVIEW, None, 200).await;
+    assert_eq!(revoked["status"], "frozen");
+    assert_eq!(revoked["can_consent"], false);
+    let thaw = json!({"op":"thaw","revision":revoked["revision"]});
+    request_review(&app, "reviewer-token", &path, Some(thaw.clone()), 403).await;
+    request_review(&app, "admin-token", &path, Some(thaw), 200).await;
+    let reset = request_review(&app, &access, OWNER_REVIEW, None, 200).await;
+    assert_eq!(reset["status"], "waiting");
+    assert_eq!(state.ledger.counters().settled_events, 0);
+    assert!(f
+        .audit
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.action == "geo.review.approve"));
+    assert_eq!(
+        request_review(&app, &access, "/api/v1/account/wallet", None, 200).await["total_available"],
+        620
+    );
+    // An interrupted commit must not leave the previous projection readable.
+    std::fs::write(root.join("review.tmp"), b"partial").unwrap();
+    request_review(&app,&access,OWNER_REVIEW,Some(json!({"op":"consent","revision":reset["revision"],"digest":reset["digest"],"binding":reset["binding"]})),503).await;
+    request_review(&app, "viewer-token", REVIEW, None, 503).await;
+    assert_eq!(
+        request_review(&app, &access, "/api/v1/account/wallet", None, 200).await["total_available"],
+        620
+    );
+    drop(app);
+    assert!(meow_billing::geo_ops::Review::open(&root, &state.account_secret).is_err());
+    std::fs::remove_file(root.join("review.tmp")).unwrap();
+    assert!(meow_billing::geo_ops::Review::open(&root, &[0; 32]).is_err());
+    assert!(meow_billing::geo_ops::Review::open(&root, &[99; 32]).is_err());
+    let file = root.join("review.json");
+    let raw = std::fs::read_to_string(&file).unwrap();
+    assert!(!raw.contains(hash) && !raw.contains("admin-token"));
+    std::fs::write(file, raw.replace("approved", "revoked")).unwrap();
+    assert!(meow_billing::geo_ops::Review::open(&root, &state.account_secret).is_err());
+}

@@ -668,7 +668,7 @@ fn ledger_status(err: &BillingError) -> ApiError {
     }
 }
 
-async fn auth_middleware(
+pub(crate) async fn auth_middleware(
     State(state): State<BillingApiState>,
     mut req: Request<Body>,
     next: Next,

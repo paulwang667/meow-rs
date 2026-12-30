@@ -1499,9 +1499,19 @@ pub fn build(
         join_router = join_router.layer(pilot.clone());
         ingest_router = ingest_router.map(|r| r.layer(pilot));
     }
+    let mut router = billing_router(api_state.clone());
+    if let Some(dir) = std::env::var_os("MEOW_GEO_REVIEW_DIR") {
+        let review =
+            meow_billing::geo_ops::Review::open(&PathBuf::from(dir), &api_state.account_secret)?;
+        let (owner, admin) = review.routes(api_state);
+        join_router = join_router
+            .layer(axum::Extension(review.clone()))
+            .merge(owner);
+        router = router.layer(axum::Extension(review)).merge(admin);
+    }
     Ok(Some(BillingRuntime {
         ledger,
-        router: billing_router(api_state),
+        router,
         join_router,
         ingest_router,
         queue_capacity: cfg.queue(),

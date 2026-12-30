@@ -2840,6 +2840,31 @@ th.right {
     }).join("");
   }
 
+  async function reviewWallet(btn) {
+    var session = state.session, review = state.me && state.me.geo_review;
+    if (!review || String(review.revision) !== btn.dataset.revision) return;
+    var revoke = btn.dataset.op === "revoke";
+    var body = { op: btn.dataset.op, revision: review.revision };
+    if (!revoke) {
+      body.digest = review.digest;
+      body.binding = review.binding;
+    }
+    btn.disabled = true;
+    try {
+      var ok = await formDialog({
+        title: revoke ? "撤回钱包对账授权？" : "授权运营查看钱包？",
+        body: revoke ? "撤回后停止后续查询，保留审批记录。已导出的副本不受影响。" : review.terms,
+        focusCancel: true, okLabel: revoke ? "确认撤回" : "同意并提交复核"
+      });
+      if (!ok || session !== state.session) return;
+      await accountApi(accountPath("geo-review"), {method: "POST", body: body});
+      if (session === state.session) toast(revoke ? "已撤回对账授权" : "已提交复核", "success");
+    } finally {
+      btn.disabled = false;
+      if (session === state.session) await refreshAll();
+    }
+  }
+
   function renderAccount() {
     var info = $("account-info");
     var contactsCard = $("account-contacts");
@@ -2858,6 +2883,17 @@ th.right {
       kv("存量归属认领", me ? badge(me.claimed ? "ok" : "neutral", me.claimed ? "已认领" : "未认领") : '<span class="muted">\u2014</span>') +
       '<p class="hint" style="margin-top:14px">账号在首次入网时自动建立；积分账户与身份图谱仅保留不透明标识，不记录联系方式明文或原始 IP。</p>';
 
+    var review = me && me.geo_review;
+    if (review) {
+      var labels = {unavailable:"对账暂停，请联系运营人员", waiting:"未授权", consented:"待初审", endorsed:"待复核", approved:"已授权",
+        frozen:"对账已冻结", revoked:"已撤回", stale:"账户或协议已变更，需重新授权"};
+      var attr = ' data-action="wallet-review" data-revision="' + esc(review.revision) + '"';
+      info.innerHTML += '<h3>钱包对账授权</h3><p>' + esc(labels[review.status] || "状态未知") + '</p>' +
+        '<p class="hint">' + esc(review.terms) + '</p>' +
+        (review.can_consent && (!review.can_revoke || review.status === "stale") ?
+          '<button class="btn" data-op="consent"' + attr + '>授权对账</button>' : '') +
+        (review.can_revoke ? '<button class="btn" data-op="revoke"' + attr + '>撤回授权</button>' : '');
+    }
     var contacts = safeArray(me && me.contacts);
     var contactRows = contacts.length
       ? contacts.map(function (c) {
@@ -3390,6 +3426,7 @@ th.right {
 
   function handleAction(btn) {
     var action = btn.dataset.action;
+    if (action === "wallet-review") return reviewWallet(btn);
     if (action === "geo-consent") return changeGeoConsent(btn);
     if (action === "hold-edge" || action === "revoke-edge") return controlEdge(btn);
     if (action === "scan") return scanPair();

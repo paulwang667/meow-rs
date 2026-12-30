@@ -1607,6 +1607,7 @@ th.right {
       </div>
       <div class="toolbar">
         <input id="user-search" class="search" placeholder="按账号 / owner / subject / 掩码筛选" autocomplete="off" spellcheck="false">
+        <a id="geo-review-link" class="btn hidden" href="/console/geo-review" target="_blank" rel="noopener noreferrer">运营对账</a>
         <span id="user-accounts-summary" class="muted"></span>
         <span class="grow"></span>
         <button class="btn" data-action="refresh">刷新</button>
@@ -2397,7 +2398,6 @@ th.right {
           ? kv("头部消费", esc(safeArray(report.top_consumers).map(function (r) { return r.account_id + " (" + fmtPoints(r.points) + ")"; }).join("、")))
           : "");
     }
-  }
 
     var portal = state.data.portal || {};
     portalBox.innerHTML = "<h3>消费入口（后台管理）</h3>" +
@@ -2407,6 +2407,7 @@ th.right {
       '<label>TLS 端口 <input id="portal-port" type="number" min="1" max="65535" value="' + esc(portal.port == null ? 443 : portal.port) + '"></label>' +
       '<button type="button" class="btn primary sm" data-action="portal-save">保存入口</button>' +
       "</div>";
+  }
 
   // ── invites ───────────────────────────────────────────────────
   function renderInvites() {
@@ -3209,6 +3210,8 @@ th.right {
   function renderUserAccounts() {
     var box = $("user-account-rows");
     var summary = $("user-accounts-summary");
+    var reviewLink = $("geo-review-link");
+    if (reviewLink) reviewLink.classList.toggle("hidden", state.billingDisabled || !state.data.userAccounts || !state.data.userAccounts.geo_review_enabled);
     if (state.billingDisabled) {
       box.innerHTML = emptyRow(10, "计费模块未启用");
       summary.textContent = "";

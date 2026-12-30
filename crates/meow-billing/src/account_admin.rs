@@ -60,6 +60,7 @@ fn clamp_limit(limit: Option<usize>) -> usize {
 /// `GET /api/v1/billing/user-accounts?limit=` — viewer lists natural-person
 /// accounts with masked contact hints and device metadata only.
 async fn get_user_accounts(
+    review: Option<axum::Extension<crate::geo_ops::Review>>,
     State(state): State<BillingApiState>,
     CurrentPrincipal(actor): CurrentPrincipal,
     Query(query): Query<ListQuery>,
@@ -124,9 +125,11 @@ async fn get_user_accounts(
         b_ts.cmp(&a_ts)
     });
     accounts.truncate(limit);
-    Ok(Json(
-        json!({ "total": total, "limit": limit, "accounts": accounts }),
-    ))
+    let mut result = json!({ "total": total, "limit": limit, "accounts": accounts });
+    if review.is_some() {
+        result["geo_review_enabled"] = json!(true);
+    }
+    Ok(Json(result))
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,4 +1,6 @@
 'use strict'
+const integrated=location.pathname==='/console/geo-review'
+const endpoint='/api/v1/billing/geo-review'
 const by = id => document.getElementById(id)
 const make = (tag, text, cls) => {
   const node=document.createElement(tag)
@@ -6,17 +8,19 @@ const make = (tag, text, cls) => {
   if (cls) node.className=cls
   return node
 }
-const fmt = n => n.toLocaleString('zh-CN')
+const fmt = n => n==null?'—':n.toLocaleString('zh-CN')
 const utc = n => n==null ? '—' : new Date(n).toISOString().slice(0,19).replace('T',' ')
 const labels={
+  consented:'待初审',endorsed:'待复核',endorse:'初审',stale:'授权失效',captured:'已扣款',
   open:'预扣中',expired:'超时释放',released:'主动释放',revoked:'已撤回',frozen:'风险冻结',
   waiting:'待同意',approved:'审批通过',pending:'待审批',consent:'协议同意',approve:'业务审批',
   revoke:'撤回同意',freeze:'冻结',thaw:'解冻',reserve:'预扣',release:'释放',expire:'到期'
 }
-const tone = s => ['frozen','freeze','revoked','revoke'].includes(s)?'rust':
-  ['waiting','pending','open'].includes(s)?'amber':['expire','expired'].includes(s)?'blue':'green'
+if(integrated)Object.assign(labels,{approve:'批准查看',released:'已释放',frozen:'查看冻结',freeze:'冻结查看',thaw:'解冻重置'})
+const tone = s => ['stale','frozen','freeze','revoked','revoke'].includes(s)?'rust':
+  ['consented','endorsed','waiting','pending','open'].includes(s)?'amber':['expire','expired'].includes(s)?'blue':'green'
 const actor = name => ({gateway:'测试网关',risk:'风控',clock:'到期任务',approver:'审批员'})[name] || name
-const amounts = ['可用积分','预扣积分','冻结积分']
+const amounts = ['可用积分','预扣积分',integrated?'待成熟积分':'冻结积分']
 const colors={green:'#159766',amber:'#d9972f',blue:'#5883b8',rust:'#c06443'}
 const mark=code=>make('span',undefined,'dot '+code)
 let key='',tab='holds',data=null,report=null,page=0,filtered=[],session=0
@@ -35,12 +39,13 @@ function logout(){
 }
 async function request(path,body){
   const generation=session
-  const options={headers:{Authorization:'Bearer '+key}}
+  const options={cache:'no-store',headers:{Authorization:'Bearer '+key}}
   if(body){options.method='POST';options.headers['Content-Type']='application/json';options.body=JSON.stringify(body)}
   const res=await fetch(path,options)
   const result=await res.json().catch(()=>null)
   if(generation!==session)throw Error('会话已结束')
-  if(res.status===401||res.status===403){logout();throw Error('请使用本次演练的 viewer 凭证。')}
+  if(res.status===401||res.status===403){logout();throw Error(integrated?'权限不足或控制台凭证已失效。':'请使用本次演练的 viewer 凭证。')}
+  if(res.status===409 && integrated)throw Error('记录已更新，请刷新后重新核对。')
   if(!res.ok||!result) throw Error('无法核对，请检查输入文件或服务状态。 '+(result?.error||res.status))
   return result
 }
@@ -56,8 +61,8 @@ function svg(tag,props){
 }
 function summary(){
   const accounts=data.accounts
-  by('asof').textContent='本机测试账本   ·   '+utc(data.at)+' UTC'
-  const nums=['available','hold','locked'].map(k=>accounts.reduce((sum,a)=>sum+(k==='locked'?(a.frozen?a.balance:0):a[k]),0))
+  by('asof').textContent=(integrated?'已授权钱包 '+accounts.filter(a=>a.status==='approved').length+' / '+accounts.length+'   ·   ':'本机测试账本   ·   ')+utc(data.at)+' UTC'
+  const nums=['available','hold',integrated?'pending':'locked'].map(k=>accounts.reduce((sum,a)=>sum+(k==='locked'?(a.frozen?a.balance:0):a[k]),0))
   const total=nums.reduce((a,b)=>a+b,0)
   for (const id of ['figures','strip','ring','legend']) by(id).replaceChildren()
   let x=0
@@ -76,7 +81,8 @@ function summary(){
   const base={cx:22,cy:22,r:17,fill:'none','stroke-width':6,pathLength:100}
   ring.append(svg('circle',{...base,stroke:'#edf2ef'}))
   let at=0
-  for(const [title,states,code] of [['主动释放',['released'],'green'],['超时释放',['expired'],'blue'],['冻结或撤回',['frozen','revoked'],'rust'],['预扣中',['open'],'amber']]){
+  const groups=integrated? [['已释放',['released'],'green'],['已扣款',['captured'],'blue'],['预扣中',['open'],'amber']]:[['主动释放',['released'],'green'],['超时释放',['expired'],'blue'],['冻结或撤回',['frozen','revoked'],'rust'],['预扣中',['open'],'amber']]
+  for(const [title,states,code] of groups){
     const n=data.holds.filter(r=>states.includes(r.status)).length
     const size=100*n/(count||1)
     if(n) ring.append(svg('circle',{...base,stroke:colors[code],'stroke-dasharray':size+' '+(100-size),'stroke-dashoffset':-at}))
@@ -84,18 +90,45 @@ function summary(){
     by('legend').append(line);at+=size
   }
 }
-const accountStatus=a=>a.frozen?'frozen':a.approval?'approved':a.consent?'pending':'waiting'
+const accountStatus=a=>integrated?a.status:a.frozen?'frozen':a.approval?'approved':a.consent?'pending':'waiting'
+function addActions(entries,row){
+  const admin=data.role==='Admin'
+  const operator=admin||data.role==='Operator'
+  const actions=[]
+  if(operator&&row.status==='consented')actions.push(['endorse','通过初审'])
+  if(admin&&row.status==='endorsed'&&data.actor!==row.reviewer)actions.push(['approve','批准查看'])
+  if(operator&&!row.frozen)actions.push(['freeze','冻结查看'])
+  if(admin&&row.frozen)actions.push(['thaw','解冻并重置授权'])
+  for(const [op,text] of actions){
+    const button=make('button',text)
+    button.dataset.op=op
+    entries.append(make('dt',''),button)
+    button.onclick=()=>task(button,async()=>{
+      if(!confirm('确认对 '+row.account+' 执行「'+text+'」？仅影响对账查看权限。'))return
+      by('detail').close()
+      try{await request(endpoint+'/'+encodeURIComponent(row.account),{op,revision:row.revision})}
+      finally{if(key)await load()}
+    })
+  }
+}
 function showDetail(row){
   const entries=by('facts');entries.replaceChildren()
   function field(label,value){entries.append(make('dt',label),make('dd',value??'—'))}
   by('heading').textContent=({holds:'预扣详情',events:'存证详情',accounts:'账户详情'})[tab]
   if(tab==='holds'){
-    field('追踪号',row.trace);field('账户',row.account);field('金额',row.points)
-    field('审批序号',row.approval);field('预扣时间',utc(row.start));field('到期时间',utc(row.expires))
+    field(integrated?'交易代号':'追踪号',row.trace);field('账户',row.account);field('金额',row.points)
+    if(!integrated)field('审批序号',row.approval)
+    field('预扣时间',utc(row.start));field('到期时间',utc(row.expires))
     field('释放时间',utc(row.closed));field('状态',labels[row.status])
   }else if(tab==='accounts'){
     field('账户',row.account);field('总积分',row.balance);field('可用',row.available)
-    field('预扣',row.hold);field('冻结工单',row.frozen);field('同意序号',row.consent);field('审批序号',row.approval)
+    field('预扣',row.hold);field(integrated?'冻结序号':'冻结工单',row.frozen);field('同意序号',row.consent);field('审批序号',row.approval)
+    if(integrated){
+      field('对账授权',labels[row.status]);field('待成熟',row.pending)
+      field('预扣核对',row.hold_check==='matched'?'流水与账本一致':row.hold_check?'需复核':'未授权')
+      if(row.status==='endorsed')field('初审人',row.reviewer)
+      addActions(entries,row)
+    }
   }else{
     const e=row.event
     field('事件序号',e.seq);field('操作时间',utc(e.at));field('账户',e.account);field('操作人',actor(e.actor))
@@ -103,7 +136,8 @@ function showDetail(row){
     for(const [name,title] of Object.entries({case_id:'冻结工单',digest:'协议摘要',consent:'同意序号',trace:'追踪号',points:'积分',approval:'审批序号'})){
       if(name in e.command)field(title,e.command[name])
     }
-    field('前序校验码',e.prev);field('记录校验码',row.mac)
+    if(integrated){field('账户范围摘要',e.command.binding);field('前次序号',e.command.revision)}
+    else{field('前序校验码',e.prev);field('记录校验码',row.mac)}
   }
   by('detail').showModal()
 }
@@ -135,7 +169,8 @@ const fields={country:'地区',exit:'出口',epoch:'代次',evidence:'证据',ra
 function reviewView(){
   const wrap=by('report');wrap.replaceChildren();by('grid').replaceChildren()
   if(!report){
-    wrap.append(make('h2','核对独立对账单'),make('p','选择单日 JSON 文件，或按日期顺序合并为七日数组。文件只发往本机服务，最大 8 MiB。'))
+    wrap.append(make('h2','核对独立对账单'),make('p','选择单日 JSON 文件，或按日期顺序合并为七日数组。'+(integrated?'仅上传已脱敏的试算文件至控制器，最大 8 MiB。结果不写账。':'文件只发往本机服务，最大 8 MiB。')))
+    if(integrated)return
     const sample=make('button','试用单日样本');sample.id='sample'
     sample.onclick=()=>task(sample,async()=>runReview(await (await fetch('/sample.json')).json()))
     wrap.append(sample);return
@@ -164,7 +199,7 @@ function reviewView(){
   grid(['日期','地区','交付 / 请求','消费','供给','出口小时','转入','转出','异议'],rows)
 }
 async function runReview(input){
-  report=await request('/api/review',input);switchTab('report')
+  report=await request(integrated?endpoint+'/reconcile':'/api/review',input);switchTab('report')
 }
 function download(value){
   const a=make('a')
@@ -179,6 +214,13 @@ const meta={
     cells:r=>[r.account,fmt(r.balance),fmt(r.available),fmt(r.hold),r.frozen||'—']},
   events:{head:['序号','测试账户','记录时间','操作人','关联编号','操作'],status:r=>r.event.command.op,
     cells:({event:e})=>['#'+e.seq,e.account,utc(e.at),actor(e.actor),e.command.trace||e.command.case_id||e.command.consent||'—']}
+}
+if(integrated){
+  meta.accounts.head[4]='预扣核对'
+  meta.accounts.cells=r=>[r.account,fmt(r.balance),fmt(r.available),fmt(r.hold),
+    r.hold_check==='matched'?'一致':r.hold_check?make('span','需复核','pill rust'):'—']
+  by('query').placeholder='搜索账户或交易代号'
+  for(const m of Object.values(meta))m.head=m.head.map(h=>({'测试账户':'账户代号','追踪号':'交易代号','释放时间':'关闭时间','冻结工单':'冻结序号'})[h]||h)
 }
 function draw(){
   const result=tab==='report'
@@ -203,15 +245,32 @@ function switchTab(name){
   draw()
 }
 async function load(){
-  data=await request('/api/overview')
+  try{data=await request(integrated?endpoint:'/api/overview')}
+  catch(e){if(integrated)logout();throw e}
   by('login').hidden=true;by('panel').hidden=by('logout').hidden=false
   by('token').value='';summary();switchTab(tab)
 }
 by('login').onsubmit=e=>{
-  e.preventDefault();key=by('token').value.trim();tab='holds'
+  e.preventDefault();key=by('token').value.trim();tab=integrated?'accounts':'holds'
   task(e.submitter||by('login').querySelector('button'),load)
 }
 by('logout').onclick=logout
+if(integrated){
+  window.addEventListener('pagehide',logout)
+  const refresh=async()=>{
+    if(!key||!data||document.hidden)return
+    try{
+      const next=await request(endpoint)
+      if(next.events.length!==data.events.length||next.ledger_seq!==data.ledger_seq||
+         JSON.stringify(next.accounts)!==JSON.stringify(data.accounts)){
+        by('detail').close()
+        data=next;summary();switchTab(tab)
+      }
+    }catch(e){logout();error(e.message)}
+  }
+  document.addEventListener('visibilitychange',refresh)
+  setInterval(refresh,30000)
+}
 by('reload').onclick=e=>task(e.currentTarget,load)
 by('upload').onclick=()=>by('file').click()
 by('file').onchange=()=>task(by('upload'),async()=>{
@@ -223,7 +282,16 @@ by('file').onchange=()=>task(by('upload'),async()=>{
   try{value=JSON.parse(await file.text())}catch{throw Error('无法解析 JSON 文件。')}
   await runReview(value)
 })
-by('export').onclick=()=>download(filtered)
+by('export').onclick=()=>{
+  if(!integrated)return download(filtered)
+  const current=tab
+  task(by('export'),async()=>{
+    const fresh=await request(endpoint)
+    if(tab!==current)return
+    data=fresh;summary();draw()
+    if(filtered.length)download(filtered)
+  })
+}
 by('prev').onclick=()=>{page--;draw()}
 by('next').onclick=()=>{page++;draw()}
 by('query').oninput=by('status').onchange=()=>{page=0;draw()}

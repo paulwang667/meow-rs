@@ -12,6 +12,7 @@ pub mod api;
 pub use api::PortalConfig;
 pub mod authenticity;
 pub mod geo;
+pub mod geo_ops;
 pub mod ledger;
 pub mod model;
 pub mod onboarding;

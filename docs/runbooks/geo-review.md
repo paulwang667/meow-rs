@@ -4,6 +4,8 @@
 
 适用于从 P2 提交 `03033676` 派生的开发分支。新增的网关审计默认关闭。day、week 和 probes 只读取本地文件并向标准输出写报告。[本机运营对账台及账户演练](geo-ops-isolated.md)提供独立的 serve、demo 模式。均不读取线上账户或调用真实结算接口。所有报告均标记 `credit_enabled=false`。任何结果都不会改变调度、积分或地区名额。
 
+[控制器钱包对账与双人审批](geo-wallet-review.md)另需显式配置。控制器通过账户服务和账本读取授权范围内的快照，导入文件和命令行共用[试算逻辑](../../crates/meow-billing/src/geo_ops/engine.rs)。
+
 ## 运行
 
 从工作树根目录执行。测试使用临时账户、本机回环、内置合成证据和离线 Cargo 缓存。
@@ -50,7 +52,7 @@ review="${CARGO_TARGET_DIR:-target}/debug/examples/geo_review"
 "$review" week day1.json day2.json day3.json day4.json day5.json day6.json day7.json
 ```
 
-[七日检查](../../crates/meow-billing/examples/geo_review/week.rs)重算七个连续 UTC 日，跨日重复 trace、同地区同版本改价、缺少实际试算扣分或任一日有差异均不能通过。缺日和乱序直接拒绝。检查的是输入文件一致性，七份合成文件不能替代真实连续观察。
+[七日检查](../../crates/meow-billing/src/geo_ops/engine/week.rs)重算七个连续 UTC 日，跨日重复 trace、同地区同版本改价、缺少实际试算扣分或任一日有差异均不能通过。缺日和乱序直接拒绝。检查的是输入文件一致性，七份合成文件不能替代真实连续观察。
 
 跨日预扣仅在原供给连续至午夜、原租约尚未过期且未停供时转入下一日。次日零点核对同地区、出口、代次、证据和协议版本，保留原费率和截止时间。关闭事件及独立对账单放在完成日，按完成日统计请求与交付，预扣占用归原日，释放额不增加次日额度。报告中 carry_in、carry_out 为当日转入和转出笔数。缺证、超时、未匹配或第七日末仍未结清均须复核。单日与七日报告的 differences 包含差异追踪号和字段，金额顺序为试算值、对账单值。
 

@@ -68,3 +68,13 @@ test('billing errors are surfaced from the API error field', () => {
   assert.match(script, /payload\.error \|\| payload\.message/);
   assert.match(script, /"forbidden": "权限不足/);
 });
+
+test('operator shell registers bootstrap without touching unmounted panels', () => {
+  let boot;
+  const document = {
+    readyState: 'loading',
+    addEventListener(type, fn) { if (type === 'DOMContentLoaded') boot = fn; }
+  };
+  vm.runInNewContext(script, { document });
+  assert.equal(typeof boot, 'function');
+});

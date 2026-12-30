@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Serialize)]
-pub(super) struct Week {
+pub struct Week {
     pub status: &'static str,
     credit_enabled: bool,
     days: Vec<DaySummary>,
@@ -18,7 +18,7 @@ struct DaySummary {
 
 /// Fold raw daily inputs, never trust a caller-supplied "matched" flag.
 /// Retain only aggregate statistics and the cross-day idempotency keys.
-pub(super) fn weekly(days: impl Iterator<Item = Result<Batch>>) -> Result<Week> {
+pub fn weekly(days: impl Iterator<Item = Result<Batch>>) -> Result<Week> {
     let mut carry = BTreeMap::new();
     let mut previous = None;
     let mut seen = BTreeSet::new();
