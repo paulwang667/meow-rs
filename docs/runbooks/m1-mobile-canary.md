@@ -1,5 +1,7 @@
 # M1 移动管理门户灰度验收记录
 
+> 追加验证见[非住宅出口真实 HTTPS 停流记录](m1-live-pause-canary.md)。下文保留首次验收时的网络分类和验证边界。
+
 2026-12-30，UTC。关联[实施与验收计划](../specs/edge-device-expansion-plan.md)和[灰度环境说明](ai4opc-canary-deployment.md)。本轮验证一台已入网 Mac 与 [移动门户](https://cp.ai4opc.com.cn/portal) 之间的管理链路。消费放行和住宅资格另行验收。
 
 ## 部署清单
