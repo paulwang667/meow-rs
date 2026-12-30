@@ -1,0 +1,13 @@
+[Unit]
+Description=Stop P1 sampling and persist the manual review report
+After=meow-geo-shadow.service
+
+[Service]
+Type=oneshot
+User=meow-geo
+ExecCondition=/usr/bin/python3 -IB -c 'import json,time,sys; sys.exit(int(time.time()<json.load(open("/etc/meow-geo/config.json"))["end"]))'
+ExecStart=+/usr/bin/systemctl disable --now meow-geo-baseline.timer meow-geo-probe.timer
+ExecStart=+/usr/bin/systemctl stop meow-geo-baseline.service meow-geo-probe.service
+ExecStart=-+/usr/bin/unlink /run/meow-geo-input/context.json
+ExecStart=/usr/bin/python3 -EsB /opt/meow-geo/report.py --final
+UMask=0077

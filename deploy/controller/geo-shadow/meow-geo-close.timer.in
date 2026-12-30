@@ -1,0 +1,8 @@
+[Unit]
+Description=End the seven-day geo shadow window
+[Timer]
+OnCalendar=@CLOSE_UTC@ UTC
+AccuracySec=1s
+Persistent=yes
+[Install]
+WantedBy=timers.target

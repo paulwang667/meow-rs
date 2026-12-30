@@ -1,0 +1,8 @@
+[Unit]
+Description=Check in with the fixed MewEdge P1 witnesses
+[Timer]
+OnBootSec=30
+OnUnitActiveSec=30
+AccuracySec=1s
+[Install]
+WantedBy=timers.target

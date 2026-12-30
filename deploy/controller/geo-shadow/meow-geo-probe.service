@@ -1,0 +1,16 @@
+[Unit]
+Description=Non-billable cloud witness for MewEdge P1
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+LoadCredential=probe.json:/etc/meow-geo-witness/probe.json
+RuntimeDirectory=meow-geo-witness
+RuntimeDirectoryMode=0700
+ExecStartPre=/usr/bin/install -m600 ${CREDENTIALS_DIRECTORY}/probe.json /run/meow-geo-witness/probe.json
+ExecStart=/usr/bin/python3 -IB /opt/meow-geo/probe.py /run/meow-geo-witness/probe.json
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+TimeoutStartSec=25

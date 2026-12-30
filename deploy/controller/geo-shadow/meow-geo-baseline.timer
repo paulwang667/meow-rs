@@ -1,0 +1,10 @@
+[Unit]
+Description=Sample actual authorization and audit for geo shadow
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

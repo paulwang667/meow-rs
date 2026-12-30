@@ -1,0 +1,23 @@
+[Unit]
+Description=MewEdge geo shadow read-only v1 and ledger sampler
+After=meow-canary.service meow-controller.service
+
+[Service]
+Type=oneshot
+User=root
+Group=meow-geo
+ExecStart=/usr/bin/python3 -IB /opt/meow-geo/baseline.py
+StateDirectory=meow-geo-baseline
+StateDirectoryMode=0700
+RuntimeDirectory=meow-geo-input
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+UMask=0077
+TimeoutStartSec=15

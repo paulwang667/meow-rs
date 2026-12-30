@@ -1,0 +1,26 @@
+[Unit]
+Description=MewEdge P1 geography comparison only
+After=meow-geo-baseline.service
+
+[Service]
+User=meow-geo
+Group=meow-geo
+SupplementaryGroups=www-data
+ExecStart=/usr/bin/python3 -EsB /opt/meow-geo/service.py
+Restart=on-failure
+RestartSec=5
+StateDirectory=meow-geo
+StateDirectoryMode=0700
+RuntimeDirectory=meow-geo
+RuntimeDirectoryMode=0711
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=/var/lib/meow-controller /etc/meow-controller /etc/meow-canary
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
