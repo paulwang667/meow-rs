@@ -218,6 +218,85 @@ class MirrorTests(unittest.TestCase):
                                    f"1:{self.head.hex()}", BIN)
         self.assertFalse(dest.exists())
 
+    def test_rebuild_either_station_from_digest_tail_and_local_escrow(self):
+        self.ask(True)
+        base = f"1:{self.head.hex()}"
+        root = self.root
+        self.local_proc.close()
+        self.remote_proc.close()
+        for site in ("local", "remote"):
+            recovery.copy_verified("backup", "witness", root/site, root/(site+"-snapshot"),
+                                   root/site/"key", base, BIN)
+            recovery.copy_verified("restore", "witness", root/(site+"-snapshot"), root/(site+"-old"),
+                                   root/site/"key", base, BIN)
+        self.relay.local = root/"primary-live"
+        self.receiver.local = root/"other-live"
+        with serve(root/"local", self.relay.local), serve(root/"remote", self.receiver.local):
+            for _ in range(3):
+                self.ask(True)
+        latest = f"4:{self.head.hex()}"
+        journal(root/"review", [record(i) for i in range(1, 5)])
+
+        def witness(*args, ok=True):
+            result = subprocess.run([BIN/"geo_witness", *args], timeout=10, capture_output=True)
+            self.assertEqual(result.returncode == 0, ok, result.stderr)
+
+        for source, dest in [("local", "remote"), ("remote", "local")]:
+            tail = root/(dest+"-tail")
+            stale = root/(dest+"-old")
+            new = root/(dest+"-rebuilt")
+            witness("export-tail", root/source, "1:"+"f"*64, latest, tail, ok=False)
+            self.assertFalse(tail.exists())
+            witness("export-tail", root/source, base, latest, tail)
+            self.assertEqual(tail.stat().st_mode & 0o777, 0o600)
+            content = tail.read_bytes()
+            self.assertEqual(len(content), 3*32)
+            self.assertNotIn((root/source/"key").read_bytes(), content)
+            for invalid in (content[:-1], content+b"x", content[::-1]):
+                tail.write_bytes(invalid)
+                witness("rebuild", stale, base, latest, tail, new, ok=False)
+                self.assertFalse(new.exists())
+            tail.write_bytes(content)
+            witness("rebuild", stale, base, latest, tail, new)
+            witness("rebuild", stale, base, latest, tail, new, ok=False)
+            for name in ("key", "receipts", "head"):
+                self.assertEqual((new/name).read_bytes(), (root/dest/name).read_bytes())
+            self.assertEqual((stale/"receipts").stat().st_size, 104)
+
+        self.relay.local = root/"primary-back"
+        self.receiver.local = root/"other-back"
+        with serve(root/"local-rebuilt", self.relay.local), serve(root/"remote-rebuilt", self.receiver.local):
+            check = subprocess.check_output([BIN/"geo_review", "checkpoint", root/"review", self.key, self.client])
+            self.assertEqual(check.strip(), f"seq=4 head={self.head.hex()}".encode())
+            self.ask(True)
+            self.ask()
+
+    def test_real_tls_ack_loss_requires_explicit_completion(self):
+        def lose_ack(raw):
+            with self.receiver.ctx.wrap_socket(raw, server_side=True) as peer:
+                mirror.verify(peer, self.receiver.ctx)
+                mirror.unix(self.other, self.uid, mirror.receive(peer, 73))
+                # Simulate losing the return path after the remote fsync.
+
+        self.ask(True)
+        normal = self.receiver.exchange
+        self.receiver.exchange = lose_ack
+        with self.assertRaises(OSError):
+            self.ask(True)
+        self.receiver.exchange = normal
+        self.assertEqual((self.root/"local/receipts").stat().st_size, 104)
+        self.assertEqual((self.root/"remote/receipts").stat().st_size, 208)
+        with self.assertRaises(OSError):
+            self.ask()
+        with self.assertRaises(OSError):
+            self.ask(True)
+        digest = hashlib.sha256(encode(record(2))).digest()
+        target = hashlib.sha256(b"geo-review-chain-v1"+self.head+digest).digest()
+        mirror.finish(self.local, self.uid, self.remote, 2, self.head, target, digest)
+        self.seq, self.head = 2, target
+        self.ask()
+        self.ask(True)
+
     def test_finish_only_remote_confirmed_last_decision(self):
         req = self.ask(True)
         journal(self.root/"review",[record(1),record(2)])

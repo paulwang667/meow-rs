@@ -386,6 +386,13 @@ fn fixture() -> Fixture {
 fn fixture_with_experience(
     patch: impl FnOnce(&mut meow_billing::api::AccountExperienceConfig),
 ) -> Fixture {
+    fixture_with_secret(SECRET, patch)
+}
+
+fn fixture_with_secret(
+    account_secret: [u8; 32],
+    patch: impl FnOnce(&mut meow_billing::api::AccountExperienceConfig),
+) -> Fixture {
     let accounts = Arc::new(MemoryAccountStore::new());
     let invites = Arc::new(MemoryInviteStore::new());
     let ownership = Arc::new(TestOwnership::default());
@@ -420,7 +427,7 @@ fn fixture_with_experience(
         authenticity: Arc::clone(&authenticity) as Arc<dyn BillingEdgeAuthenticity>,
         invites: Arc::clone(&invites) as Arc<dyn InviteStore>,
         accounts: Arc::clone(&accounts) as Arc<dyn AccountStore>,
-        account_secret: SECRET,
+        account_secret,
         transfer_policy: DEFAULT_TRANSFER_POLICY,
         max_consumer_credentials: MAX_CONSUMER_CREDENTIALS,
         consumption_enabled: true,
@@ -4300,6 +4307,9 @@ async fn bulk_review_pages(state: &BillingApiState, root: &std::path::Path, hash
     );
 }
 
+#[path = "account_api/soak.rs"]
+mod soak;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn review_multi_subject_capacity() {
     if std::env::var_os("MEOW_TEST_AUDIT_MIRROR").is_some()
@@ -4314,9 +4324,23 @@ async fn review_multi_subject_capacity() {
         assert!(status.success());
         return;
     }
-    const SUBJECTS: u64 = 32;
+    let tenant = if std::env::var_os("MEOW_TEST_SOAK").is_some()
+        && std::env::var_os("MEOW_TEST_AUDIT_MIRROR").is_some()
+    {
+        let id: u64 = std::env::var("MEOW_TEST_TENANT").unwrap().parse().unwrap();
+        assert!((1..=8).contains(&id));
+        id
+    } else {
+        0
+    };
+    let subjects: u64 = if tenant > 0 { 64 } else { 32 };
+    let seed = 100 + tenant * 100;
     const READERS: usize = 8;
-    let f = fixture();
+    let f = if tenant == 0 {
+        fixture()
+    } else {
+        fixture_with_secret(rand::random(), |_| {})
+    };
     let dir = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     {
@@ -4341,8 +4365,8 @@ async fn review_multi_subject_capacity() {
         review_app(&state, dir.path())
     };
     let mut proposals = vec![];
-    for i in 1..=SUBJECTS {
-        let owner = format!("scale-{i}");
+    for i in 1..=subjects {
+        let owner = format!("scale-{tenant}-{i}");
         let joined = join_fresh(&f, &format!("{i:064x}"), &owner).await;
         let code = mint_pair_code(&f, joined["device_token"].as_str().unwrap()).await;
         let (access, _) = pair(&f, &code).await;
@@ -4357,7 +4381,12 @@ async fn review_multi_subject_capacity() {
         let hash = c["credential_hash"].as_str().unwrap();
         state
             .ledger
-            .adjust(&meow_billing::consumer_account(hash), 100, "seed", 1)
+            .adjust(
+                &meow_billing::consumer_account(hash),
+                seed as i64,
+                "seed",
+                1,
+            )
             .unwrap();
         state
             .ledger
@@ -4381,7 +4410,7 @@ async fn review_multi_subject_capacity() {
     }
     let url = format!("{REVIEW}?limit=100");
     let pending = request_review(&app, "viewer-token", &url, None, 200).await;
-    assert_eq!(pending["totals"]["accounts"], SUBJECTS);
+    assert_eq!(pending["totals"]["accounts"], subjects);
     for row in pending["accounts"].as_array().unwrap() {
         assert!(row["available"].is_null());
         let endpoint = format!("{REVIEW}/{}", row["account"].as_str().unwrap());
@@ -4417,7 +4446,7 @@ async fn review_multi_subject_capacity() {
         1,
         "each page must snapshot the identity graph once"
     );
-    assert_eq!(first["audit"]["seq"], 3 * SUBJECTS);
+    assert_eq!(first["audit"]["seq"], 3 * subjects);
     assert_eq!(first["audit"]["independent"], mirrored);
     let mut reads = tokio::task::JoinSet::new();
     let barrier = Arc::new(tokio::sync::Barrier::new(READERS));
@@ -4433,10 +4462,10 @@ async fn review_multi_subject_capacity() {
                 let start = std::time::Instant::now();
                 let page = request_review(&app, "viewer-token", &url, None, 200).await;
                 timings.push(start.elapsed().as_micros());
-                assert_eq!(page["totals"]["approved"], SUBJECTS);
+                assert_eq!(page["totals"]["approved"], subjects);
                 assert_eq!(
                     page["totals"]["available"],
-                    SUBJECTS * 100 - SUBJECTS * (SUBJECTS + 1) / 2
+                    subjects * seed - subjects * (subjects + 1) / 2
                 );
                 for row in page["accounts"].as_array().unwrap() {
                     let h: Vec<_> = page["holds"]
@@ -4459,7 +4488,7 @@ async fn review_multi_subject_capacity() {
     }
     timings.sort_unstable();
     eprintln!(
-        "P3 multi: {SUBJECTS} subjects, {READERS} readers, {} pages in {:?}, p95={}us",
+        "P3 multi: {subjects} subjects, {READERS} readers, {} pages in {:?}, p95={}us",
         timings.len(),
         time.elapsed(),
         timings[timings.len() * 95 / 100]
@@ -4482,8 +4511,11 @@ async fn review_multi_subject_capacity() {
     codes.sort_unstable();
     assert_eq!(codes, [200, 409]);
     let after = request_review(&app, "viewer-token", &url, None, 200).await;
-    assert_eq!(after["totals"]["approved"], SUBJECTS - 1);
-    assert_eq!(after["totals"]["holds"], SUBJECTS - 1);
+    assert_eq!(after["totals"]["approved"], subjects - 1);
+    assert_eq!(after["totals"]["holds"], subjects - 1);
+    if tenant > 0 {
+        soak::run(app, after, url, row["account"].as_str().unwrap(), tenant).await;
+    }
     assert_eq!(state.ledger.counters().seq, before);
     assert_eq!(state.ledger.counters().settled_events, 0);
 }

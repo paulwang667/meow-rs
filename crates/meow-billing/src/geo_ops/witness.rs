@@ -1,6 +1,8 @@
 //! Single-writer, append-only witness. Only the witness owns the signing key.
 //! The Unix socket directory is the trust boundary. Never accept a socket
 //! pathname from an HTTP request.
+mod transfer;
+
 use super::store::advance;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
