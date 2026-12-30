@@ -1,5 +1,6 @@
 //! Explicit, bounded pilot entry point. No ambient proxy routing, fallback,
 //! reservation, billing sink or unrestricted dial handle.
+mod journal;
 use crate::{observability_now_ms, wire::Target, IrohGateway};
 use iroh::EndpointId;
 use meow_common::{
@@ -56,6 +57,12 @@ struct Selection {
     generation: usize,
     lease: GeoLease,
     deadline: Instant,
+}
+
+struct Authorized {
+    chosen: Selection,
+    credential: String,
+    digest: String,
 }
 
 impl GeoDispatcher {
@@ -125,7 +132,27 @@ impl GeoDispatcher {
         user: &str,
         password: &str,
     ) -> Result<EndpointId> {
+        self.check_echo_traced(req, user, password, None)
+            .await
+            .map(|r| r.0)
+    }
+
+    /// Optional private write-ahead audit, never a billing source.
+    pub async fn check_echo_traced(
+        &self,
+        req: GeoRequest<'_>,
+        user: &str,
+        password: &str,
+        audit_dir: Option<&std::path::Path>,
+    ) -> Result<(EndpointId, String)> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let auth = self.authorize(req, user, password).await?;
+        let trace = rand::random::<[u8; 16]>();
+        let key = hex::encode(trace);
+        let attempt = match audit_dir {
+            Some(dir) => Some(journal::Attempt::start(dir, &key, &auth.chosen.lease).await?),
+            None => None,
+        };
         let (mut client, pipe) = tokio::io::duplex(64);
         let probe = async move {
             let data = rand::random::<[u8; 32]>();
@@ -150,8 +177,16 @@ impl GeoDispatcher {
             }
             Ok(())
         };
-        let (id, ()) = tokio::try_join!(self.forward(req, user, password, pipe), probe)?;
-        Ok(id)
+        // Durable I/O can outlast a policy change. Never extend the original deadline.
+        let result = if attempt.is_some() && !self.still_authorized(req, &auth).await {
+            Err(GeoError::Revoked)
+        } else {
+            tokio::try_join!(self.transfer(req, auth, trace, pipe), probe)
+        };
+        if let Some(attempt) = attempt {
+            attempt.finish(result.as_ref().err()).await?;
+        }
+        result.map(|(id, ())| (id, key))
     }
 
     async fn select(
@@ -258,8 +293,18 @@ impl GeoDispatcher {
         req: GeoRequest<'_>,
         user: &str,
         password: &str,
-        mut client: S,
+        client: S,
     ) -> Result<EndpointId> {
+        let auth = self.authorize(req, user, password).await?;
+        self.transfer(req, auth, rand::random(), client).await
+    }
+
+    async fn authorize(
+        &self,
+        req: GeoRequest<'_>,
+        user: &str,
+        password: &str,
+    ) -> Result<Authorized> {
         if req.target.ip() != req.target.ip().to_canonical()
             || req.country.len() != 2
             || !req.country.bytes().all(|x| x.is_ascii_uppercase())
@@ -271,36 +316,51 @@ impl GeoDispatcher {
             .ok_or(GeoError::Unauthorized)?;
         let digest = hash_inbound_proxy_pass(password);
         let chosen = self.select(req, &credential, &digest).await?;
+        Ok(Authorized {
+            chosen,
+            credential,
+            digest,
+        })
+    }
+
+    async fn still_authorized(&self, req: GeoRequest<'_>, auth: &Authorized) -> bool {
+        let chosen = &auth.chosen;
+        if Instant::now() >= chosen.deadline
+            || self
+                .gateway
+                .geo_connection(&chosen.id, &chosen.lease.ip_digest)
+                != Some(chosen.generation)
+        {
+            return false;
+        }
+        let request = GeoRequest {
+            strict_edge: Some(chosen.id),
+            ..req
+        };
+        let Ok(next) = self.select(request, &auth.credential, &auth.digest).await else {
+            return false;
+        };
+        let mut current = next.lease;
+        if next.generation != chosen.generation || current.expires_ms < chosen.lease.expires_ms {
+            return false;
+        }
+        current.expires_ms = chosen.lease.expires_ms;
+        current == chosen.lease && Instant::now() < chosen.deadline
+    }
+
+    async fn transfer<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        req: GeoRequest<'_>,
+        auth: Authorized,
+        trace: [u8; 16],
+        mut client: S,
+    ) -> Result<EndpointId> {
+        let chosen = &auth.chosen;
         let id = chosen.id;
         let watch = async {
             loop {
                 sleep(Duration::from_millis(500)).await;
-                if self.gateway.geo_connection(&id, &chosen.lease.ip_digest)
-                    != Some(chosen.generation)
-                {
-                    break;
-                }
-                let Ok(next) = self
-                    .select(
-                        GeoRequest {
-                            strict_edge: Some(id),
-                            ..req
-                        },
-                        &credential,
-                        &digest,
-                    )
-                    .await
-                else {
-                    break;
-                };
-                let mut current = next.lease;
-                if next.generation != chosen.generation
-                    || current.expires_ms < chosen.lease.expires_ms
-                {
-                    break;
-                }
-                current.expires_ms = chosen.lease.expires_ms;
-                if current != chosen.lease {
+                if !self.still_authorized(req, &auth).await {
                     break;
                 }
             }
@@ -313,7 +373,6 @@ impl GeoDispatcher {
             IpAddr::V4(v) => Target::Ipv4(v.octets()),
             IpAddr::V6(v) => Target::Ipv6(v.octets()),
         };
-        let trace = rand::random::<[u8; 16]>();
         let mut stream = tokio::select! {
             biased;
             _=&mut cancel=>return Err(GeoError::Revoked),

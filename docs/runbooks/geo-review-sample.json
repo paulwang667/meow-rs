@@ -1,0 +1,20 @@
+{
+  "version": 1, "required_terms": "trial-v1", "day_start_ms": 0,
+  "regions": [
+    {"country":"SG","rate_version":1,"consumer_per_mib":10,"provider_per_mib":7,"limit":100},
+    {"country":"JP","rate_version":2,"consumer_per_mib":12,"provider_per_mib":8,"limit":80}
+  ],
+  "supply": [
+    {"country":"SG","exit":"sg1","epoch":"e1","evidence":"p1","from_ms":0,"to_ms":2500000},
+    {"country":"SG","exit":"sg1","epoch":"e1","evidence":"p1","from_ms":2000000,"to_ms":3600000}
+  ],
+  "events": [
+    {"op":"reserve","service":"geo","trace":"t1","at_ms":1000,"country":"SG","exit":"sg1","epoch":"e1","evidence":"p1","expires_ms":30000,"consent":true,"terms":"trial-v1","hold":20},
+    {"op":"close","trace":"t1","at_ms":2000,"country":"SG","epoch":"e1","evidence":"p1","outcome":"delivered","bytes":1048576},
+    {"op":"miss","country":"SG","at_ms":3000,"trace":"t2"},
+    {"op":"miss","country":"JP","at_ms":4000,"trace":"t3"}
+  ],
+  "statement": [
+    {"service":"geo","trace":"t1","country":"SG","exit":"sg1","epoch":"e1","evidence":"p1","rate_version":1,"hold":20,"debit":10,"credit":7,"fee":3,"release":10,"rated_bytes":1048576}
+  ]
+}

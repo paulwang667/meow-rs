@@ -69,14 +69,18 @@ pub async fn geo_check(State(state): State<Arc<AppState>>, Json(req): Json<GeoCh
         residential: req.residential,
         strict_edge: None,
     };
+    let audit_dir = std::env::var_os("MEOW_GEO_AUDIT_DIR").map(std::path::PathBuf::from);
     match dispatcher
-        .check_echo(request, &req.user, &req.password)
+        .check_echo_traced(request, &req.user, &req.password, audit_dir.as_deref())
         .await
     {
-        Ok(_) => {
-            Json(serde_json::json!({"country":req.country,"echo_bytes":32,"credit_enabled":false}))
-                .into_response()
-        }
+        Ok((_, trace)) => Json(serde_json::json!({
+            "country": req.country,
+            "echo_bytes": 32,
+            "credit_enabled": false,
+            "trace": trace,
+        }))
+        .into_response(),
         Err(err) => (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({"error":err.to_string()})),

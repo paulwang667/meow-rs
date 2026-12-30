@@ -257,6 +257,9 @@ async fn geo_pilot_end_to_end() {
     );
     let mut proofs = json!({"gateway_id":gateway.endpoint_id().to_string(),"at":now,"paths":paths});
     write("paths.json", &proofs);
+    let revoke_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let trigger = Arc::clone(&revoke_once);
+    let policy_path = dir.path().join("policy.json");
     let app = billing_ingest_router(BillingIngestState {
         ledger: Arc::clone(&ledger),
         auth: Arc::new(TestAuth),
@@ -265,7 +268,20 @@ async fn geo_pilot_end_to_end() {
         audit: Arc::new(TestAuth),
         accounts: Arc::clone(&accounts) as Arc<dyn AccountStore>,
     })
-    .layer(axum::Extension(GeoPilot::new(dir.path())));
+    .layer(axum::Extension(GeoPilot::new(dir.path())))
+    .layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let trigger = Arc::clone(&trigger);
+            let policy_path = policy_path.clone();
+            async move {
+                let response = next.run(req).await;
+                if trigger.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    fs::write(policy_path, b"{}").unwrap();
+                }
+                response
+            }
+        },
+    ));
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", http.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(http, app).await.unwrap() });
@@ -542,20 +558,63 @@ async fn geo_pilot_end_to_end() {
         .is_err());
     reject(request("JP")).await;
     write("paths.json", &proofs);
-    assert_eq!(
+    let req = GeoRequest {
+        strict_edge: Some(ids[1]),
+        ..request("JP")
+    };
+    let audit = dir.path().join("audit");
+    // A configured, unavailable journal must refuse *before* opening the stream.
+    assert!(new_dispatch()
+        .check_echo_traced(req, USER, PASSWORD, Some(&audit))
+        .await
+        .is_err());
+    fs::create_dir(&audit).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&audit, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // Simulate revocation immediately after selection, while the journal syncs.
+    revoke_once.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
         new_dispatch()
-            .check_echo(
-                GeoRequest {
-                    strict_edge: Some(ids[1]),
-                    ..request("JP")
-                },
-                USER,
-                PASSWORD
-            )
-            .await
-            .unwrap(),
-        ids[1]
-    );
+            .check_echo_traced(req, USER, PASSWORD, Some(&audit))
+            .await,
+        Err(meow_iroh::geo::GeoError::Revoked)
+    ));
+    let denied = fs::read_dir(&audit).unwrap().next().unwrap().unwrap();
+    assert!(fs::read_to_string(denied.path())
+        .unwrap()
+        .contains("geo_revoked"));
+    write("policy.json", &policy);
+    let (edge, trace) = new_dispatch()
+        .check_echo_traced(req, USER, PASSWORD, Some(&audit))
+        .await
+        .unwrap();
+    assert_eq!(edge, ids[1]);
+    let path = audit.join(format!("{trace}.jsonl"));
+    let raw = fs::read_to_string(&path).unwrap();
+    for private in [
+        USER,
+        PASSWORD,
+        &ids[1].to_string(),
+        "198.51.100.9",
+        "127.0.0.1",
+    ] {
+        assert!(!raw.contains(private));
+    }
+    let rows: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["trace"], trace);
+    assert_eq!(rows[0]["country"], "JP");
+    assert_eq!(rows[0]["service"], "geo_probe");
+    assert_eq!(rows[1]["trace"], trace);
+    assert_eq!(rows[1]["outcome"], "verified");
+    assert_eq!(rows[1]["echo_bytes"], 32);
+    assert_eq!(rows[1]["credit_enabled"], false);
     let (_client, task) = exchange(new_dispatch(), "JP").await;
     server.abort();
     assert!(timeout(Duration::from_secs(5), task)

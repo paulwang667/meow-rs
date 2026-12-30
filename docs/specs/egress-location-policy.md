@@ -1,6 +1,6 @@
 # 全网出口策略调整方案：按可验证的位置提供服务
 
-2026-12-30 · P0 已冻结，[P1 灰度观察中](../runbooks/geo-shadow-canary.md)。[P2 在独立工作树完成开发和隔离验证](../runbooks/geo-p2-isolated.md)，灰度调度未开启。正式调度和结算仍沿用 v1。参考[真实停流验收](../runbooks/m1-live-pause-canary.md)、[设备扩展设计](edge-device-expansion.md)及[现有网关规则](../../crates/meow-iroh/README.md)。
+2026-12-30 · P0 已冻结，[P1 灰度观察中](../runbooks/geo-shadow-canary.md)。[P2 在独立工作树完成开发和隔离验证](../runbooks/geo-p2-isolated.md)，灰度调度未开启。[P3 离线对账与 P4 地区指标](../runbooks/geo-review.md)可在独立工作树演练。正式调度和结算仍沿用 v1。参考[真实停流验收](../runbooks/m1-live-pause-canary.md)、[设备扩展设计](edge-device-expansion.md)及[现有网关规则](../../crates/meow-iroh/README.md)。
 
 ## 1. 建议决策
 
