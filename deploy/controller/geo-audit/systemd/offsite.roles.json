@@ -1,0 +1,10 @@
+{
+  "users": {
+    "receiver": "geo-receiver",
+    "witness": "geo-witness"
+  },
+  "directories": {
+    "receiver": "/etc/geo-audit/receiver",
+    "witness": "/var/lib/geo-witness"
+  }
+}

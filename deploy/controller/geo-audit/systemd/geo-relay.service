@@ -1,0 +1,29 @@
+[Unit]
+Description=P3 isolated audit relay
+Requires=geo-witness.service
+After=geo-witness.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=geo-relay
+Group=geo-relay
+SupplementaryGroups=geo-witness
+RuntimeDirectory=geo-relay
+RuntimeDirectoryMode=0750
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+ExecStartPre=/usr/bin/python3 -I -B /opt/geo-audit/identity.py relay /etc/geo-audit/roles.json
+ExecStart=/usr/bin/python3 -I -B /opt/geo-audit/mirror.py /etc/geo-audit/relay.json
+ExecStartPost=/usr/bin/python3 -I -B /opt/geo-audit/identity.py ready /run/geo-relay/review.sock
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,4 +1,4 @@
-//! Offline geo accounting rehearsal. Only serve/demo bind a loopback socket.
+//! Offline geo accounting rehearsal. Checkpoint can consult a local Unix witness.
 use meow_billing::geo_ops::engine::{
     review, valid_country, valid_id, weekly, Batch, Result, MAX_ROWS,
 };
@@ -32,9 +32,52 @@ fn output(r: &impl Serialize, ok: bool) -> Result<bool> {
     println!("{}", serde_json::to_string_pretty(r).map_err(|_| "output")?);
     Ok(ok)
 }
+fn verified_review(
+    root: &Path,
+    path: &Path,
+    socket: Option<&Path>,
+) -> Result<meow_billing::geo_ops::Review> {
+    use meow_billing::geo_ops::Review;
+    use sha2::{Digest, Sha256};
+    if !root.join("review.json").is_file() {
+        return Err("missing journal");
+    }
+    let meta = path.symlink_metadata().map_err(|_| "key metadata")?;
+    if !meta.is_file() {
+        return Err("invalid account key file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err("private key file required");
+        }
+    }
+    let value = std::fs::read_to_string(path).map_err(|_| "account key")?;
+    let text = value.trim_end_matches(['\r', '\n']);
+    if text.is_empty() {
+        return Err("empty account key");
+    }
+    let secret = Sha256::digest(text.as_bytes()).into();
+    match socket {
+        Some(socket) => Review::open_witnessed(root, &secret, socket),
+        None => Review::open(root, &secret),
+    }
+}
 fn run_cli() -> Result<bool> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
+        [op, root, key, rest @ ..] if (op == "checkpoint" || op == "last-digest") && rest.len() <= 1 => {
+            let review=verified_review(Path::new(root),Path::new(key),rest.first().map(Path::new))?;
+            let (seq,head)=review.checkpoint();
+            if op=="last-digest" {
+                let digest=review.last_digest().ok_or("no decisions")?;
+                println!("seq={seq} head={head} digest={digest}");
+            }else{
+                println!("seq={seq} head={head}");
+            }
+            Ok(true)
+        }
         [mode, path] if mode == "serve" || mode == "demo" => {
             ops::http::serve(Path::new(path), mode == "demo")
         }
@@ -51,7 +94,7 @@ fn run_cli() -> Result<bool> {
             output(&r, r.status == "matched")
         }
         _ => Err(
-            "usage: geo_review day FILE | week DAY1 ... DAY7 | probes DIR | serve DIR | demo DIR",
+            "usage: geo_review checkpoint|last-digest DIR KEYFILE [SOCKET] | day FILE | week DAY1 ... DAY7 | probes DIR | serve DIR | demo DIR",
         ),
     }
 }

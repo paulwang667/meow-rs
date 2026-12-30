@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    account_api::wallet_links, account_experience::account_accepts_effective_terms,
-    consumer_account, provider_account, AccountState, EntryKind, UserAccount, RESERVATION_TTL_MS,
+    account_api::WalletDirectory, account_experience::effective_terms_version, consumer_account,
+    provider_account, AccountState, EntryKind, UserAccount, RESERVATION_TTL_MS,
 };
 
 pub(super) struct Scope {
@@ -18,15 +18,22 @@ impl Review {
         snap: &AccountState,
         a: &UserAccount,
     ) -> Scope {
-        let (owners, credentials) = wallet_links(state, snap, a);
+        self.scope_from(
+            &WalletDirectory::new(state, snap),
+            &effective_terms_version(snap, now_ms()),
+            a,
+        )
+    }
+    fn scope_from(&self, directory: &WalletDirectory<'_>, terms: &str, a: &UserAccount) -> Scope {
+        let (owners, credentials) = directory.links(a);
         let ledger_ids = owners
             .iter()
             .map(|s| provider_account(s))
             .chain(credentials.keys().map(|s| consumer_account(s)))
             .collect();
         let mut versions = BTreeMap::new();
-        for c in &snap.consumer_credentials {
-            if credentials.contains_key(&c.credential_hash) {
+        for hash in credentials.keys() {
+            if let Some(c) = directory.by_hash.get(hash.as_str()) {
                 versions.insert(
                     &c.credential_hash,
                     (
@@ -50,8 +57,7 @@ impl Review {
         Scope {
             alias: self.0.alias("acct", &a.account_id),
             binding: self.0.tag("scope", &fingerprint.to_string()),
-            eligible: a.is_active()
-                && account_accepts_effective_terms(snap, &a.account_id, now_ms()),
+            eligible: a.is_active() && a.terms_version.as_deref() == Some(terms),
             ledger_ids,
         }
     }
@@ -66,9 +72,11 @@ impl Review {
         if !(1..=100).contains(&limit) || !matches!(view, "accounts" | "holds" | "events") {
             return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_page"));
         }
-        let events = self.0.events.lock();
+        let events = self.0.events.read();
         self.0.ready(&events)?;
         let snap = state.accounts.snapshot();
+        let directory = WalletDirectory::new(state, &snap);
+        let terms = effective_terms_version(&snap, now_ms());
         let mut scopes = BTreeMap::new();
         let mut seen = std::collections::BTreeSet::new();
         for a in &snap.accounts {
@@ -76,7 +84,7 @@ impl Review {
             let Some(last) = events.latest.get(&alias) else {
                 continue;
             };
-            let scope = self.scope(state, &snap, a);
+            let scope = self.scope_from(&directory, &terms, a);
             if status(Some(last), Some(&scope)) == "approved" {
                 for id in &scope.ledger_ids {
                     if !seen.insert(id.clone()) {
@@ -122,9 +130,12 @@ impl Review {
             0
         };
         let start = |name: &str| if view == name { offset } else { 0 };
-        let mut index = self.0.index.lock();
-        if !seen.is_empty() {
-            index.catch_up(&state.ledger, end)?;
+        let mut index = self.0.index.read();
+        if !seen.is_empty() && index.offset != end {
+            drop(index);
+            let mut writer = self.0.index.write();
+            writer.catch_up(&state.ledger, end)?;
+            index = parking_lot::RwLockWriteGuard::downgrade(writer);
         }
         let mut accounts = vec![];
         let mut holds = vec![];

@@ -7,6 +7,11 @@ fn main() -> std::io::Result<()> {
     match args.as_slice() {
         [_, op, root] if op == "init" => Witness::init(Path::new(root)),
         [_,op,root,snapshot,pin] if op=="init-from"=>Witness::init_from(Path::new(root),Path::new(snapshot),pin),
+        [_,op,root,key] if op=="verify-backup"=>{
+            let (seq,head)=Witness::verify_backup(Path::new(root),Path::new(key))?;
+            println!("seq={seq} head={head}");
+            Ok(())
+        }
         [_, op, root] if op == "verify" => {
             let w = Witness::open(Path::new(root))?;
             println!("seq={} head={}", w.sequence(), w.checkpoint());
@@ -20,7 +25,7 @@ fn main() -> std::io::Result<()> {
             }
         }
         _ => Err(std::io::Error::other(
-            "usage: geo_witness init DIR | init-from DIR SNAPSHOT SHA256 | verify DIR | serve DIR SOCKET",
+            "usage: geo_witness init DIR | init-from DIR SNAPSHOT SHA256 | verify DIR | verify-backup DIR KEYFILE | serve DIR SOCKET",
         )),
     }
 }

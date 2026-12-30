@@ -70,7 +70,7 @@ fn status<'a>(last: Option<&'a Event>, scope: Option<&Scope>) -> &'a str {
 }
 impl Review {
     pub(crate) fn view(&self, state: &BillingApiState, id: &str) -> Result<Json<Value>, ApiError> {
-        let events = self.0.events.lock();
+        let events = self.0.events.read();
         if self.0.ready(&events).is_err() {
             return Ok(Json(json!({"status":"unavailable"})));
         }
@@ -92,7 +92,7 @@ impl Review {
         cmd: &Command,
     ) -> Result<Json<Value>, ApiError> {
         use Op::*;
-        let mut events = self.0.events.lock();
+        let mut events = self.0.events.write();
         self.0.ready(&events)?;
         let seq = events.seq + 1;
         let prev = events.latest.get(alias);

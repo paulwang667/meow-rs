@@ -151,6 +151,7 @@ impl BillingIngestAuth for TestIngestAuth {
 
 #[derive(Default)]
 struct TestRiskControl {
+    scans: AtomicU64,
     graph: Arc<IdentityGraph>,
 }
 
@@ -188,6 +189,7 @@ impl BillingRiskControl for TestRiskControl {
     }
 
     fn list(&self) -> Vec<IdentityLink> {
+        self.scans.fetch_add(1, Ordering::Relaxed);
         self.graph.list()
     }
 }
@@ -393,6 +395,7 @@ fn fixture_with_experience(
     // self-service credential bindings actually drive `same_subject` checks.
     let identity_graph = Arc::new(IdentityGraph::new());
     let risk = Arc::new(TestRiskControl {
+        scans: AtomicU64::new(0),
         graph: Arc::clone(&identity_graph),
     });
     let ledger = Arc::new(
@@ -3947,6 +3950,9 @@ impl BillingAuth for ReviewAuth {
 }
 fn review_app(state: &BillingApiState, root: &std::path::Path) -> Router {
     let review = meow_billing::geo_ops::Review::open(root, &state.account_secret).unwrap();
+    mount_review(state, review)
+}
+fn mount_review(state: &BillingApiState, review: meow_billing::geo_ops::Review) -> Router {
     let (public, ops) = review.routes(state.clone());
     billing_router(state.clone())
         .merge(billing_join_router(state.clone()))
@@ -4292,4 +4298,192 @@ async fn bulk_review_pages(state: &BillingApiState, root: &std::path::Path, hash
         "P3 bulk: 100000 WAL entries, 500 pages, 50000 unique holds, max {largest} bytes, {:?}",
         start.elapsed()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_multi_subject_capacity() {
+    if std::env::var_os("MEOW_TEST_AUDIT_MIRROR").is_some()
+        && std::env::var_os("MEOW_TEST_REVIEW_CHILD").is_none()
+    {
+        let status = std::process::Command::new("python3")
+            .args(["-B", "../../deploy/controller/geo-audit/test_mirror.py"])
+            .arg(std::env::current_exe().unwrap())
+            .arg("capacity")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    const SUBJECTS: u64 = 32;
+    const READERS: usize = 8;
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut state = f.state.clone();
+    state.auth = Arc::new(ReviewAuth);
+    let mirrored = std::env::var_os("MEOW_TEST_AUDIT_MIRROR").is_some();
+    let app = if mirrored {
+        let path = std::env::var_os("MEOW_GEO_WITNESS_SOCKET").unwrap();
+        mount_review(
+            &state,
+            meow_billing::geo_ops::Review::open_witnessed(
+                dir.path(),
+                &state.account_secret,
+                std::path::Path::new(&path),
+            )
+            .unwrap(),
+        )
+    } else {
+        review_app(&state, dir.path())
+    };
+    let mut proposals = vec![];
+    for i in 1..=SUBJECTS {
+        let owner = format!("scale-{i}");
+        let joined = join_fresh(&f, &format!("{i:064x}"), &owner).await;
+        let code = mint_pair_code(&f, joined["device_token"].as_str().unwrap()).await;
+        let (access, _) = pair(&f, &code).await;
+        let c = request_review(
+            &app,
+            &access,
+            "/api/v1/account/credentials",
+            Some(json!({"label":"load"})),
+            200,
+        )
+        .await;
+        let hash = c["credential_hash"].as_str().unwrap();
+        state
+            .ledger
+            .adjust(&meow_billing::consumer_account(hash), 100, "seed", 1)
+            .unwrap();
+        state
+            .ledger
+            .reserve(&format!("synthetic-{i}"), hash, i as i64, 2)
+            .unwrap();
+        let v = request_review(&app, &access, OWNER_REVIEW, None, 200).await;
+        proposals.push((
+            access,
+            json!({"op":"consent","revision":0,"digest":v["digest"],"binding":v["binding"]}),
+        ));
+    }
+    let mut writes = tokio::task::JoinSet::new();
+    for (key, cmd) in proposals {
+        let app = app.clone();
+        writes.spawn(async move {
+            request_review(&app, &key, OWNER_REVIEW, Some(cmd), 200).await;
+        });
+    }
+    while let Some(done) = writes.join_next().await {
+        done.unwrap();
+    }
+    let url = format!("{REVIEW}?limit=100");
+    let pending = request_review(&app, "viewer-token", &url, None, 200).await;
+    assert_eq!(pending["totals"]["accounts"], SUBJECTS);
+    for row in pending["accounts"].as_array().unwrap() {
+        assert!(row["available"].is_null());
+        let endpoint = format!("{REVIEW}/{}", row["account"].as_str().unwrap());
+        let app = app.clone();
+        let rev = row["revision"].clone();
+        writes.spawn(async move {
+            let endorsed = request_review(
+                &app,
+                "reviewer-token",
+                &endpoint,
+                Some(json!({"op":"endorse","revision":rev})),
+                200,
+            )
+            .await;
+            request_review(
+                &app,
+                "admin-token",
+                &endpoint,
+                Some(json!({"op":"approve","revision":endorsed["revision"]})),
+                200,
+            )
+            .await;
+        });
+    }
+    while let Some(done) = writes.join_next().await {
+        done.unwrap();
+    }
+    let before = state.ledger.counters().seq;
+    let scans = f.risk.scans.load(Ordering::Relaxed);
+    let first = request_review(&app, "viewer-token", &url, None, 200).await;
+    assert_eq!(
+        f.risk.scans.load(Ordering::Relaxed) - scans,
+        1,
+        "each page must snapshot the identity graph once"
+    );
+    assert_eq!(first["audit"]["seq"], 3 * SUBJECTS);
+    assert_eq!(first["audit"]["independent"], mirrored);
+    let mut reads = tokio::task::JoinSet::new();
+    let barrier = Arc::new(tokio::sync::Barrier::new(READERS));
+    let time = std::time::Instant::now();
+    for _ in 0..READERS {
+        let app = app.clone();
+        let url = url.clone();
+        let barrier = Arc::clone(&barrier);
+        reads.spawn(async move {
+            let mut timings = vec![];
+            barrier.wait().await;
+            for _ in 0..16 {
+                let start = std::time::Instant::now();
+                let page = request_review(&app, "viewer-token", &url, None, 200).await;
+                timings.push(start.elapsed().as_micros());
+                assert_eq!(page["totals"]["approved"], SUBJECTS);
+                assert_eq!(
+                    page["totals"]["available"],
+                    SUBJECTS * 100 - SUBJECTS * (SUBJECTS + 1) / 2
+                );
+                for row in page["accounts"].as_array().unwrap() {
+                    let h: Vec<_> = page["holds"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|h| h["account"] == row["account"])
+                        .collect();
+                    assert_eq!(h.len(), 1);
+                    assert_eq!(row["hold"], h[0]["points"]);
+                    assert_eq!(row["hold_check"], "matched");
+                }
+            }
+            timings
+        });
+    }
+    let mut timings = vec![];
+    while let Some(done) = reads.join_next().await {
+        timings.extend(done.unwrap());
+    }
+    timings.sort_unstable();
+    eprintln!(
+        "P3 multi: {SUBJECTS} subjects, {READERS} readers, {} pages in {:?}, p95={}us",
+        timings.len(),
+        time.elapsed(),
+        timings[timings.len() * 95 / 100]
+    );
+    let row = &first["accounts"][0];
+    let path = format!("{REVIEW}/{}", row["account"].as_str().unwrap());
+    let op = json!({"op":"freeze","revision":row["revision"]});
+    let (a, b) = tokio::join!(
+        call(
+            &app,
+            "POST",
+            &path,
+            Some("reviewer-token"),
+            None,
+            Some(op.clone())
+        ),
+        call(&app, "POST", &path, Some("reviewer-token"), None, Some(op))
+    );
+    let mut codes = [a.0.as_u16(), b.0.as_u16()];
+    codes.sort_unstable();
+    assert_eq!(codes, [200, 409]);
+    let after = request_review(&app, "viewer-token", &url, None, 200).await;
+    assert_eq!(after["totals"]["approved"], SUBJECTS - 1);
+    assert_eq!(after["totals"]["holds"], SUBJECTS - 1);
+    assert_eq!(state.ledger.counters().seq, before);
+    assert_eq!(state.ledger.counters().settled_events, 0);
 }

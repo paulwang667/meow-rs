@@ -1,0 +1,6 @@
+{
+  "role": "relay", "controller_user": "geo-controller", "witness_user": "geo-witness",
+  "witness_socket": "/run/geo-witness/writer.sock", "socket": "/run/geo-relay/review.sock",
+  "cert": "/etc/geo-audit/relay/local.pem", "key": "/etc/geo-audit/relay/local.key",
+  "peer_cert": "/etc/geo-audit/relay/remote.pem", "ip": "192.0.2.20", "port": 9443
+}

@@ -358,6 +358,15 @@ async fn join_and_pair(router: &Router) -> (String, String, String) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn geo_review_controller() {
     if std::env::var_os("MEOW_TEST_REVIEW_CHILD").is_none() {
+        if std::env::var_os("MEOW_TEST_AUDIT_MIRROR").is_some() {
+            let status = std::process::Command::new("python3")
+                .args(["-B", "../../deploy/controller/geo-audit/test_mirror.py"])
+                .arg(std::env::current_exe().unwrap())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         #[cfg(unix)]
         {

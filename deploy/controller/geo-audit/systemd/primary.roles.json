@@ -1,0 +1,12 @@
+{
+  "users": {
+    "controller": "geo-controller",
+    "relay": "geo-relay",
+    "witness": "geo-witness"
+  },
+  "directories": {
+    "controller": "/var/lib/geo-review",
+    "relay": "/etc/geo-audit/relay",
+    "witness": "/var/lib/geo-witness"
+  }
+}

@@ -867,42 +867,68 @@ struct WalletQuery {
     limit: Option<usize>,
 }
 
-pub(crate) fn wallet_links(
-    state: &BillingApiState,
-    snap: &crate::AccountState,
-    account: &crate::UserAccount,
-) -> (BTreeSet<String>, BTreeMap<String, (String, String)>) {
-    let mut owners = BTreeSet::new();
-    owners.insert(account.owner_id.clone());
-    let mut credentials: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for link in state.risk.list() {
-        if link.subject_id != account.subject_id {
-            continue;
+/// One identity snapshot for a single wallet or a complete operations page.
+pub(crate) struct WalletDirectory<'a> {
+    links: BTreeMap<String, Vec<crate::IdentityLink>>,
+    by_account: BTreeMap<&'a str, Vec<&'a ConsumerCredential>>,
+    pub by_hash: BTreeMap<&'a str, &'a ConsumerCredential>,
+}
+impl<'a> WalletDirectory<'a> {
+    pub fn new(state: &BillingApiState, snap: &'a crate::AccountState) -> Self {
+        let mut directory = Self {
+            links: BTreeMap::new(),
+            by_account: BTreeMap::new(),
+            by_hash: BTreeMap::new(),
+        };
+        for link in state.risk.list() {
+            directory
+                .links
+                .entry(link.subject_id.clone())
+                .or_default()
+                .push(link);
         }
-        match link.kind.as_str() {
-            "owner" => {
-                owners.insert(link.value);
-            }
-            "credential" => {
-                credentials
-                    .entry(link.value)
-                    .or_insert_with(|| ("已绑定凭证".to_owned(), "bound".to_owned()));
-            }
-            _ => {}
+        for cred in &snap.consumer_credentials {
+            directory
+                .by_account
+                .entry(&cred.account_id)
+                .or_default()
+                .push(cred);
+            directory.by_hash.insert(&cred.credential_hash, cred);
         }
+        directory
     }
-    for cred in snap
-        .consumer_credentials
-        .iter()
-        .filter(|cred| cred.account_id == account.account_id)
-    {
-        credentials.insert(
-            cred.credential_hash.clone(),
-            (cred.label.clone(), cred.source.clone()),
-        );
+    pub fn links(
+        &self,
+        account: &crate::UserAccount,
+    ) -> (BTreeSet<String>, BTreeMap<String, (String, String)>) {
+        let mut owners = BTreeSet::from([account.owner_id.clone()]);
+        let mut credentials = BTreeMap::new();
+        for link in self.links.get(&account.subject_id).into_iter().flatten() {
+            match link.kind.as_str() {
+                "owner" => {
+                    owners.insert(link.value.clone());
+                }
+                "credential" => {
+                    credentials
+                        .entry(link.value.clone())
+                        .or_insert_with(|| ("已绑定凭证".to_owned(), "bound".to_owned()));
+                }
+                _ => {}
+            }
+        }
+        for cred in self
+            .by_account
+            .get(account.account_id.as_str())
+            .into_iter()
+            .flatten()
+        {
+            credentials.insert(
+                cred.credential_hash.clone(),
+                (cred.label.clone(), cred.source.clone()),
+            );
+        }
+        (owners, credentials)
     }
-
-    (owners, credentials)
 }
 
 /// `GET /api/v1/account/wallet` — a single `subject_id`-scoped wallet view
@@ -919,7 +945,7 @@ async fn get_wallet(
     let account = snap
         .find_account(&scope.account_id)
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
-    let (owners, credentials) = wallet_links(&state, &snap, account);
+    let (owners, credentials) = WalletDirectory::new(&state, &snap).links(account);
     let today = utc_day(now_ms());
     let mut providers = Vec::new();
     let mut consumers = Vec::new();

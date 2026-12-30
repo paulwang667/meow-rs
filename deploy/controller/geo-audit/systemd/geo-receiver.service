@@ -1,0 +1,26 @@
+[Unit]
+Description=P3 isolated audit receiver
+Requires=geo-witness.service
+After=geo-witness.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=geo-receiver
+Group=geo-receiver
+SupplementaryGroups=geo-witness
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+ExecStartPre=/usr/bin/python3 -I -B /opt/geo-audit/identity.py receiver /etc/geo-audit/roles.json
+ExecStart=/usr/bin/python3 -I -B /opt/geo-audit/mirror.py /etc/geo-audit/receiver.json
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

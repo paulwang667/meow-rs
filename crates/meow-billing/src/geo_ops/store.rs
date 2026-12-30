@@ -89,8 +89,8 @@ pub(super) struct Store {
     root: std::path::PathBuf,
     key: [u8; 32],
     failed: std::sync::atomic::AtomicBool,
-    pub events: parking_lot::Mutex<History>,
-    pub index: parking_lot::Mutex<wallet::HoldIndex>,
+    pub events: parking_lot::RwLock<History>,
+    pub index: parking_lot::RwLock<wallet::HoldIndex>,
     socket: Option<std::path::PathBuf>,
 }
 fn sign(key: &[u8; 32], domain: &str, bytes: &[u8]) -> Hmac<Sha256> {
@@ -231,6 +231,19 @@ impl Store {
     }
 }
 impl Review {
+    /// Verified point-in-time journal identity. No actor or account data leaves the store.
+    pub fn checkpoint(&self) -> (u64, String) {
+        let log = self.0.events.read();
+        (log.seq, hex::encode(log.head))
+    }
+    pub fn last_digest(&self) -> Option<String> {
+        self.0
+            .events
+            .read()
+            .active
+            .last()
+            .map(|event| hex::encode(fingerprint(event)))
+    }
     pub fn open(root: &Path, secret: &[u8; 32]) -> Result<Self, &'static str> {
         Self::load(root, secret, None)
     }
@@ -310,7 +323,7 @@ impl Review {
                 ends.push(end);
             }
             ends.sort_unstable();
-            let mut log = store.events.lock();
+            let mut log = store.events.write();
             for end in ends {
                 let chunk = store.read(&store.archive_path(end))?;
                 log.replay(&chunk.events)?;
@@ -327,7 +340,7 @@ impl Review {
             log.active = history.events;
         }
         store
-            .anchor(&store.events.lock(), None)
+            .anchor(&store.events.read(), None)
             .map_err(|_| "independent witness unavailable or mismatched")?;
         Ok(Self(Arc::new(store)))
     }
@@ -367,7 +380,7 @@ mod tests {
         drop(r);
         let r = Review::open(dir.path(), &[42; 32]).unwrap();
         {
-            let mut log = r.0.events.lock();
+            let mut log = r.0.events.write();
             assert!(r.0.ready(&log).is_ok());
             for n in 10001..=10258 {
                 assert!(r.0.append(&mut log, ev(n)).is_ok());
@@ -376,7 +389,7 @@ mod tests {
         drop(r);
         let r = Review::open(dir.path(), &[42; 32]).unwrap();
         {
-            let log = r.0.events.lock();
+            let log = r.0.events.read();
             assert_eq!(log.seq, 10258);
             assert_eq!(log.active.len(), 2);
             assert_eq!(log.latest["a-1"].seq, 10258);
@@ -426,7 +439,7 @@ mod independent {
         let listener = w.bind(&socket).unwrap();
         let service = std::thread::spawn(move || w.accept(&listener).unwrap());
         let reviewed = Review::open_witnessed(&review, &[4; 32], &socket).unwrap();
-        assert_eq!(reviewed.0.events.lock().seq, 8);
+        assert_eq!(reviewed.0.events.read().seq, 8);
         service.join().unwrap();
     }
     #[test]
@@ -457,7 +470,7 @@ mod independent {
         let old = fs::read(&file).unwrap();
         assert!(r
             .0
-            .append(&mut r.0.events.lock(), super::tests::ev(1))
+            .append(&mut r.0.events.write(), super::tests::ev(1))
             .is_ok());
         drop(r);
         let current = fs::read(&file).unwrap();
@@ -466,7 +479,7 @@ mod independent {
         fs::write(&file, current).unwrap();
         let r = open().unwrap();
         thread.join().unwrap();
-        assert!(r.0.ready(&r.0.events.lock()).is_err());
+        assert!(r.0.ready(&r.0.events.read()).is_err());
         assert_eq!(Witness::open(&audit).unwrap().sequence(), 1);
         let path = audit.join("receipts");
         let data = fs::read(&path).unwrap();

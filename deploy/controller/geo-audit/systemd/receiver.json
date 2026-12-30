@@ -1,0 +1,6 @@
+{
+  "role": "receiver", "witness_user": "geo-witness",
+  "witness_socket": "/run/geo-witness/writer.sock",
+  "cert": "/etc/geo-audit/receiver/remote.pem", "key": "/etc/geo-audit/receiver/remote.key",
+  "peer_cert": "/etc/geo-audit/receiver/local.pem", "ip": "192.0.2.20", "port": 9443
+}

@@ -96,9 +96,21 @@ impl Witness {
         File::open(root)?.sync_all()
     }
     pub fn open(root: &Path) -> io::Result<Self> {
+        Self::load(root, &root.join("key"))
+    }
+    /// Verify a keyless backup without ever placing a secret in the backup.
+    pub fn verify_backup(root: &Path, key: &Path) -> io::Result<(u64, String)> {
+        let witness = Self::load(root, key)?;
+        Ok((witness.sequence(), witness.checkpoint()))
+    }
+    fn load(root: &Path, key_path: &Path) -> io::Result<Self> {
         check_dir(root)?;
-        for name in ["head", "key", "receipts"] {
-            let m = root.join(name).symlink_metadata()?;
+        for path in [
+            root.join("head"),
+            key_path.to_owned(),
+            root.join("receipts"),
+        ] {
+            let m = path.symlink_metadata()?;
             if !m.is_file() || m.permissions().mode() & 0o077 != 0 {
                 return Err(invalid());
             }
@@ -111,9 +123,7 @@ impl Witness {
         if root.join("head.new").exists() || log.metadata()?.len() % 104 != 0 {
             return Err(invalid());
         }
-        let key = fs::read(root.join("key"))?
-            .try_into()
-            .map_err(|_| invalid())?;
+        let key = fs::read(key_path)?.try_into().map_err(|_| invalid())?;
         let mut head = [0; 32];
         let mut last = seal(&key, 0, &[0; 32], &head);
         let seq = log.metadata()?.len() / 104;

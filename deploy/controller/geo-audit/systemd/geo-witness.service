@@ -1,0 +1,26 @@
+[Unit]
+Description=P3 isolated audit witness
+
+[Service]
+Type=exec
+User=geo-witness
+Group=geo-witness
+RuntimeDirectory=geo-witness
+RuntimeDirectoryMode=0750
+ReadWritePaths=/var/lib/geo-witness
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+ExecStartPre=/usr/bin/python3 -I -B /opt/geo-audit/identity.py witness /etc/geo-audit/roles.json
+ExecStart=/opt/geo-audit/geo_witness serve /var/lib/geo-witness /run/geo-witness/writer.sock
+ExecStartPost=/usr/bin/python3 -I -B /opt/geo-audit/identity.py ready /run/geo-witness/writer.sock
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
