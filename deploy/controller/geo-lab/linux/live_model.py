@@ -14,9 +14,9 @@ def project(image):
     return top.project(image, ADDR, NETS)
 
 
-def flat(first, last):
+def flat(first, last, *, remote=True):
     for s in (first, last):
-        if (not all(s.get(k) is True for k in ("connected","running","paused","remote_paused"))
+        if (not all(s.get(k) is True for k in ("connected","running","paused")) or s.get("remote_paused") is not remote
                 or s.get("active_streams") != 0 or not s.get("bytes_relayed")):
             raise ValueError("edge did not acknowledge pause")
     if last["updated_ts_ms"] - first["updated_ts_ms"] < 10000 or first["bytes_relayed"] != last["bytes_relayed"]:

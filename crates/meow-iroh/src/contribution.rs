@@ -18,6 +18,7 @@ pub(super) struct Budget {
     used: Usage,
     reserved: u64,
     corrupt: bool,
+    pub(super) throttle: bool,
     slots: [(Instant, u64); 2],
 }
 
@@ -32,6 +33,7 @@ impl Budget {
             path,
             used,
             corrupt,
+            throttle: false,
             limits: Limits::default(),
             reserved: 0,
             slots: [(Instant::now(), 0); 2],
@@ -84,7 +86,7 @@ impl Budget {
     // Reserve before writing to either socket. An unclean exit can cost the
     // user at most one unused block of quota, never a second copy of it.
     pub(super) fn grant(&mut self, n: usize, upload: bool, seconds: u64) -> usize {
-        if self.limits == Limits::default() {
+        if !self.throttle && self.limits == Limits::default() {
             return n;
         }
         if self.blocked(seconds) {
@@ -95,6 +97,11 @@ impl Budget {
             self.limits.upload_kib
         } else {
             self.limits.download_kib
+        };
+        let rate = if self.throttle && (rate == 0 || rate > 64) {
+            64
+        } else {
+            rate
         };
         if rate > 0 {
             let slot = &mut self.slots[usize::from(upload)];

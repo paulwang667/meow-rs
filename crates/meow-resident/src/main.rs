@@ -1,9 +1,11 @@
-//! Standby appliance monitor. Deliberately no gateway, relay or ledger client.
+//! Standby monitor. Pinned forwarding is an explicit build and enrollment option.
+#[cfg(feature = "forward")]
+mod forward;
 use reqwest::{blocking::Client, Url};
 use serde::Deserialize;
 use std::{fs, path::Path, time::Duration};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Enrollment {
     version: u32,
     controller_url: String,
@@ -14,7 +16,7 @@ struct Enrollment {
     ca_cert_pem: Option<String>,
 }
 
-fn enrollment(path: &Path) -> Option<Enrollment> {
+fn private_file(path: &Path) -> Option<Vec<u8>> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > 65536 {
         return None;
@@ -26,8 +28,11 @@ fn enrollment(path: &Path) -> Option<Enrollment> {
             return None;
         }
     }
-    // Accept existing edge.json, without ever opening the edge private key.
-    let cfg: Enrollment = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    fs::read(path).ok()
+}
+
+fn enrollment(path: &Path) -> Option<Enrollment> {
+    let cfg: Enrollment = serde_json::from_slice(&private_file(path)?).ok()?;
     let url = Url::parse(&cfg.controller_url).ok()?;
     (cfg.version == 1
         && cfg.edge_id.len() == 64
@@ -97,7 +102,7 @@ fn sample() -> &'static str {
     )
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Ack {
     edge_id: String,
     dispatch: bool,
@@ -149,6 +154,15 @@ fn execute() -> Result<(), &'static str> {
                 return Ok(());
             }
             "once" => return report(&cfg).ok_or("standby heartbeat denied or unavailable"),
+            #[cfg(feature = "forward")]
+            "check-forward" => {
+                return forward::preflight(Path::new(path))
+                    .map(|_| println!("authorized target only, streams=8 window_mib=2"))
+            }
+            #[cfg(feature = "forward")]
+            "run" if Path::new(path).with_file_name("forward.enabled").is_file() => {
+                return forward::run(Path::new(path), &cfg)
+            }
             "run" => {
                 let ok = report(&cfg).is_some();
                 std::thread::sleep(Duration::from_secs(if ok { 10 } else { 30 }));

@@ -12,7 +12,9 @@ p.add_argument('--target',type=Path,required=True)
 p.add_argument('--out',type=Path,required=True)
 args=p.parse_args()
 args.out.mkdir(parents=True,exist_ok=True)
-lines=[]
+installer=args.out/'install.sh'
+installer.write_bytes((here/'install.sh').read_bytes())
+lines=[hashlib.sha256(installer.read_bytes()).hexdigest()+'  install.sh\n']
 for cpu,machine in [('x86_64',62),('aarch64',183)]:
     raw=(args.target/f'{cpu}-unknown-linux-musl/release/meow-resident').read_bytes()
     if raw[:6] != b'\x7fELF\x02\x01' or int.from_bytes(raw[18:20],'little')!=machine:

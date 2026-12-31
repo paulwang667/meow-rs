@@ -2705,7 +2705,7 @@ th.right {
     var labels = {ok:"资源正常",hot:"温度过高",low_memory:"内存不足",busy:"系统繁忙",unknown:"资源待核验"};
     var fresh = monitor.online && Date.now()-state.controlReadAt<35000;
     return '<p class="edge-note">常驻监测 · '+esc(monitor.arch)+' · '+
-      esc(fresh ? labels[monitor.health] : "心跳过期")+' · 仅监测，不转发</p>';
+      esc(fresh ? labels[monitor.health] : "心跳过期")+' · 独立健康心跳</p>';
   }
 
   function deviceLabel(e) {
@@ -2904,6 +2904,7 @@ th.right {
     var buttons = "", note = "";
     if (edge.active && item) {
       if (item.pending) note = (item.paused ? "暂停" : "恢复") + "请求已保存，等待设备确认。";
+      else if (data && data.local_paused && item.resident) note = "请检查设备上的暂停设置和资源保护。远程恢复无法解除这两项限制。";
       else if (data && data.local_paused) note = "需在本机继续贡献。远程操作不会解除本机暂停。";
       if (data && !item.pending && !item.legacy_hold && !item.household_paused && !(item.profile && item.profile.group_paused) && (item.paused || !data.local_paused)) {
         buttons = '<button class="btn" data-action="hold-edge" data-id="'+esc(edge.edge_id)+'" data-agreement="'+esc(edge.accepted_ts_ms)+'" data-paused="'+item.paused+'"'+

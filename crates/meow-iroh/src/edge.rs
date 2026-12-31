@@ -31,6 +31,9 @@ use crate::egress::{
 };
 use crate::wire::{self, HelloFrame, OpenReply, OpenRequest, WireError};
 
+#[path = "resident.rs"]
+pub mod resident;
+
 /// Edge configuration for a single run.
 #[derive(Debug, Clone)]
 pub struct EdgeConfig {

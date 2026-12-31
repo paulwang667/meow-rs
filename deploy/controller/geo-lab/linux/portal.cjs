@@ -88,7 +88,8 @@ async function run() {
       } else {
         assert(['held','verified'].includes(action))
         const held = action === 'held'
-        const labels = [held ? '远程已暂停' : '未暂停',held ? '地区待核验' : 'SG', '不计积分']
+        const heldLabel = fs.existsSync('resource-test') ? '本机已暂停' : '远程已暂停'
+        const labels = [held ? heldLabel : '未暂停',held ? '地区待核验' : 'SG', '不计积分']
         if (!held) {
           const {verified_at} = JSON.parse(fs.readFileSync('display.json')).paths[0]
           const at = new Date(verified_at * 1000)

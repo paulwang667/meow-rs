@@ -77,13 +77,19 @@ pub fn max_streams_from_env(var: &str) -> Result<Option<usize>, String> {
 
 /// Build the shared QUIC transport config for the gateway and edge endpoints.
 pub fn transport_config(max_bidi_streams: usize) -> QuicTransportConfig {
+    with_window(max_bidi_streams, RECEIVE_WINDOW_BYTES)
+}
+
+pub(crate) fn resident_transport() -> QuicTransportConfig {
+    with_window(8 + EDGE_STREAM_HEADROOM, 2 * 1024 * 1024)
+}
+
+fn with_window(max_bidi_streams: usize, window: u64) -> QuicTransportConfig {
     let max_bidi = max_bidi_streams.clamp(1, MAX_BIDI_STREAMS_LIMIT) as u32;
     QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(VarInt::from_u32(max_bidi))
         .max_concurrent_uni_streams(VarInt::from_u32(MAX_UNI_STREAMS as u32))
-        .receive_window(
-            VarInt::from_u64(RECEIVE_WINDOW_BYTES).expect("receive window fits in a QUIC VarInt"),
-        )
+        .receive_window(VarInt::from_u64(window).expect("receive window fits in a QUIC VarInt"))
         .build()
 }
 

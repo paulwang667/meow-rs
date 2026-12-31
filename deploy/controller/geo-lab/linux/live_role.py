@@ -58,6 +58,14 @@ def edge(peer):
     respond(ready=True)
     while (action := command()) != "finish":
         state = json.loads(wait_for("edge-status.json"))
+        if action in ("pressure","clear"):
+            at=int(time.time()*1000)
+            if action=="pressure":
+                Path("pressure").touch()
+            else:
+                Path("pressure").unlink()
+            respond(at=at)
+            continue
         if action == "closing":
             Path("closing").touch()
             respond(closing=True)
@@ -69,7 +77,7 @@ def edge(peer):
         require(action == "observe" and state["connected"], "unexpected state")
         body = dict(version=1, family=4, identity=cfg["edge_id"], gateway=cfg["gateway_id"], paused=state["paused"])
         code, tickets = role.post("cp","challenge",body,True)
-        if state["remote_paused"]:
+        if state["paused"]:
             require(state["paused"] and code == 403 and tickets["reason"] == "paused", "pause evidence failed")
         else:
             require(code == 200, "challenge failed")

@@ -22,6 +22,10 @@ PrivateTmp=yes
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 InaccessiblePaths=-/srv -/media -/mnt
+RuntimeDirectory=meow-resident
+RuntimeDirectoryMode=0700
+StateDirectory=meow-resident
+StateDirectoryMode=0700
 MemoryMax=128M
 CPUQuota=10%
 

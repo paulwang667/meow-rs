@@ -1,6 +1,6 @@
 //! Test-only endpoints for the closed Compose networks. No discovery, relay,
 //! generic destination, public listener or production configuration.
-use super::{send_hello, serve_connection, AclPolicy, EdgeTimeouts, StreamAdmission};
+use super::AclPolicy;
 use crate::{wire, EdgeControl, IrohGateway};
 use iroh::{endpoint::presets::Minimal, Endpoint, EndpointAddr, RelayMode, SecretKey};
 use std::{collections::HashMap, fs, net::IpAddr, path::Path, sync::Arc, time::Duration};
@@ -71,27 +71,20 @@ async fn client(ep: Endpoint, peer: iroh::EndpointId) {
     assert_eq!(file.gateway_id, peer.to_string());
     assert_eq!(file.controller_url, "http://127.0.0.1:18888");
     let state = EdgeControl::new(&file.edge_id, &file.owner_id, Some("/tmp/live".into())).unwrap();
-    let admission = Arc::new(StreamAdmission::new(8));
-    state.set_admission(Arc::clone(&admission));
     let addr = EndpointAddr::new(peer).with_ip_addr("192.0.2.50:18443".parse().unwrap());
     let token = read("admission");
     tokio::select! {
         biased;
-        result = state.sync_portal(&file) => panic!("heartbeat exited: {result:?}"),
-        _ = async {
-            let conn = ep.connect(addr, wire::ALPN).await.unwrap();
-            state.set_connected(true);
-            send_hello(&conn, None, Some(&token), Some(&state), false).await;
-            serve_connection(&conn, Arc::new(OriginOnly), Some(Arc::clone(&state)), admission,
-                             EdgeTimeouts::default()).await;
-        } => assert!(Path::new("closing").is_file(), "edge transport stopped"),
-        _ = async {
-            while !Path::new("done").exists() {
+        r=super::resident::serve(&file,&ep,addr,&token,Arc::clone(&state),Arc::new(OriginOnly))=>panic!("resident exited {r:?}"),
+        _=async {
+            while !Path::new("done").exists(){
+                state.resource_pressure(false,Path::new("pressure").is_file());
                 state.write_status(true);
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-        } => {}
+        }=>{}
     }
+    state.stop();
 }
 
 #[tokio::test]
@@ -117,6 +110,11 @@ async fn transport() {
     let ep = Endpoint::builder(Minimal)
         .secret_key(key)
         .relay_mode(RelayMode::Disabled)
+        .transport_config(if gateway {
+            crate::transport::transport_config(256)
+        } else {
+            crate::transport::resident_transport()
+        })
         .clear_ip_transports()
         .bind_addr(addr)
         .unwrap()

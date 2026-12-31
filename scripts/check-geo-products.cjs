@@ -179,6 +179,8 @@ async function run(){
   assert.equal(appliance.resident.online,true)
   assert.equal(appliance.status.bytes_relayed,0)
   await page.waitForSelector('#device-control:has-text("常驻监测")')
+  const statusText=await page.locator('#device-control').innerText()
+  assert.ok(statusText.includes('独立健康心跳') && !statusText.includes('仅监测，不转发'))
   console.log('PASS household preview, third-party conflict, pause/resume, removal and real standby client')
   await tab('connect')
   await tap('[data-action=choose-region]')

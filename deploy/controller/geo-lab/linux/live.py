@@ -144,13 +144,15 @@ def display(root, proof):
     (root/"writing").rename(root/"display.json")
 
 
-def wait_edge(edge, bridge, paused, streams, progress_since=None):
+def wait_edge(edge, bridge, paused, streams, progress_since=None, resource=False):
+    remote = paused and not resource
     for _ in range(155):
         state = edge.call("status")
-        if (state["connected"] and state["running"] and state["remote_paused"] == state["paused"] == paused
+        if (state["connected"] and state["running"] and state["remote_paused"] == remote and state["paused"] == paused
                 and state["active_streams"] == streams and bridge.acks
                 and (progress_since is None or model.progressed(progress_since,state))
-                and bridge.acks[-1][1] == paused and bridge.acks[-1][0]["remote_paused"] == paused):
+                and bridge.acks[-1][1] == remote and bridge.acks[-1][0]["remote_paused"] == remote
+                and bridge.acks[-1][0]["local_paused"] == (paused and resource)):
             return state
         time.sleep(.1)
     raise RuntimeError("no acknowledged heartbeat "+str((paused,streams,state,len(bridge.acks))))
@@ -186,6 +188,8 @@ def drill(name, compose_cmd, keys, args):
                    subject_id="subj-e2e",agreement_version="test",terms_version="test")
         edge.call(gid+"\n"+json.dumps(cfg))
         wait_edge(edge,bridge,False,0)
+        if args.resource:
+            (root/"resource-test").touch()
         browser = Browser(stack,root,env)
         applied = bridge.usage[-1]["applied"]
         require(applied["daily_mib"] == 12 and applied["download_kib"] == 2048, "limits not applied")
@@ -205,8 +209,8 @@ def drill(name, compose_cmd, keys, args):
         opened = gw.call("start")
         before = wait_edge(edge,bridge,False,2)
         print("HTTPS active",opened,before,flush=True)
-        click = browser.call("pause")
-        held = wait_edge(edge,bridge,True,0)
+        click = edge.call("pressure") if args.resource else browser.call("pause")
+        held = wait_edge(edge,bridge,True,0,resource=args.resource)
         stopped = gw.call("paused")
         require(held["bytes_relayed"] > before["bytes_relayed"], "no active transfer while waiting")
         print("acknowledged",stopped,held,flush=True)
@@ -219,11 +223,11 @@ def drill(name, compose_cmd, keys, args):
             last = edge.call("status")
             if last["updated_ts_ms"]-held["updated_ts_ms"] >= 10000:
                 break
-            require(last["remote_paused"] and last["bytes_relayed"] == held["bytes_relayed"], "pause drift")
+            require(last["paused"] and last["bytes_relayed"] == held["bytes_relayed"], "pause drift")
             time.sleep(.25)
-        model.flat(held,last)
+        model.flat(held,last,remote=not args.resource)
         require(origin.call("check")["events"] == events, "origin reached during pause")
-        resume = browser.call("resume")
+        resume = edge.call("clear") if args.resource else browser.call("resume")
         ready = wait_edge(edge,bridge,False,0)
         second = observe("resumed")
         require(model.renewed(first,second), "missing fresh evidence")
@@ -249,7 +253,7 @@ def drill(name, compose_cmd, keys, args):
                     pause_ms=held["updated_ts_ms"]-click["at"], resume_ms=ready["updated_ts_ms"]-resume["at"],
                     flat_ms=last["updated_ts_ms"]-held["updated_ts_ms"],bytes=[s["bytes_relayed"] for s in
                     [before,held,last,final]],active=[before["active_streams"],held["active_streams"]],
-                    dispatch=False,credit=False,real_regions=0,household=args.household)
+                    dispatch=False,credit=False,real_regions=0,household=args.household,resource=args.resource)
 
 
 if __name__ == "__main__":
@@ -257,7 +261,9 @@ if __name__ == "__main__":
     p.add_argument("--cache",required=True,type=Path)
     p.add_argument("--kit",required=True,type=Path)
     p.add_argument("--household",action="store_true",help="use household pause with a synthetic standby")
+    p.add_argument("--resource",action="store_true",help="inject appliance resource hold instead of portal pause")
     args = p.parse_args()
+    require(not (args.household and args.resource),"select one pause source")
     args.mode = "docker"
     args.controller = build("meow-controller","e2e_accounts",["--test","e2e_accounts"])
     args.transport = build("meow-iroh","meow_iroh",["--release","--target","x86_64-unknown-linux-musl","--lib"])

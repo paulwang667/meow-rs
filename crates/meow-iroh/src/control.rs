@@ -203,6 +203,7 @@ fn send_command_to(path: &Path, command: ControlCommand) -> Result<u64, String> 
 
 #[derive(Debug, Default, Clone, Copy)]
 struct PauseSources {
+    resource: bool,
     budget: bool,
     local: bool,
     remote: bool,
@@ -237,11 +238,24 @@ impl EdgeControl {
         dir: Option<PathBuf>,
     ) -> Result<Arc<Self>, String> {
         let dir = dir.unwrap_or_else(default_control_dir);
-        ensure_dir(&dir)?;
+        Self::with_usage_dir(edge_id, owner_id, &dir, &dir)
+    }
+
+    /// Frequent status writes belong in tmpfs. Only quota reservations survive reboot.
+    pub fn with_usage_dir(
+        edge_id: impl Into<String>,
+        owner_id: impl Into<String>,
+        dir: &Path,
+        usage_dir: &Path,
+    ) -> Result<Arc<Self>, String> {
+        ensure_dir(dir)?;
+        if dir != usage_dir {
+            ensure_dir(usage_dir)?;
+        }
         let (stop_tx, stop_rx) = watch::channel(false);
         use sha2::Digest;
         let edge_id = edge_id.into();
-        let usage = dir.join(format!(
+        let usage = usage_dir.join(format!(
             "usage-{}.json",
             hex::encode(sha2::Sha256::digest(edge_id.as_bytes()))
         ));
@@ -270,7 +284,11 @@ impl EdgeControl {
 
     fn sync_pause(&self, sources: PauseSources) {
         self.paused.send_if_modified(|paused| {
-            let next = sources.budget || sources.local || sources.remote || self.is_stopped();
+            let next = sources.resource
+                || sources.budget
+                || sources.local
+                || sources.remote
+                || self.is_stopped();
             let changed = *paused != next;
             *paused = next;
             changed
@@ -287,6 +305,14 @@ impl EdgeControl {
         drop(budget);
         self.refresh_budget();
         changed
+    }
+
+    /// Independent of local, account, and budget holds. A new pause invalidates old streams.
+    pub fn resource_pressure(&self, slow: bool, stop: bool) {
+        self.budget.lock().throttle = slow;
+        let mut sources = self.pause_sources.lock();
+        sources.resource = stop;
+        self.sync_pause(*sources);
     }
 
     fn refresh_budget(&self) {
@@ -378,7 +404,7 @@ impl EdgeControl {
         loop {
             let flags = *self.pause_sources.lock();
             let body = serde_json::json!({
-                "local_paused":flags.local, "remote_paused":flags.remote,
+                "local_paused":flags.local || flags.resource, "remote_paused":flags.remote,
                 "uptime_secs":started.elapsed().as_secs(),
                 "active_streams":self.admission.read().active(),
                 "connected":self.connected.load(Ordering::Acquire),
@@ -650,6 +676,24 @@ mod tests {
             }) => result.expect("no acknowledged hold")
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn resident_pressure_cancels_old_generation_and_preserves_owner_hold() {
+        let d = dir();
+        let c = EdgeControl::new("edge", "owner", Some(d.0.path().into())).unwrap();
+        let mut watch = c.pause_receiver();
+        c.resource_pressure(true, false);
+        assert!(c.allowance(128 * 1024, true).await.unwrap() <= 6554);
+        c.resource_pressure(false, true);
+        assert!(c.is_paused() && watch.has_changed().unwrap());
+        watch.borrow_and_update();
+        c.set_remote_pause(true);
+        c.resource_pressure(false, false);
+        assert!(c.is_paused());
+        c.set_remote_pause(false);
+        assert!(!c.is_paused());
+        assert!(watch.has_changed().unwrap());
     }
 
     #[test]

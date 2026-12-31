@@ -7,6 +7,13 @@ start_service() {
     local config=/etc/meow-resident/edge.json
     [ -f /etc/meow-resident/enabled ] && [ -f "$config" ] || return 0
     id meowresident >/dev/null 2>&1 || return 1
+    if [ -f /etc/meow-resident/forward.enabled ]; then
+        [ -f /mnt/meow-resident/quota-storage ] || return 1
+        [ ! -L /var/run/meow-resident ] || return 1
+        mkdir -p /var/run/meow-resident || return 1
+        chmod 0700 /var/run/meow-resident || return 1
+        chown meowresident:meowresident /var/run/meow-resident || return 1
+    fi
     procd_open_instance
     procd_set_param command /usr/bin/meow-resident run "$config"
     procd_set_param user meowresident

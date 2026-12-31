@@ -4,9 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Standby-only resource monitor for enrolled Linux appliances"
+description = "Resource monitor and opt-in pinned forwarding for enrolled Linux appliances"
+
+[features]
+forward = ["dep:meow-iroh", "dep:tokio"]
 
 [dependencies]
+meow-iroh = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["blocking","json","rustls"] }
 serde.workspace = true
 serde_json.workspace = true
