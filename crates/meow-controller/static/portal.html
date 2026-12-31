@@ -2846,8 +2846,10 @@ th.right {
     } else if (action === "add-device") {
       path = "device-invite";
       body = await formDialog({title:"添加本人设备",okLabel:"生成绑定码",
-        body:"在本人新设备执行 meow iroh-edge-id --key ~/.meow/edge.key，填入输出的 64 位公开标识。不要输入私钥。绑定码占用一次自助邀请额度。",
-        fields:[{name:"edge_id",label:"新设备 Endpoint ID",required:true,maxlength:64}]});
+        body:"Android 请复制绑定页的本机标识。其他设备执行 meow iroh-edge-id --key ~/.meow/edge.key。仅填写公开标识，绑定码占用一次邀请额度。",
+        fields:[{name:"platform",label:"设备类型",value:"standard",options:[["standard","桌面或常驻设备"],["android","Android 备用设备"]]},
+          {name:"edge_id",label:"新设备 Endpoint ID",required:true,maxlength:64}]});
+      if (body && body.platform === "standard") delete body.platform;
     } else {
       path = "region";
       if (action === "clear-region") {

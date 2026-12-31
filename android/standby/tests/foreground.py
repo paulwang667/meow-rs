@@ -57,13 +57,29 @@ class Bridge(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def do_GET(self):
+        if self.path != "/api/v1/billing/join/terms":
+            return self.send_error(403)
+        conn = http.client.HTTPConnection(self.server.addr, timeout=5)
+        try:
+            conn.request("GET", self.path)
+            res = conn.getresponse()
+            body = res.read()
+        finally:
+            conn.close()
+        self.send_response(res.status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         size = int(self.headers["Content-Length"])
         if not 0 < size < 4096:
             return self.send_error(400)
         data = self.rfile.read(size)
         headers = {"Content-Type": "application/json"}
-        join = self.path == "/api/v1/billing/join"
+        join = self.path == "/api/v1/account/android-bind"
         if join:
             if json.loads(data)["endpoint_id"] != Path("peer").read_text():
                 return self.send_error(403)
@@ -86,33 +102,25 @@ class Bridge(http.server.BaseHTTPRequestHandler):
             r = json.loads(body)
             assert r["edge_id"] == Path("peer").read_text()
             if join:
-                assert r["bootstrap"]["gateway_id"] == Path("gateway").read_text()
+                assert r["gateway_id"] == Path("gateway").read_text()
+                assert not {
+                    "account_id",
+                    "wallet_token",
+                    "report_token",
+                    "admission",
+                    "bootstrap",
+                }.intersection(r)
+                assert r["dispatch"] is False and r["credit"] is False
+                assert r["device_token"].startswith("and-")
                 self.server.token = r["device_token"]
-                # Forward no account, wallet or reporting secrets to the app.
-                safe = {
-                    k: r[k]
-                    for k in (
-                        "edge_id",
-                        "device_token",
-                        "owner_id",
-                        "subject_id",
-                        "terms_version",
-                        "agreement_version",
-                    )
-                }
-                safe.update(
-                    gateway_id=r["bootstrap"]["gateway_id"],
-                    admission=Path("admission").read_text(),
-                    dispatch=False,
-                    credit=False,
-                )
-                body = json.dumps(safe).encode()
                 Path("joined").touch()
             else:
                 self.server.beats.append(json.loads(data))
         else:
             print("controller", res.status, self.path, flush=True)
         self.send_response(res.status)
+        if join and res.status == 200 and not self.server.binding_only:
+            self.send_header("X-Meow-Lab-Admission", Path("admission").read_text())
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -202,16 +210,19 @@ def exercise(stack, config):
         stack.callback(server.server_close)
         stack.callback(server.shutdown)
     server.addr = info["addr"]
+    server.binding_only = config.binding_only
     server.token = ""
     server.beats = []
     portal = run("node", HERE / "invite.cjs")
     code = wait(lambda: Path("invite").read_text())
     assert re.fullmatch("inv-[0-9a-fA-F]{36}", code)
+    tap("读取绑定协议版本")
+    find("· 服务条款")
     tap("本机专属邀请码")
     sp.run([*adb, "shell"], input="input text " + code + "\n", text=True, check=True, timeout=10)
     shell("input", "keyevent", "KEYCODE_BACK")
     tap("我拥有")
-    tap("绑定测试设备")
+    tap("确认绑定本机")
     find("设备已绑定")
     wait(lambda: Path("paired").exists())
     assert portal.wait(timeout=6) == 0
@@ -219,6 +230,12 @@ def exercise(stack, config):
     shell("am", "force-stop", APP)
     launch()
     find("设备已绑定")
+    if config.binding_only:
+        assert not any("隔离转发" in n.get("text", "") for n in screen())
+        assert "TransferService" not in shell("dumpsys", "package", APP)
+        assert not server.beats
+        print("PASS signed device binding persisted, no service or test admission")
+        return
     tap("我拥有")
     tap("开始隔离转发")
     find("转发服务运行中")
@@ -228,6 +245,28 @@ def exercise(stack, config):
         return "isForeground=true" in shell("dumpsys", "activity", "services", APP)
 
     assert active()
+    if config.background_seconds:
+        start = time.monotonic()
+        count = 0
+        shell("input", "keyevent", "KEYCODE_SLEEP")
+        try:
+            wait(lambda: "mWakefulness=Asleep" in shell("dumpsys", "power"), 8)
+            while time.monotonic() - start < config.background_seconds:
+                assert active()
+                if count:
+                    download(ADDR)
+                else:
+                    wait(lambda: download(ADDR) is None, 10)
+                count += 1
+                time.sleep(5)
+            assert "mWakefulness=Asleep" in shell("dumpsys", "power")
+            assert len(server.beats) >= 2
+            print(
+                f"PASS HOME and sleep {time.monotonic() - start:.1f}s, {count} verified downloads, {len(server.beats)} beats"
+            )
+        finally:
+            shell("input", "keyevent", "KEYCODE_WAKEUP")
+            shell("wm", "dismiss-keyguard")
     client, response = wait(lambda: download(ADDR, True))
     assert server.beats
     print("PASS persisted binding, foreground service, TLS over QUIC", flush=True)
@@ -264,13 +303,58 @@ def exercise(stack, config):
     wait(lambda: not active(), 5)
     verify_disconnect(client, response, at)
     print("PASS manual restart, verified file and stop. dispatch=false credit=false")
+    if config.metered:
+        policy = ("cmd", "netpolicy")
+
+        def set_metered(value):
+            # Android 15 netpolicy can exit -1 even on a successful update.
+            # Require an exact read-back on the dedicated emulator for both transitions.
+            proc = sp.run(
+                [*adb, "shell", *policy, "set", "metered-network", "AndroidWifi", value],
+                check=False,
+                timeout=10,
+            )
+            if proc.returncode not in (0, 255):
+                proc.check_returncode()
+            expected = "none" if value == "undefined" else value
+            wait(
+                lambda: (
+                    set(shell(*policy, "list", "wifi-networks").splitlines())
+                    == {"AndroidWifi;" + expected}
+                ),
+                5,
+            )
+
+        initial = shell(*policy, "list", "wifi-networks").splitlines()
+        assert initial and set(initial) == {"AndroidWifi;none"}
+        tap("我拥有")
+        tap("开始隔离转发")
+        client, response = wait(lambda: download(ADDR, True))
+        try:
+            at = time.monotonic()
+            set_metered("true")
+            wait(lambda: not active(), 5)
+            verify_disconnect(client, response, at)
+            find("请检查电源")
+            assert "enabled" in shell("cmd", "wifi", "status").splitlines()[0].lower()
+        finally:
+            set_metered("undefined")
+        find("Wi-Fi 已验证")
+        assert not active() and find("开始隔离转发")["enabled"] == "false"
+        print("PASS Wi-Fi metered transition closes active stream, no automatic restart")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     for option in ("gateway", "controller", "certdir"):
         parser.add_argument("--" + option, type=lambda p: Path(p).resolve(), required=True)
+    parser.add_argument("--metered", action="store_true")
+    parser.add_argument("--binding-only", action="store_true")
+    parser.add_argument("--background-seconds", type=int, default=0)
     cfg = parser.parse_args()
+    assert cfg.background_seconds == 0 or 20 <= cfg.background_seconds <= 240
+    if cfg.binding_only:
+        APP = "org.mewedge.standby.binding"
     assert (
         shell("getprop", "ro.kernel.qemu") == "1"
         and shell("getprop", "ro.boot.qemu.avd_name") == "MewEdgeLab16"
@@ -283,7 +367,8 @@ if __name__ == "__main__":
         for file in ["cert.pem", "key.pem"]:
             shutil.copyfile(cfg.certdir / file, file)
         shell("pm", "clear", APP)
-        shell("pm", "grant", APP, "android.permission.POST_NOTIFICATIONS")
+        if not cfg.binding_only:
+            shell("pm", "grant", APP, "android.permission.POST_NOTIFICATIONS")
         try:
             exercise(stack, cfg)
         finally:

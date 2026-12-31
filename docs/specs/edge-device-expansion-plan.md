@@ -4,13 +4,13 @@
 
 ## 1. 当前实施顺序（2026-12-31）
 
-P3 的 `b9f5fdfb` 已包含 [M3 管理与影子切换、M4 待机监测和打包](../runbooks/household-resident.md)。`0f68aedb` 已包含 [M4 定向转发与安装升级、M5 Android 待机演练](../runbooks/resident-forward-android.md)。本轮完成 [M4 安装包部署与 M5 Android 前台转发隔离联调](../runbooks/resident-android-live.md)。本批不改变 P1，不开放地区调度、主备接管或积分结算。
+P3 的 `b9f5fdfb` 已包含 [M3 管理与影子切换、M4 待机监测和打包](../runbooks/household-resident.md)。`0f68aedb` 已包含 [M4 定向转发与安装升级、M5 Android 待机演练](../runbooks/resident-forward-android.md)。`667030f6` 已包含 [M4 安装包部署与 M5 Android 前台转发隔离联调](../runbooks/resident-android-live.md)。本轮推进 [M4 重启恢复、连续采样与 M5 签名绑定和后台保护](../runbooks/resident-recovery-android-binding.md)。本批不改变 P1，不开放地区调度、主备接管或积分结算。
 
 | 交付项 | 已完成隔离验证 | 继续放行前所缺 |
 |---|---|---|
 | M3 家庭主备 | 本人双设备选择、家庭暂停与恢复、撤销主备配置、重启保留暂停、影子切换与人工切回保护 | M2-R 实机、持久事务租约、双网关代次隔离、休眠停机与结算重试 |
-| M4 常驻设备 | 独立健康心跳、显式授权后单网关单目标转发、家庭和资源暂停停流、重新取证、双架构试验包、临时目录升级与回滚、ARM64 Linux 安装包实际 HTTPS 转发和撤销 | 真实 OpenWrt 和小主机实装、签名分发、断电、家庭网络基线和延迟联动、最低内存档与七日长稳 |
-| M5 Android 准备 | 无网待机版与独立联网联调版。门户绑定、Android 15 模拟器短时前台服务、Rust 转发、Wi-Fi 断开停流和模拟蜂窝收发 0 增量 | 正式绑定契约、合规评审、三台授权真机、不同 Wi-Fi 切换及真实 SIM 流量、系统回收和持续运行 |
+| M4 常驻设备 | 独立健康心跳、显式授权后单网关单目标转发、家庭和资源暂停停流、重新取证、双架构试验包、临时目录升级与回滚、ARM64 Linux 安装包实际 HTTPS 转发和撤销、两次强制中止后恢复、600 秒连续验证 | 真实 OpenWrt 和小主机实装、签名分发、物理断电、家庭网络基线和延迟联动、最低内存档与七日长稳 |
+| M5 Android 准备 | Android 专属码与签名绑定接口、仅心跳凭据、Android 15 模拟器息屏前台服务、Rust 转发、Wi-Fi 断开及变为计费时停流、模拟蜂窝收发 0 增量 | 正式环境接入、合规评审、三台授权真机、不同 Wi-Fi 切换及真实 SIM 流量、系统回收和持续运行 |
 
 ### 上一批产品交付（已推送 `cae87fc2`）
 

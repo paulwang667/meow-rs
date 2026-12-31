@@ -4501,6 +4501,7 @@ version = "0.30.0"
 dependencies = [
  "iroh",
  "jni 0.21.1",
+ "meow-common",
  "meow-iroh",
  "reqwest",
  "serde_json",

@@ -36,8 +36,8 @@ use crate::authenticity::{
 use crate::ledger::Ledger;
 use crate::model::{BillingError, BillingEvent, EntryKind, EntryState};
 use crate::onboarding::{
-    complete_join, hash_invite_code, invite_audit_diff, issue_invite, revoke_invite, InviteError,
-    InviteStore, JoinRequest, NewInvite, WalletScope, CURRENT_EDGE_AGREEMENT_VERSION,
+    complete_scoped_join, hash_invite_code, invite_audit_diff, issue_invite, revoke_invite,
+    InviteError, InviteStore, JoinRequest, NewInvite, WalletScope, CURRENT_EDGE_AGREEMENT_VERSION,
     WALLET_TOKEN_PREFIX,
 };
 use crate::pricing::{BILLABLE_OUTCOME, MIN_BILLABLE_BYTES};
@@ -2135,22 +2135,59 @@ async fn post_join(
     State(state): State<BillingApiState>,
     Json(body): Json<JoinRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let result = complete_join(
+    enroll(&state, &body, None)
+}
+
+async fn android_bind(
+    State(state): State<BillingApiState>,
+    Json(proof): Json<meow_common::android_binding::Binding>,
+) -> Result<Json<Value>, ApiError> {
+    if proof.agreement_version != CURRENT_EDGE_AGREEMENT_VERSION
+        || proof.terms_version != state.authenticity.policy().terms_version
+    {
+        return Err(ApiError(StatusCode::CONFLICT, "terms_changed"));
+    }
+    if !proof.verified() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "device_proof_required"));
+    }
+    let body = JoinRequest {
+        endpoint_id: proof.endpoint_id,
+        invite_code: proof.invite_code,
+        owner_consent: "owned".into(),
+        accepts_tos: true,
+        egress_ip: None,
+    };
+    enroll(&state, &body, Some(&proof.terms_version))
+}
+
+fn enroll(
+    state: &BillingApiState,
+    body: &JoinRequest,
+    android_terms: Option<&str>,
+) -> Result<Json<Value>, ApiError> {
+    let android = android_terms.is_some();
+    let result = complete_scoped_join(
         state.invites.as_ref(),
         state.ownership.as_ref(),
         state.risk.as_ref(),
         state.authenticity.as_ref(),
         state.audit.as_ref(),
-        &body,
+        body,
         now_ms(),
+        android_terms,
     );
     match result {
         Ok(response) => {
             let mut value = serde_json::to_value(&response).unwrap_or_default();
             let ts = now_ms();
-            // No registration or OTP: join automatically creates/links the
-            // natural-person account and issues a per-device `dev-` credential.
-            let device_token = generate_device_token();
+            // Android gets heartbeat access only. Ordinary device credentials can pair browsers.
+            let device_token = if android {
+                crate::onboarding::generate_secret_code(
+                    meow_common::android_binding::HEARTBEAT_PREFIX,
+                )
+            } else {
+                generate_device_token()
+            };
             let mut created_account_id: Option<String> = None;
             let account_result = state.accounts.update(&mut |snapshot| {
                 let account_id = snapshot.ensure_account_for_owner(
@@ -2192,6 +2229,14 @@ async fn post_join(
                     // Always report the account actually resolved for this
                     // owner/subject. For social invites `response.account_id`
                     // is the inviter, not the invitee.
+                    if android {
+                        return Ok(Json(json!({
+                            "edge_id":response.edge_id, "gateway_id":response.bootstrap.gateway_id,
+                            "owner_id":response.owner_id, "subject_id":response.subject_id,
+                            "agreement_version":response.agreement_version,"terms_version":response.terms_version,
+                            "device_token":device_token,"dispatch":false,"credit":false
+                        })));
+                    }
                     value["account_id"] = json!(created_account_id);
                     value["device_token"] = json!(device_token);
                 }
@@ -2200,6 +2245,12 @@ async fn post_join(
                         err = %e,
                         "iroh: join committed but account/device credential was not persisted"
                     );
+                    if android {
+                        return Err(ApiError(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "device_storage_error",
+                        ));
+                    }
                 }
             }
             Ok(Json(value))
@@ -2238,6 +2289,7 @@ async fn get_join_terms(State(state): State<BillingApiState>) -> Json<JoinTerms>
 /// Public join router, merged without the RBAC Bearer middleware.
 pub fn billing_join_router(state: BillingApiState) -> Router {
     Router::new()
+        .route("/api/v1/account/android-bind", post(android_bind))
         .route("/api/v1/billing/join", post(post_join))
         .route("/api/v1/billing/join/terms", get(get_join_terms))
         .route("/api/v1/billing/wallet/summary", get(get_wallet_summary))

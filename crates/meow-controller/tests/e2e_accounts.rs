@@ -649,7 +649,7 @@ async fn regional_clients_controller() {
     let fixture = json!({"addr":addr,"device_token":dev,"pair":code["pairing_code"]});
     fs::write(root.join("starting"), fixture.to_string()).unwrap();
     fs::rename(root.join("starting"), root.join("fixture.json")).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(180), async {
+    tokio::time::timeout(std::time::Duration::from_secs(420), async {
         axum::serve(listener, router)
             .with_graceful_shutdown(async move {
                 while !root.join("done").exists() {
@@ -723,4 +723,121 @@ async fn household_pause_survives_restart_without_restoring_runtime_observations
         assert_eq!(ack["paused"], true);
     }
     assert_eq!(billing.ledger.counters().seq, before);
+}
+
+#[tokio::test]
+async fn android_code_requires_device_signature_and_cannot_issue_a_wallet() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    let exp = &mut cfg.billing.as_mut().unwrap().experience;
+    exp.self_invite_gateway_id = Some(GATEWAY.into());
+    exp.self_invite_min_account_age_ms = 0;
+    let (state, billing) = build_all(cfg).await;
+    let router = mount(&state, &billing);
+    let (_, session, _) = join_and_pair(&router).await;
+    let key = dir.path().join("edge.key");
+    let id = meow_iroh::ensure_edge_identity(&key).unwrap();
+    let (status, issued, _) = call(
+        &router,
+        "POST",
+        "/api/v1/account/device-invite",
+        Some(&session),
+        None,
+        Some(json!({"edge_id":id,"platform":"android"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let code = issued["invite_code"].as_str().unwrap();
+    let legacy =
+        json!({"endpoint_id":id,"invite_code":code,"owner_consent":"owned","accepts_tos":true});
+    assert!(!call(
+        &router,
+        "POST",
+        "/api/v1/billing/join",
+        None,
+        None,
+        Some(legacy)
+    )
+    .await
+    .0
+    .is_success());
+    let path = "/api/v1/account/android-bind";
+    let terms = call(
+        &router,
+        "GET",
+        "/api/v1/billing/join/terms",
+        None,
+        None,
+        None,
+    )
+    .await
+    .1;
+    let req = json!({"endpoint_id":id,"invite_code":code,"agreement_version":terms["agreement_version"],
+      "terms_version":terms["terms_version"],"accepts_tos":true,"signature":"00".repeat(64)});
+    assert_eq!(
+        call(&router, "POST", path, None, None, Some(req)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let secret: [u8; 32] = std::fs::read(key).unwrap().try_into().unwrap();
+    let signed = meow_common::android_binding::Binding::signed(
+        &secret,
+        code,
+        terms["agreement_version"].as_str().unwrap(),
+        terms["terms_version"].as_str().unwrap(),
+    );
+    let valid = serde_json::to_value(signed).unwrap();
+    for (field, wrong) in [
+        ("endpoint_id", json!("ab".repeat(32))),
+        ("terms_version", json!("stale")),
+        ("accepts_tos", json!(false)),
+    ] {
+        let mut bad = valid.clone();
+        bad[field] = wrong;
+        assert!(!call(&router, "POST", path, None, None, Some(bad))
+            .await
+            .0
+            .is_success());
+    }
+    let (status, bound, _) = call(&router, "POST", path, None, None, Some(valid.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bound["edge_id"], id);
+    assert_eq!(bound["dispatch"], false);
+    assert_eq!(bound["credit"], false);
+    for field in ["wallet_token", "account_id", "report_token", "admission"] {
+        assert!(bound.get(field).is_none());
+    }
+    let token = bound["device_token"].as_str().unwrap();
+    for privileged in ["pairing-codes", "device-session"] {
+        assert_eq!(
+            call(
+                &router,
+                "POST",
+                &format!("/api/v1/account/{privileged}"),
+                Some(token),
+                None,
+                Some(json!({}))
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED,
+            "{privileged}"
+        );
+    }
+    let beat = json!({"connected":true,"local_paused":false,"remote_paused":false,"uptime_secs":0,"bytes_relayed":0,"active_streams":0});
+    let (status, ack, _) = call(
+        &router,
+        "POST",
+        "/api/v1/account/edge-heartbeat",
+        Some(token),
+        None,
+        Some(beat),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ack["edge_id"], id);
+    assert!(token.starts_with("and-"));
+    assert!(!call(&router, "POST", path, None, None, Some(valid))
+        .await
+        .0
+        .is_success());
 }

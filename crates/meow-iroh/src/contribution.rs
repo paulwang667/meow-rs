@@ -1,4 +1,4 @@
-use super::{write_private, PathBuf};
+use super::{write_durable, PathBuf};
 use meow_common::contribution::ContributionLimits as Limits;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
@@ -56,11 +56,14 @@ impl Budget {
     }
 
     pub(super) fn blocked(&mut self, seconds: u64) -> bool {
+        if self.corrupt {
+            return true;
+        }
         if self.limits == Limits::default() {
             return false;
         }
         let (day, month, minute) = Limits::periods(seconds);
-        if !self.limits.valid() || self.corrupt || day < self.used.day {
+        if !self.limits.valid() || day < self.used.day {
             return true;
         }
         if day != self.used.day {
@@ -86,7 +89,7 @@ impl Budget {
     // Reserve before writing to either socket. An unclean exit can cost the
     // user at most one unused block of quota, never a second copy of it.
     pub(super) fn grant(&mut self, n: usize, upload: bool, seconds: u64) -> usize {
-        if !self.throttle && self.limits == Limits::default() {
+        if !self.corrupt && !self.throttle && self.limits == Limits::default() {
             return n;
         }
         if self.blocked(seconds) {
@@ -117,7 +120,7 @@ impl Budget {
                 let mut durable = self.used.clone();
                 durable.daily += reserve;
                 durable.monthly += reserve;
-                if write_private(&self.path, &serde_json::to_vec(&durable).expect("usage")).is_err()
+                if write_durable(&self.path, &serde_json::to_vec(&durable).expect("usage")).is_err()
                 {
                     self.corrupt = true;
                     return 0;

@@ -68,7 +68,10 @@ async fn heartbeat(
     Json(status): Json<Heartbeat>,
 ) -> Result<Json<Value>, ApiError> {
     let (device, hold, profile, family) = bearer_token(&headers)
-        .filter(|t| t.starts_with(DEVICE_TOKEN_PREFIX))
+        .filter(|t| {
+            t.starts_with(DEVICE_TOKEN_PREFIX)
+                || t.starts_with(meow_common::android_binding::HEARTBEAT_PREFIX)
+        })
         .and_then(|t| state.accounts.device_control(&hash_invite_code(t)))
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
     let edge = device

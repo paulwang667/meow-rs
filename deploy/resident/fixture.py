@@ -102,6 +102,17 @@ class Control(http.server.BaseHTTPRequestHandler):
         result = {"edge_id": Path("peer").read_text(), "dispatch": False, "credit": False}
         if self.path == "/api/v1/account/edge-heartbeat":
             result["paused"] = Path("hold").exists()
+            if not Path("incomplete").exists():
+                result["limits"] = {
+                    "daily_mib": 4096,
+                    "monthly_mib": 32768,
+                    "upload_kib": 0,
+                    "download_kib": 0,
+                    "start_minute": 0,
+                    "end_minute": 0,
+                }
+            data["usage"] = json.loads(self.headers["x-meow-contribution"])
+            data["received"] = time.time()
             Path("next").write_text(json.dumps(data))
             Path("next").replace("beat")
         elif self.path == "/api/v1/account/resident-heartbeat":
@@ -126,6 +137,16 @@ if __name__ == "__main__":
     for action in iter(input, "done"):
         if action == "start":
             client, response = wait(lambda: download(IP, True))
+        elif action == "lost":
+            response.close()
+            client.close()
+        elif action == "deny":
+            try:
+                download(IP)
+            except ConnectionRefusedError:
+                pass
+            else:
+                raise RuntimeError("unexpected transfer while held")
         elif action == "closed":
             closed(client, response)
             try:

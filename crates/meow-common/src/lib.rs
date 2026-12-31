@@ -22,6 +22,7 @@ pub const EPOCH_RFC3339: &str = "1970-01-01T00:00:00Z";
 pub mod acl;
 pub mod adapter;
 pub mod adapter_type;
+pub mod android_binding;
 pub mod anytls_padding;
 pub mod atomic;
 pub mod auth;

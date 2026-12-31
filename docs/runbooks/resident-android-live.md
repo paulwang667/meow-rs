@@ -2,6 +2,8 @@
 
 2026-12-31 · P3 基线 `0f68aedb` · [实施计划](../specs/edge-device-expansion-plan.md) · [安装与回滚、无网待机版](resident-forward-android.md)
 
+此页保留 `667030f6` 的历史实测。当前版本使用独立的 Android 签名绑定接口，后台时限和复验步骤见[后续记录](resident-recovery-android-binding.md)。
+
 ## 验收范围
 
 使用当前 Mac、Docker Desktop 的 ARM64 Linux 和专用 Android 15 ARM64 模拟器。没有操作其他会话的一加手机或接入 P1。cluster、vsdev 的 SSH 连接超时，test 缺少本地连接程序。没有独立物理小主机、OpenWrt 或获授权的无线 Android 真机参加。正式主备接管、地区调度和积分结算均关闭。

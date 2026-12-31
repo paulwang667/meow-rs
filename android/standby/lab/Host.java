@@ -12,14 +12,20 @@ final class Host {
     }
     static native boolean initialize(Context application);
     static native String identity(String dir);
-    static native boolean authorize(String dir, String invite, String ca);
+    static native boolean prepare(String dir, String ca);
+    static native String terms(String origin, String ca);
+    static native boolean enroll(
+        String dir, String invite, String ca, String origin, String terms, boolean lab);
     static native void run(String dir);
     static native void stop();
     static String directory(Context app) {
         return app.getDir("standby", Context.MODE_PRIVATE).getAbsolutePath();
     }
     static String ca(Context app) {
-        try (InputStream in = app.getAssets().open("lab.pem")) {
+        return asset(app, "controller.pem");
+    }
+    static String asset(Context app, String file) {
+        try (InputStream in = app.getAssets().open(file)) {
             return new String(in.readAllBytes(), StandardCharsets.US_ASCII);
         } catch (IOException e) {
             return "";

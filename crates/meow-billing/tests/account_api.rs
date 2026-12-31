@@ -504,6 +504,7 @@ fn next_invite_code() -> String {
 fn fresh_invite(code: &str, owner_id: &str, subject_id: &str) -> Invite {
     Invite {
         own_device: false,
+        android_binding: false,
         code_hash: hash_invite_code(code),
         owner_id: owner_id.into(),
         subject_id: subject_id.into(),

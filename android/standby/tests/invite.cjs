@@ -19,10 +19,11 @@ async function main(){
     await page.tap("#gate-form button[type=submit]")
     await page.tap("[role=tab][data-tab=devices]")
     await page.tap("[data-action=add-device]")
+    await page.selectOption("[name=platform]","android")
     await page.fill("[name=edge_id]",id)
     await page.tap("[role=dialog] button[type=submit]")
     const code=(await page.locator("#personal-code").innerText()).trim()
-    assert.match(code,/^inv-[a-f0-9]{36}$/i)
+    assert(/^inv-[a-f0-9]{36}$/i.test(code))
     fs.writeFileSync("invite",code,{mode:0o600})
     for(let i=0;i<130;i++){
       if(fs.existsSync("done")) return

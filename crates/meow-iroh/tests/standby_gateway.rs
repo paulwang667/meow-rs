@@ -35,7 +35,16 @@ async fn standby_gateway() {
     assert!(token.len() >= 32);
     fs::write("gateway", ep.id().to_string()).unwrap();
     gw.install_endpoint(ep);
-    let timeout = tokio::time::sleep(Duration::from_secs(240));
+    let seconds = if android {
+        420
+    } else {
+        std::env::var("STANDBY_LAB_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(240)
+            .clamp(240, 7 * 86400 + 600)
+    };
+    let timeout = tokio::time::sleep(Duration::from_secs(seconds));
     tokio::pin!(timeout);
     while !Path::new("peer").is_file() {
         tokio::select! {

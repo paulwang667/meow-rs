@@ -174,6 +174,17 @@ fn write_private(path: &Path, body: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Persist the directory entry too. A synced temporary file alone does not
+/// guarantee that its rename survives power loss.
+fn write_durable(path: &Path, body: &[u8]) -> Result<(), String> {
+    write_private(path, body)?;
+    #[cfg(unix)]
+    fs::File::open(path.parent().ok_or("missing state directory")?)
+        .and_then(|parent| parent.sync_all())
+        .map_err(|e| format!("cannot sync state directory: {e}"))?;
+    Ok(())
+}
+
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     let bytes = fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
@@ -224,6 +235,7 @@ pub struct EdgeControl {
     admission: RwLock<Arc<StreamAdmission>>,
     stop_tx: watch::Sender<bool>,
     stop_rx: watch::Receiver<bool>,
+    local_hold: Option<PathBuf>,
     status_path: PathBuf,
     command_path: PathBuf,
     last_nonce: Mutex<u64>,
@@ -241,7 +253,7 @@ impl EdgeControl {
         Self::with_usage_dir(edge_id, owner_id, &dir, &dir)
     }
 
-    /// Frequent status writes belong in tmpfs. Only quota reservations survive reboot.
+    /// Frequent status writes belong in tmpfs. Quota reservations and local holds survive reboot.
     pub fn with_usage_dir(
         edge_id: impl Into<String>,
         owner_id: impl Into<String>,
@@ -259,11 +271,22 @@ impl EdgeControl {
             "usage-{}.json",
             hex::encode(sha2::Sha256::digest(edge_id.as_bytes()))
         ));
+        let local_hold = (dir != usage_dir).then(|| usage.with_extension("hold"));
+        let mut sources = PauseSources::default();
+        if let Some(path) = &local_hold {
+            sources.remote = true; // require a fresh, complete heartbeat
+            sources.local = match fs::read(path) {
+                Ok(data) => data != b"resume",
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => return Err("cannot verify local hold".into()),
+            };
+        }
         let state = Arc::new(Self {
+            local_hold,
             budget: Mutex::new(contribution::Budget::new(usage)),
             edge_id,
             owner_id: owner_id.into(),
-            pause_sources: Mutex::default(),
+            pause_sources: Mutex::new(sources),
             paused: watch::channel(false).0,
             bytes_relayed: AtomicU64::new(0),
             connected: AtomicBool::new(false),
@@ -434,6 +457,15 @@ impl EdgeControl {
                 _ => None,
             };
             if let Some(d) = desired.filter(|d| d.edge_id == self.edge_id) {
+                if self.local_hold.is_some()
+                    && !d
+                        .limits
+                        .is_some_and(meow_common::contribution::ContributionLimits::valid)
+                {
+                    self.set_remote_pause(true);
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    continue;
+                }
                 last_ok = Some(tokio::time::Instant::now());
                 if d.paused {
                     self.set_remote_pause(true);
@@ -531,7 +563,15 @@ impl EdgeControl {
         match cmd {
             ControlCommand::Pause | ControlCommand::Resume => {
                 let mut sources = self.pause_sources.lock();
-                sources.local = cmd == ControlCommand::Pause;
+                let pause = cmd == ControlCommand::Pause;
+                if let Some(path) = &self.local_hold {
+                    if write_durable(path, if pause { b"pause" } else { b"resume" }).is_err() {
+                        sources.local = true;
+                        self.sync_pause(*sources);
+                        return;
+                    }
+                }
+                sources.local = pause;
                 self.sync_pause(*sources);
             }
             ControlCommand::Stop => self.stop(),
@@ -701,6 +741,40 @@ mod tests {
         c.set_remote_pause(false);
         assert!(!c.is_paused());
         assert!(watch.has_changed().unwrap());
+    }
+
+    #[test]
+    fn resident_restart_preserves_holds_and_refuses_corrupt_storage() {
+        let volume = tempfile::tempdir().unwrap();
+        let reboot = || {
+            EdgeControl::with_usage_dir(
+                "node",
+                "user",
+                &volume.path().join("run"),
+                &volume.path().join("state"),
+            )
+            .unwrap()
+        };
+        let first = reboot();
+        first.apply(ControlCommand::Pause);
+        drop(first);
+        let second = reboot();
+        second.set_remote_pause(false);
+        assert!(second.is_paused(), "local hold lost across power loss");
+        second.apply(ControlCommand::Resume);
+        let resumed = reboot();
+        assert!(resumed.is_paused());
+        resumed.set_remote_pause(false);
+        assert!(!resumed.is_paused());
+        let usage = volume.path().join("state").join(format!(
+            "usage-{}.json",
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"node"))
+        ));
+        fs::write(usage, b"{").unwrap();
+        let third = reboot();
+        third.apply_limits(Default::default());
+        third.set_remote_pause(false);
+        assert!(third.is_paused(), "corruption bypassed at default limits");
     }
 
     #[test]

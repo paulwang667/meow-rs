@@ -5,7 +5,7 @@ import android.content.*;
 import android.net.*;
 import android.os.*;
 
-/** One explicitly started short transfer. Keep the process pinned until Rust drops its runtime. */
+/** One explicitly started test transfer. Keep the process pinned until Rust drops its runtime. */
 public final class TransferService extends Service {
     static boolean busy;
     static String message = "";
@@ -15,6 +15,7 @@ public final class TransferService extends Service {
     private ConnectivityManager cm;
     private PowerManager power;
     private Network wifi;
+    private long deadline;
     private boolean registered, stopped;
     private final BroadcastReceiver battery = new BroadcastReceiver() {
         @Override
@@ -34,6 +35,16 @@ public final class TransferService extends Service {
                 end("网络已切换");
         }
         @Override
+        public void onLinkPropertiesChanged(Network n, LinkProperties links) {
+            if (!gate.check(n.getNetworkHandle(), wifi.equals(n), links))
+                end("Wi-Fi 链路变化");
+        }
+        @Override
+        public void onLosing(Network n, int ms) {
+            if (n.equals(wifi))
+                end("Wi-Fi 即将断开");
+        }
+        @Override
         public void onLost(Network n) {
             if (n.equals(wifi))
                 end("Wi-Fi 已断开");
@@ -49,9 +60,13 @@ public final class TransferService extends Service {
         public void run() {
             if (stopped)
                 return;
+            if (SystemClock.elapsedRealtime() >= deadline) {
+                end("已达到演练时限");
+                return;
+            }
             Network now = Host.ready(TransferService.this);
-            if (!gate.check(
-                    now == null ? 0 : now.getNetworkHandle(), wifi.equals(cm.getBoundNetworkForProcess())))
+            if (!gate.check(now == null ? 0 : now.getNetworkHandle(),
+                    wifi.equals(cm.getBoundNetworkForProcess()), cm.getLinkProperties(wifi)))
                 end("待机条件变化");
             else
                 main.postDelayed(this, 500);
@@ -66,7 +81,7 @@ public final class TransferService extends Service {
         return new Notification.Builder(this, "transfer")
             .setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentTitle("MewEdge · 隔离转发")
-            .setContentText("仅限已确认的 Wi-Fi，最长 120 秒")
+            .setContentText("仅限已确认的 Wi-Fi，最长 15 分钟")
             .setOngoing(true)
             .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             .addAction(new Notification.Action.Builder(null, "立即停止", stop).build())
@@ -86,7 +101,9 @@ public final class TransferService extends Service {
         cm = getSystemService(ConnectivityManager.class);
         power = getSystemService(PowerManager.class);
         String path = Host.directory(this);
-        if (!Host.initialize(getApplicationContext()) || busy || wifi == null
+        LinkProperties links = intent.getParcelableExtra("links", LinkProperties.class);
+        if (!Host.initialize(getApplicationContext()) || busy || wifi == null || links == null
+            || !links.equals(cm.getLinkProperties(wifi))
             || wifi.getNetworkHandle() != intent.getLongExtra("wifi", 0)
             || !getSystemService(NotificationManager.class).areNotificationsEnabled()) {
             message = "请重新确认当前网络和通知授权";
@@ -94,8 +111,9 @@ public final class TransferService extends Service {
             return START_NOT_STICKY;
         }
         if (!cm.bindProcessToNetwork(wifi)
-            || !gate.begin(wifi.getNetworkHandle(), wifi.equals(cm.getBoundNetworkForProcess()), true)
-            || !Host.authorize(path, "", Host.ca(this))) {
+            || !gate.begin(wifi.getNetworkHandle(), wifi.equals(cm.getBoundNetworkForProcess()),
+                links.equals(cm.getLinkProperties(wifi)), links)
+            || !Host.prepare(path, Host.ca(this))) {
             gate.finished();
             cm.bindProcessToNetwork(null);
             message = "无法启动，请核对绑定";
@@ -109,8 +127,9 @@ public final class TransferService extends Service {
         power.addThermalStatusListener(getMainExecutor(), heat);
         registerReceiver(battery, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         registered = true;
+        deadline = SystemClock.elapsedRealtime() + 900000;
         check.run();
-        main.postDelayed(() -> end("已达到演练时限"), 120000);
+        main.postDelayed(() -> end("已达到演练时限"), 900000);
         new Thread(() -> {
             try {
                 Host.run(path);
@@ -124,7 +143,7 @@ public final class TransferService extends Service {
         if (stopped || owner != this)
             return;
         stopped = true;
-        gate.check(0, false);
+        gate.check(0, false, null);
         Host.stop();
         message = reason + " · 已停止";
         main.removeCallbacksAndMessages(null);

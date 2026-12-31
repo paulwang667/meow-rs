@@ -149,6 +149,8 @@ pub struct ReportToken {
 pub struct Invite {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own_device: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub android_binding: bool,
     pub code_hash: String,
     pub owner_id: String,
     pub subject_id: String,
@@ -371,7 +373,14 @@ pub fn issue_invite(
     actor: &str,
     ts_ms: u64,
 ) -> Result<(String, Invite), InviteError> {
-    issue_scoped(store, req, actor, ts_ms, false)
+    issue_scoped(store, req, actor, ts_ms, InviteScope::General)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum InviteScope {
+    General,
+    Personal,
+    Android,
 }
 
 pub(crate) fn issue_scoped(
@@ -379,7 +388,7 @@ pub(crate) fn issue_scoped(
     req: NewInvite,
     actor: &str,
     ts_ms: u64,
-    own_device: bool,
+    scope: InviteScope,
 ) -> Result<(String, Invite), InviteError> {
     if !validate_identifier(&req.owner_id)
         || !validate_identifier(&req.subject_id)
@@ -421,7 +430,8 @@ pub(crate) fn issue_scoped(
     }
     let code = generate_invite_code();
     let invite = Invite {
-        own_device,
+        own_device: !matches!(scope, InviteScope::General),
+        android_binding: matches!(scope, InviteScope::Android),
         code_hash: hash_invite_code(&code),
         owner_id: req.owner_id,
         subject_id: req.subject_id,
@@ -505,6 +515,30 @@ pub fn complete_join(
     req: &JoinRequest,
     ts_ms: u64,
 ) -> Result<JoinResponse, InviteError> {
+    complete_scoped_join(
+        invites,
+        ownership,
+        risk,
+        authenticity,
+        audit,
+        req,
+        ts_ms,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn complete_scoped_join(
+    invites: &dyn InviteStore,
+    ownership: &dyn BillingEdgeOwnership,
+    risk: &dyn BillingRiskControl,
+    authenticity: &dyn BillingEdgeAuthenticity,
+    audit: &dyn BillingAudit,
+    req: &JoinRequest,
+    ts_ms: u64,
+    android_terms: Option<&str>,
+) -> Result<JoinResponse, InviteError> {
+    let android = android_terms.is_some();
     if !validate_invite_code(&req.invite_code) {
         return Err(InviteError::Invalid("invalid invite_code format"));
     }
@@ -532,6 +566,9 @@ pub fn complete_join(
     let mut invite = invites.get(&digest).ok_or(InviteError::NotFound)?;
     if invite.revoked_ts_ms.is_some() {
         return Err(InviteError::Revoked);
+    }
+    if invite.android_binding != android || (android && !invite.own_device) {
+        return Err(InviteError::Conflict("incorrect device binding flow"));
     }
     let _claim = if invite.own_device {
         let guard = PERSONAL_JOIN
@@ -580,6 +617,16 @@ pub fn complete_join(
             ));
         }
     }
+    let terms_version = authenticity.policy().terms_version;
+    if android_terms.is_some_and(|accepted| {
+        accepted != terms_version
+            || invite.agreement_version != CURRENT_EDGE_AGREEMENT_VERSION
+            || invite.edge_id.as_ref() != Some(&req.endpoint_id)
+    }) {
+        return Err(InviteError::Conflict(
+            "invalid Android invitation or changed terms",
+        ));
+    }
     check_identity_conflicts(risk, &invite)?;
 
     if let Err(err) = ownership.bind(
@@ -618,7 +665,6 @@ pub fn complete_join(
         }
     }
 
-    let terms_version = authenticity.policy().terms_version;
     if let Err(err) = authenticity.accept_terms(&req.endpoint_id, &terms_version, JOIN_ACTOR, ts_ms)
     {
         return Err(match err {
@@ -644,20 +690,26 @@ pub fn complete_join(
         None => authenticity.record(&req.endpoint_id),
     };
 
-    // Issue a fresh per-edge egress-report token on every join; only its hash
-    // is persisted, so a re-join rotates the previous token.
-    let report_token = generate_report_token();
-    invite
-        .report_tokens
-        .retain(|t| t.edge_id != req.endpoint_id);
-    invite.report_tokens.push(ReportToken {
-        token_hash: hash_invite_code(&report_token),
-        edge_id: req.endpoint_id.clone(),
-    });
-    // Rotate the read-only wallet token on every join; only its digest is
-    // persisted, so the plaintext lives solely in the local edge.json.
-    let wallet_token = generate_wallet_token();
-    invite.wallet_token_hash = Some(hash_invite_code(&wallet_token));
+    // Android bindings convey no right to report egress or access wallets.
+    let (report_token, wallet_token) = if android {
+        (String::new(), String::new())
+    } else {
+        // Issue a fresh per-edge egress-report token on every join; only its hash
+        // is persisted, so a re-join rotates the previous token.
+        let report_token = generate_report_token();
+        invite
+            .report_tokens
+            .retain(|t| t.edge_id != req.endpoint_id);
+        invite.report_tokens.push(ReportToken {
+            token_hash: hash_invite_code(&report_token),
+            edge_id: req.endpoint_id.clone(),
+        });
+        // Rotate the read-only wallet token on every join; only its digest is
+        // persisted, so the plaintext lives solely in the local edge.json.
+        let wallet_token = generate_wallet_token();
+        invite.wallet_token_hash = Some(hash_invite_code(&wallet_token));
+        (report_token, wallet_token)
+    };
     if !already_joined {
         invite.uses = invite.uses.saturating_add(1);
         invite.joined_edges.push(req.endpoint_id.clone());
@@ -874,6 +926,46 @@ mod tests {
         assert_eq!(digest.len(), 64);
         assert!(!digest.contains(&a));
         assert!(!validate_invite_code("inv-short"));
+    }
+
+    #[test]
+    fn android_redemption_does_not_create_wallet_or_report_grants() {
+        let h = Harness::new();
+        let edge = "b".repeat(64);
+        let (code, _) = issue_scoped(
+            &h.invites,
+            NewInvite {
+                account_id: None,
+                owner_id: "owner-a".into(),
+                subject_id: "subject-a".into(),
+                credential_hash: None,
+                edge_id: Some(edge.clone()),
+                bootstrap: bootstrap(),
+                ttl_secs: Some(600),
+                max_uses: Some(1),
+                agreement_version: None,
+            },
+            "account-a",
+            1000,
+            InviteScope::Android,
+        )
+        .unwrap();
+        let req = join_request(code, &edge);
+        let terms = h.authenticity.policy().terms_version;
+        let response = complete_scoped_join(
+            &h.invites,
+            &h.ownership,
+            &h.risk,
+            &h.authenticity,
+            &h.audit,
+            &req,
+            2000,
+            Some(&terms),
+        )
+        .unwrap();
+        assert!(response.wallet_token.is_empty() && response.report_token.is_empty());
+        let invite = &h.invites.list()[0];
+        assert!(invite.wallet_token_hash.is_none() && invite.report_tokens.is_empty());
     }
 
     #[test]

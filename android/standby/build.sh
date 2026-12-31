@@ -17,12 +17,22 @@ java -ea -cp "$work/tests" org.mewedge.standby.ReadinessTest
 manifest=AndroidManifest.xml
 apk=$out/MewEdge-standby-test.apk
 set -- src/org/mewedge/standby/*.java
-if [ -n "${M5_LAB_CA:-}" ]; then
+if [ -n "${M5_LAB_CA:-}${M5_BIND_CA:-}" ]; then
   manifest=lab/AndroidManifest.xml
   apk=$out/MewEdge-foreground-lab.apk
   mkdir -p "$work/lib/arm64-v8a" "$work/assets"
   cp "${CARGO_TARGET_DIR:-$here/../../target}/aarch64-linux-android/release/libmeow_android_host.so" "$work/lib/arm64-v8a/"
-  openssl x509 -in "$M5_LAB_CA" -out "$work/assets/lab.pem"
+  if [ -n "${M5_BIND_CA:-}" ]; then
+    [ -z "${M5_LAB_CA:-}" ] || { echo "select one build" >&2; exit 1; }
+    manifest=lab/BindingManifest.xml
+    apk=$out/MewEdge-binding-test.apk
+    base=${M5_BIND_ORIGIN:?dedicated HTTPS origin required}
+    case "$base" in https://*) ;; *) exit 1;; esac
+    printf '%s' "${base%/}" > "$work/assets/origin"
+  else
+    printf '%s' 'https://10.0.2.2:18445' > "$work/assets/origin"
+  fi
+  openssl x509 -in "${M5_BIND_CA:-$M5_LAB_CA}" -out "$work/assets/controller.pem"
   javac --release 11 -d "$work/tests" lab/Session.java tests/SessionTest.java
   java -ea -cp "$work/tests" org.mewedge.standby.SessionTest
   set -- lab/*.java
@@ -31,8 +41,8 @@ javac --release 11 -encoding UTF-8 -classpath "$platform" -d "$work/classes" "$@
 "$tools/d8" --min-api 29 --lib "$platform" --output "$work" "$work"/classes/org/mewedge/standby/*.class
 "$tools/aapt2" link -I "$platform" --manifest "$manifest" -o "$work/raw.apk"
 (cd "$work" && zip -q raw.apk classes.dex)
-if [ -n "${M5_LAB_CA:-}" ]; then
-  (cd "$work" && zip -q raw.apk lib/arm64-v8a/*.so assets/lab.pem)
+if [ -n "${M5_LAB_CA:-}${M5_BIND_CA:-}" ]; then
+  (cd "$work" && zip -q raw.apk lib/arm64-v8a/*.so assets/controller.pem assets/origin)
 fi
 "$tools/zipalign" -f 4 "$work/raw.apk" "$work/aligned.apk"
 key=${M5_DEBUG_KEY:-$work/debug.p12}

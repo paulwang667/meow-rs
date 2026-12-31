@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 jni = "0.21.1"
 meow-iroh.workspace = true
+meow-common.workspace = true
 iroh.workspace = true
 tokio.workspace = true
 serde_json.workspace = true

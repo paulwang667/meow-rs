@@ -1,4 +1,4 @@
-//! Dedicated foreground host for the isolated Android emulator.
+//! Signed device binding and the separate, fixed-destination emulator transport.
 use iroh::{
     endpoint::{presets::Minimal, QuicTransportConfig, VarInt},
     Endpoint, EndpointAddr, RelayMode, SecretKey,
@@ -35,8 +35,29 @@ fn identity(root: &Path) -> Option<String> {
     meow_iroh::ensure_edge_identity(&root.join("edge.key")).ok()
 }
 
-// The private test CA is provisioned with the test APK. There is no public service fallback.
-fn bind(root: &Path, invite: &str, ca: &str) -> Option<()> {
+fn client(origin: &str, ca: &str) -> Option<reqwest::blocking::Client> {
+    let url = reqwest::Url::parse(origin).ok()?;
+    if url.scheme() != "https"
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    reqwest::blocking::Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(7))
+        .tls_certs_only([reqwest::Certificate::from_pem(ca.as_bytes()).ok()?])
+        .build()
+        .ok()
+}
+
+fn bind(root: &Path, invite: &str, ca: &str, origin: &str, terms: &str, lab: bool) -> Option<()> {
     if root.join("edge.json").exists()
         || invite.len() != 40
         || !invite.starts_with("inv-")
@@ -45,27 +66,54 @@ fn bind(root: &Path, invite: &str, ca: &str) -> Option<()> {
         return None;
     }
     let id = identity(root)?;
-    let body = serde_json::json!({
-        "invite_code":invite,
-        "endpoint_id":id,
-        "owner_consent":"owned",
-        "accepts_tos":true
-    });
-    let response = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(7))
-        .tls_certs_only([reqwest::Certificate::from_pem(ca.as_bytes()).ok()?])
-        .build()
-        .ok()?
-        .post(format!("{LAB}/api/v1/billing/join"))
+    let terms: serde_json::Value = serde_json::from_str(terms).ok()?;
+    let secret: [u8; 32] = fs::read(root.join("edge.key")).ok()?.try_into().ok()?;
+    let body = meow_common::android_binding::Binding::signed(
+        &secret,
+        invite,
+        terms["agreement_version"].as_str()?,
+        terms["terms_version"].as_str()?,
+    );
+    if body.endpoint_id != id || (lab && origin != LAB) {
+        return None;
+    }
+    let response = client(origin, ca)?
+        .post(format!("{origin}/api/v1/account/android-bind"))
         .json(&body)
         .send()
         .ok()?
         .error_for_status()
         .ok()?;
+    // Only the isolated test TLS adapter has this header. Binding an account
+    // neither issues admission nor grants a gateway session.
+    let admission = if lab {
+        Some(
+            response
+                .headers()
+                .get("x-meow-lab-admission")?
+                .to_str()
+                .ok()?
+                .to_owned(),
+        )
+    } else {
+        None
+    };
     let data: serde_json::Value = response.json().ok()?;
-    if data["edge_id"] != id || data["dispatch"] != false || data["credit"] != false {
+    if data["edge_id"] != id
+        || data["dispatch"] != false
+        || data["credit"] != false
+        || data["agreement_version"] != body.agreement_version
+        || data["terms_version"] != body.terms_version
+        || [
+            "wallet_token",
+            "report_token",
+            "account_id",
+            "admission",
+            "bootstrap",
+        ]
+        .iter()
+        .any(|k| data.get(k).is_some())
+    {
         return None;
     }
     let field = |s: &str| {
@@ -79,7 +127,7 @@ fn bind(root: &Path, invite: &str, ca: &str) -> Option<()> {
         gateway_id: field("gateway_id")?,
         key_path: root.join("edge.key"),
         relay_urls: vec![],
-        controller_url: LAB.into(),
+        controller_url: origin.into(),
         edge_id: id,
         report_token: String::new(),
         wallet_token: String::new(),
@@ -95,10 +143,18 @@ fn bind(root: &Path, invite: &str, ca: &str) -> Option<()> {
         max_streams: Some(8),
     };
     meow_iroh::parse_endpoint_id(&file.gateway_id).ok()?;
-    if !file.device_token.starts_with("dev-") {
+    if !file
+        .device_token
+        .starts_with(meow_common::android_binding::HEARTBEAT_PREFIX)
+    {
         return None;
     }
-    fs::write(root.join("admission"), field("admission")?).ok()?;
+    if let Some(token) = admission {
+        if token.len() != 64 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        fs::write(root.join("admission"), token).ok()?;
+    }
     meow_iroh::save_edge_config_file(&root.join("edge.json"), &file).ok()
 }
 
@@ -206,25 +262,71 @@ pub extern "system" fn Java_org_mewedge_standby_Host_identity(
         .map_or(std::ptr::null_mut(), JString::into_raw)
 }
 #[no_mangle]
-pub extern "system" fn Java_org_mewedge_standby_Host_authorize(
+pub extern "system" fn Java_org_mewedge_standby_Host_terms(
+    mut env: JNIEnv,
+    _: JClass,
+    origin: JString,
+    cert: JString,
+) -> jstring {
+    let mut get = || -> Option<String> {
+        let base = arg(&mut env, &origin)?;
+        let data: serde_json::Value = client(&base, &arg(&mut env, &cert)?)?
+            .get(format!("{base}/api/v1/billing/join/terms"))
+            .send()
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .ok()?;
+        for field in ["terms_version", "agreement_version"] {
+            let version = data[field].as_str()?;
+            if version.is_empty() || version.len() > 128 || version.chars().any(char::is_control) {
+                return None;
+            }
+        }
+        Some(data.to_string())
+    };
+    get()
+        .and_then(|s| env.new_string(s).ok())
+        .map_or(std::ptr::null_mut(), JString::into_raw)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_mewedge_standby_Host_enroll(
     mut env: JNIEnv,
     _: JClass,
     path: JString,
     invite: JString,
     cert: JString,
+    origin: JString,
+    terms: JString,
+    lab: jboolean,
 ) -> jboolean {
     let mut run = || -> Option<()> {
-        let p = arg(&mut env, &path)?;
-        let ca = arg(&mut env, &cert)?;
-        let code = arg(&mut env, &invite)?;
-        if code.is_empty() {
-            prepare(Path::new(&p), &ca)
-        } else {
-            bind(Path::new(&p), &code, &ca)
-        }
+        bind(
+            Path::new(&arg(&mut env, &path)?),
+            &arg(&mut env, &invite)?,
+            &arg(&mut env, &cert)?,
+            &arg(&mut env, &origin)?,
+            &arg(&mut env, &terms)?,
+            lab == 1,
+        )
     };
     run().is_some().into()
 }
+
+#[no_mangle]
+pub extern "system" fn Java_org_mewedge_standby_Host_prepare(
+    mut env: JNIEnv,
+    _: JClass,
+    path: JString,
+    cert: JString,
+) -> jboolean {
+    let mut run =
+        || -> Option<()> { prepare(Path::new(&arg(&mut env, &path)?), &arg(&mut env, &cert)?) };
+    run().is_some().into()
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_mewedge_standby_Host_stop(_: JNIEnv, _: JClass) {
     if let Ok(slot) = ACTIVE.lock() {

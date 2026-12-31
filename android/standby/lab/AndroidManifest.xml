@@ -1,15 +1,19 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="org.mewedge.standby.lab" android:versionCode="2" android:versionName="0.2-lab">
+    package="org.mewedge.standby.lab" android:versionCode="3" android:versionName="0.3-lab">
     <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <application android:allowBackup="false" android:usesCleartextTraffic="false"
         android:extractNativeLibs="true" android:label="MewEdge 联调"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <service android:name="org.mewedge.standby.TransferService" android:exported="false"
-            android:foregroundServiceType="shortService" android:stopWithTask="true"/>
+            android:foregroundServiceType="specialUse" android:stopWithTask="true">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-started 15-minute edge relay test to a fixed emulator origin on confirmed Wi-Fi while charging, with a stop notification."/>
+        </service>
         <activity android:name="org.mewedge.standby.LabActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>

@@ -63,6 +63,8 @@ async fn region(
 #[serde(deny_unknown_fields)]
 struct PersonalInvite {
     edge_id: String,
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 async fn invite(
@@ -100,6 +102,12 @@ async fn invite(
             "invite_limit_exceeded",
         ));
     }
+    use crate::onboarding::InviteScope;
+    let kind = match req.platform.as_deref() {
+        None | Some("standard") => InviteScope::Personal,
+        Some("android") => InviteScope::Android,
+        _ => return Err(ApiError(StatusCode::BAD_REQUEST, "unknown_device_platform")),
+    };
     let (code, inv) = issue_scoped(
         state.invites.as_ref(),
         NewInvite {
@@ -120,7 +128,7 @@ async fn invite(
         },
         &account_actor(&scope),
         now,
-        true,
+        kind,
     )
     .map_err(|_| ApiError(StatusCode::CONFLICT, "invite_issue_failed"))?;
     if let Err(err) = state.accounts.update(&mut |s| {
