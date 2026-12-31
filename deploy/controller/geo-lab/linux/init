@@ -1,0 +1,28 @@
+#!/bin/sh
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
+mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+echo GUEST_START
+uname -msr
+cat /proc/sys/kernel/random/boot_id
+modprobe virtio-rng
+modprobe virtio_net
+modprobe virtiofs
+modprobe binfmt_misc
+ip link set lo up
+ip link show
+mount -t virtiofs rosetta /rosetta
+mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+echo ':rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/rosetta/rosetta:OCF' > /proc/sys/fs/binfmt_misc/register
+apk --repositories-file /dev/null --no-network --no-progress --force-non-repository add /pkgs/*.apk || { echo TEST_FAIL; poweroff -f; }
+python3 --version
+openssl version
+umask 077
+if sh /runlab; then echo TEST_PASS; else echo TEST_FAIL; fi
+sync
+poweroff -f
