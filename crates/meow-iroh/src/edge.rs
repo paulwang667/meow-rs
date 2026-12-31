@@ -888,6 +888,7 @@ async fn copy_direction<R, W>(
     writer: &mut W,
     progress: &AtomicU64,
     control: Option<&EdgeControl>,
+    upload: bool,
 ) -> io::Result<u64>
 where
     R: tokio::io::AsyncRead + Unpin + ?Sized,
@@ -903,12 +904,22 @@ where
         if n == 0 {
             return Ok(total);
         }
-        writer.write_all(&scratch.as_mut_slice()[..n]).await?;
-        let n = n as u64;
-        total = total.saturating_add(n);
-        progress.fetch_add(n, Ordering::Relaxed);
-        if let Some(c) = control {
-            c.add_bytes(n);
+        let mut sent = 0;
+        while sent < n {
+            let len = if let Some(c) = control {
+                c.allowance(n - sent, upload).await?
+            } else {
+                n - sent
+            };
+            writer
+                .write_all(&scratch.as_mut_slice()[sent..sent + len])
+                .await?;
+            sent += len;
+            total = total.saturating_add(len as u64);
+            progress.fetch_add(len as u64, Ordering::Relaxed);
+            if let Some(c) = control {
+                c.add_bytes(len as u64);
+            }
         }
         scratch.maybe_upgrade(total);
     }
@@ -931,12 +942,26 @@ async fn copy_bidirectional(
     // opposite direction promptly so the handler (and its stream permit) is
     // released instead of waiting on a hung peer.
     let c2s = async {
-        let res = copy_direction(&mut *client_recv, &mut up_write, &c2s_progress, control).await;
+        let res = copy_direction(
+            &mut *client_recv,
+            &mut up_write,
+            &c2s_progress,
+            control,
+            true,
+        )
+        .await;
         let _ = up_write.shutdown().await;
         res
     };
     let s2c = async {
-        let res = copy_direction(&mut up_read, &mut *client_send, &s2c_progress, control).await;
+        let res = copy_direction(
+            &mut up_read,
+            &mut *client_send,
+            &s2c_progress,
+            control,
+            false,
+        )
+        .await;
         let _ = client_send.finish();
         res
     };
@@ -1004,6 +1029,34 @@ fn edge_wire_err(e: WireError) -> MeowError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_transfers_share_one_budget_and_preserve_manual_pause() {
+        use meow_common::contribution::ContributionLimits;
+        let dir = tempfile::tempdir().unwrap();
+        let state = EdgeControl::new("edge", "owner", Some(dir.path().into())).unwrap();
+        state.apply_limits(ContributionLimits {
+            daily_mib: 1,
+            ..Default::default()
+        });
+        let progress = AtomicU64::new(0);
+        let (mut up, mut down) = (Vec::new(), Vec::new());
+        let data = vec![7u8; 2 << 20];
+        let (mut a, mut b) = (&data[..], &data[..]);
+        let result = tokio::join!(
+            copy_direction(&mut a, &mut up, &progress, Some(&state), true),
+            copy_direction(&mut b, &mut down, &progress, Some(&state), false)
+        );
+        assert!(result.0.is_err() && result.1.is_err());
+        assert_eq!(up.len() + down.len(), 1 << 20);
+        assert_eq!(progress.load(Ordering::Relaxed), 1 << 20);
+        assert!(state.is_paused());
+        state.apply(crate::control::ControlCommand::Pause);
+        state.apply_limits(Default::default());
+        assert!(state.is_paused());
+        state.apply(crate::control::ControlCommand::Resume);
+        assert!(!state.is_paused());
+    }
 
     #[test]
     fn copy_scratch_starts_small_and_upgrades_once() {

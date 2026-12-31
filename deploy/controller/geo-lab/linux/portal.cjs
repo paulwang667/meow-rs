@@ -29,6 +29,18 @@ async function run() {
     const hold = '#panel-devices [data-action=hold-edge]'
     await page.waitForSelector(hold)
     assert.equal(await page.locator(hold).count(), 1)
+    await page.tap('#device-control [data-action=edit-edge]')
+    await page.fill('[name=daily_mib]','12')
+    await page.fill('[name=download_kib]','2048')
+    const saved = page.waitForResponse(r => r.url() === origin+'/api/v1/account/edge-profile')
+    await page.tap('[role=dialog] button[type=submit]')
+    assert((await saved).ok())
+    const confirmed = page.locator('#device-control .hint').filter({hasText:'已生效'})
+    for (let i=0; i<32 && !await confirmed.count(); i++) {
+      await sleep(500)
+      await page.tap('#btn-refresh')
+    }
+    assert.match(await confirmed.innerText(), /12 MiB.*2048 KiB/)
     reply({paired:true})
     for await (const action of readline.createInterface({input:process.stdin})) {
       if (action === 'finish') break

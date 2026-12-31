@@ -376,6 +376,7 @@ fn compliant(auth: &dyn BillingEdgeAuthenticity, v: &Proof) -> bool {
 
 fn provider_active(s: &AccountState, e: &EdgeOwnershipView, now: u64) -> bool {
     e.active
+        && !s.group_paused(e)
         && !s.edge_holds.iter().any(|h| h.matches(e))
         && s.devices.iter().any(|d| {
             d.is_active()

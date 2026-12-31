@@ -35,7 +35,8 @@ def heartbeat():
         def do_POST(self):
             size = int(self.headers["Content-Length"])
             require(self.path == "/api/v1/account/edge-heartbeat" and 0 < size < 4096, "invalid heartbeat")
-            respond(auth=self.headers["Authorization"], body=self.rfile.read(size).decode())
+            respond(auth=self.headers["Authorization"], contribution=self.headers["x-meow-contribution"],
+                    body=self.rfile.read(size).decode())
             line = json.loads(command())
             data = line["body"].encode()
             self.send_response(line["status"])

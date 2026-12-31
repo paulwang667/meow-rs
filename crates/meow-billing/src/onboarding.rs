@@ -147,6 +147,8 @@ pub struct ReportToken {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Invite {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_device: bool,
     pub code_hash: String,
     pub owner_id: String,
     pub subject_id: String,
@@ -369,6 +371,16 @@ pub fn issue_invite(
     actor: &str,
     ts_ms: u64,
 ) -> Result<(String, Invite), InviteError> {
+    issue_scoped(store, req, actor, ts_ms, false)
+}
+
+pub(crate) fn issue_scoped(
+    store: &dyn InviteStore,
+    req: NewInvite,
+    actor: &str,
+    ts_ms: u64,
+    own_device: bool,
+) -> Result<(String, Invite), InviteError> {
     if !validate_identifier(&req.owner_id)
         || !validate_identifier(&req.subject_id)
         || !validate_identifier(actor)
@@ -409,6 +421,7 @@ pub fn issue_invite(
     }
     let code = generate_invite_code();
     let invite = Invite {
+        own_device,
         code_hash: hash_invite_code(&code),
         owner_id: req.owner_id,
         subject_id: req.subject_id,
@@ -513,12 +526,31 @@ pub fn complete_join(
         }
     }
 
-    let mut invite = invites
-        .get(&hash_invite_code(&req.invite_code))
-        .ok_or(InviteError::NotFound)?;
+    // Serialize redemption in the controller process through the ownership write.
+    static PERSONAL_JOIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let digest = hash_invite_code(&req.invite_code);
+    let mut invite = invites.get(&digest).ok_or(InviteError::NotFound)?;
     if invite.revoked_ts_ms.is_some() {
         return Err(InviteError::Revoked);
     }
+    let _claim = if invite.own_device {
+        let guard = PERSONAL_JOIN
+            .lock()
+            .map_err(|_| InviteError::Conflict("binding unavailable"))?;
+        invite = invites.get(&digest).ok_or(InviteError::NotFound)?;
+        if invite.revoked_ts_ms.is_some() {
+            return Err(InviteError::Revoked);
+        }
+        if invite.uses != 0
+            || !invite.joined_edges.is_empty()
+            || ownership.get(&req.endpoint_id).is_some()
+        {
+            return Err(InviteError::Conflict("device already registered"));
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let already_joined = invite.joined_edges.contains(&req.endpoint_id);
     // Idempotent re-join of an already-registered edge is allowed even after
     // the invite reached its use limit; onboarding a new edge is not.

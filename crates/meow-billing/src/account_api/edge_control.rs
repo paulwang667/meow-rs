@@ -27,7 +27,17 @@ struct Heartbeat {
     active_streams: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsReport {
+    applied: meow_common::contribution::ContributionLimits,
+    daily_bytes: u64,
+    monthly_bytes: u64,
+    blocked: bool,
+}
+
 struct Report {
+    limits: Option<LimitsReport>,
     binding: EdgeHold,
     seen: u64,
     status: Heartbeat,
@@ -48,7 +58,7 @@ async fn heartbeat(
     headers: HeaderMap,
     Json(status): Json<Heartbeat>,
 ) -> Result<Json<Value>, ApiError> {
-    let (device, hold) = bearer_token(&headers)
+    let (device, hold, profile) = bearer_token(&headers)
         .filter(|t| t.starts_with(DEVICE_TOKEN_PREFIX))
         .and_then(|t| state.accounts.device_control(&hash_invite_code(t)))
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
@@ -58,7 +68,14 @@ async fn heartbeat(
         .and_then(|id| state.ownership.get(id))
         .filter(|e| e.active && e.owner_id == device.owner_id)
         .ok_or(ApiError(StatusCode::FORBIDDEN, "inactive_edge"))?;
-    let paused = hold.is_some_and(|h| h.matches(&edge));
+    let profile = profile.filter(|p| p.binding.matches(&edge));
+    let limits = profile.as_ref().map(|p| p.limits).unwrap_or_default();
+    let applied = headers
+        .get("x-meow-contribution")
+        .and_then(|h| serde_json::from_slice::<LimitsReport>(h.as_bytes()).ok());
+    let legacy = applied.is_none() && limits != Default::default();
+    let paused =
+        hold.is_some_and(|h| h.matches(&edge)) || profile.is_some_and(|p| p.group_paused) || legacy;
     let binding = EdgeHold {
         owner_id: edge.owner_id.clone(),
         edge_id: edge.edge_id.clone(),
@@ -67,12 +84,16 @@ async fn heartbeat(
     live.lock().insert(
         edge.edge_id.clone(),
         Report {
+            limits: applied,
             binding,
             seen: now_ms(),
             status,
         },
     );
     let mut result = json!({"edge_id":edge.edge_id, "paused":paused});
+    if !legacy && headers.contains_key("x-meow-contribution") {
+        result["limits"] = json!(limits);
+    }
     // Never let a slow or unreadable eligibility file prevent a pause response.
     // The device only gets presentation fields, not the owner's consent revision.
     if let Some(Extension(pilot)) = pilot {
@@ -122,12 +143,18 @@ async fn list(
         .map(|e| {
             let report = reports.get(&e.edge_id).filter(|r| r.binding.matches(&e));
             let online = report.is_some_and(|r| now.saturating_sub(r.seen) <= ONLINE_MS);
-            let paused = holds.iter().any(|h| h.matches(&e));
+            let manual=holds.iter().any(|h| h.matches(&e));
+            let profile=accounts.edge_profiles.iter().find(|p|p.binding.matches(&e));
+            let applied=report.and_then(|r|r.limits.as_ref());
+            let legacy=report.is_some() && applied.is_none() && profile.is_some_and(|p|p.limits!=Default::default());
+            let paused = manual || profile.is_some_and(|p|p.group_paused) || legacy;
             let pending = report.map_or(paused, |r| {
                 r.status.remote_paused != paused || (paused && r.status.active_streams != 0)
             });
             let item = json!({"edge_id":e.edge_id,"accepted_ts_ms":e.accepted_ts_ms,"online":online,
                "paused":paused,"pending":pending,"seen_ts_ms":report.map(|r|r.seen),
+               "manual_paused":manual, "legacy_hold":legacy,"limits_status":applied,
+               "profile":profile.map(|p|json!({"name":p.name,"group":p.group,"limits":p.limits,"group_paused":p.group_paused})),
                "status":report.map(|r|&r.status)});
             (e,paused,item)
         })

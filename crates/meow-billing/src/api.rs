@@ -3010,12 +3010,14 @@ async fn post_ingest_release(
 /// the next poll.
 async fn get_ingest_authorized_edges(State(state): State<BillingIngestState>) -> Json<Value> {
     let policy = state.authenticity.policy();
-    let holds = state.accounts.snapshot().edge_holds;
+    let accounts = state.accounts.snapshot();
     let edges: Vec<_> = state
         .ownership
         .authorized()
         .into_iter()
-        .filter(|edge| !holds.iter().any(|h| h.matches(edge)))
+        .filter(|edge| {
+            !accounts.group_paused(edge) && !accounts.edge_holds.iter().any(|h| h.matches(edge))
+        })
         .filter(|record| state.authenticity.is_eligible(&record.edge_id))
         .collect();
     Json(json!({

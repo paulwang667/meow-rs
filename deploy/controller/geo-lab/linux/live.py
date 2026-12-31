@@ -61,7 +61,7 @@ class Browser(Session):
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         stack.callback(self.close)
         import select
-        require(select.select([self.process.stdout],[],[],15)[0] and
+        require(select.select([self.process.stdout],[],[],32)[0] and
                 json.loads(self.process.stdout.readline()) == {"paired":True}, "mobile pairing failed")
 
 
@@ -78,6 +78,7 @@ class Bridge:
                                    "heartbeat",run.MANIFEST],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
         stack.callback(self.close)
         self.acks = []
+        self.usage = []
         require(json.loads(self.p.stdout.readline()) == {"ready":True}, "heartbeat not ready")
         self.thread = threading.Thread(target=self.pump,args=(fixture,),daemon=True)
         self.thread.start()
@@ -89,11 +90,13 @@ class Bridge:
             conn = http.client.HTTPConnection(fixture["addr"], timeout=3)
             try:
                 conn.request("POST","/api/v1/account/edge-heartbeat",beat["body"],
-                             {"Authorization":beat["auth"],"Content-Type":"application/json"})
+                             {"Authorization":beat["auth"],"Content-Type":"application/json",
+                              "x-meow-contribution":beat["contribution"]})
                 response = conn.getresponse()
                 data = response.read().decode()
                 print(json.dumps(dict(status=response.status,body=data)),file=self.p.stdin,flush=True)
                 if response.status == 200:
+                    self.usage.append(json.loads(beat["contribution"]))
                     self.acks.append((json.loads(beat["body"]),json.loads(data)["paused"]))
             finally:
                 conn.close()
@@ -182,6 +185,8 @@ def drill(name, compose_cmd, keys, args):
         edge.call(gid+"\n"+json.dumps(cfg))
         wait_edge(edge,bridge,False,0)
         browser = Browser(stack,root,env)
+        applied = bridge.usage[-1]["applied"]
+        require(applied["daily_mib"] == 12 and applied["download_kib"] == 2048, "limits not applied")
         collector = start("collector",gid,eid)
         stations = [start(site) for site in top.STATIONS]
         def observe(phase):
@@ -224,6 +229,8 @@ def drill(name, compose_cmd, keys, args):
         require(complete["resumed_at"] == stopped["received"], "range offset drift")
         final = wait_edge(edge,bridge,False,0,progress_since=ready)
         require(final["bytes_relayed"] > held["bytes_relayed"],"no resumed traffic")
+        charged = bridge.usage[-1]["daily_bytes"]
+        require(0 < charged <= (12 << 20), "missing or excessive contribution usage")
         events.append(["/export.csv",stopped["received"]])
         origin.finish(events=events)
         for site in stations:
@@ -234,7 +241,7 @@ def drill(name, compose_cmd, keys, args):
         edge.finish(closed=True)
         ledger.finish(counters_unchanged=True,wal_unchanged=True)
         browser.finish(closed=True)
-        return dict(start=opened,stop=stopped,resume=complete,probe=probe,acks=len(bridge.acks),fresh_proof=True,
+        return dict(applied=applied,charged=charged,start=opened,stop=stopped,resume=complete,probe=probe,acks=len(bridge.acks),fresh_proof=True,
                     verified_at=[first["verified_at"],second["verified_at"]],origin_requests=len(events),
                     origin_reachable_from_gateway=False,wal_unchanged=True,
                     pause_ms=held["updated_ts_ms"]-click["at"], resume_ms=ready["updated_ts_ms"]-resume["at"],

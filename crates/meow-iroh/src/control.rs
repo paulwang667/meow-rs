@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::edge::StreamAdmission;
+#[path = "contribution.rs"]
+mod contribution;
 
 /// Status snapshot filename inside the control directory.
 pub const EDGE_STATUS_FILE: &str = "edge-status.json";
@@ -201,6 +203,7 @@ fn send_command_to(path: &Path, command: ControlCommand) -> Result<u64, String> 
 
 #[derive(Debug, Default, Clone, Copy)]
 struct PauseSources {
+    budget: bool,
     local: bool,
     remote: bool,
 }
@@ -211,6 +214,7 @@ pub struct EdgeControl {
     edge_id: String,
     owner_id: String,
     pause_sources: Mutex<PauseSources>,
+    budget: Mutex<contribution::Budget>,
     paused: watch::Sender<bool>,
     bytes_relayed: AtomicU64,
     connected: AtomicBool,
@@ -235,8 +239,15 @@ impl EdgeControl {
         let dir = dir.unwrap_or_else(default_control_dir);
         ensure_dir(&dir)?;
         let (stop_tx, stop_rx) = watch::channel(false);
+        use sha2::Digest;
+        let edge_id = edge_id.into();
+        let usage = dir.join(format!(
+            "usage-{}.json",
+            hex::encode(sha2::Sha256::digest(edge_id.as_bytes()))
+        ));
         let state = Arc::new(Self {
-            edge_id: edge_id.into(),
+            budget: Mutex::new(contribution::Budget::new(usage)),
+            edge_id,
             owner_id: owner_id.into(),
             pause_sources: Mutex::default(),
             paused: watch::channel(false).0,
@@ -259,11 +270,46 @@ impl EdgeControl {
 
     fn sync_pause(&self, sources: PauseSources) {
         self.paused.send_if_modified(|paused| {
-            let next = sources.local || sources.remote || self.is_stopped();
+            let next = sources.budget || sources.local || sources.remote || self.is_stopped();
             let changed = *paused != next;
             *paused = next;
             changed
         });
+    }
+
+    pub(crate) fn apply_limits(
+        &self,
+        limits: meow_common::contribution::ContributionLimits,
+    ) -> bool {
+        let mut budget = self.budget.lock();
+        let changed = budget.limits != limits;
+        budget.set(limits);
+        drop(budget);
+        self.refresh_budget();
+        changed
+    }
+
+    fn refresh_budget(&self) {
+        let mut b = self.budget.lock();
+        let mut sources = self.pause_sources.lock();
+        sources.budget = b.blocked(now_ms() / 1000);
+        self.sync_pause(*sources);
+    }
+
+    pub(crate) async fn allowance(&self, wanted: usize, upload: bool) -> std::io::Result<usize> {
+        loop {
+            if self.is_paused() {
+                return Err(std::io::Error::other("contribution paused"));
+            }
+            let n = self.budget.lock().grant(wanted, upload, now_ms() / 1000);
+            if n != 0 {
+                return Ok(n);
+            }
+            self.refresh_budget();
+            if !self.is_paused() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
     }
 
     fn set_remote_pause(&self, paused: bool) {
@@ -302,6 +348,8 @@ impl EdgeControl {
             paused: bool,
             #[serde(default)]
             geo: serde_json::Value,
+            #[serde(default)]
+            limits: Option<meow_common::contribution::ContributionLimits>,
         }
         let mut client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -336,8 +384,10 @@ impl EdgeControl {
                 "connected":self.connected.load(Ordering::Acquire),
                 "bytes_relayed":self.bytes_relayed.load(Ordering::Relaxed),
             });
+            let report = self.budget.lock().report(now_ms() / 1000);
             let response = client
                 .post(url.clone())
+                .header("x-meow-contribution", report)
                 .bearer_auth(&file.device_token)
                 .json(&body)
                 .send()
@@ -352,6 +402,10 @@ impl EdgeControl {
             };
             if let Some(d) = desired.filter(|d| d.edge_id == self.edge_id) {
                 last_ok = Some(tokio::time::Instant::now());
+                if d.paused {
+                    self.set_remote_pause(true);
+                }
+                let updated = d.limits.is_some_and(|limits| self.apply_limits(limits));
                 self.set_remote_pause(d.paused);
                 // Ignore unsupported metadata independently of the safety command.
                 *self.geo.lock() = serde_json::from_value::<GeoDisplay>(d.geo)
@@ -359,7 +413,7 @@ impl EdgeControl {
                     .filter(|g| g.current(now_ms() / 1000));
                 // Send a prompt acknowledgement after a change, once cancelled
                 // streams have had a chance to release their permits.
-                if flags.remote != d.paused {
+                if updated || flags.remote != d.paused {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 }
@@ -397,6 +451,7 @@ impl EdgeControl {
 
     /// Atomically write the 0600 status snapshot.
     pub fn write_status(&self, running: bool) {
+        self.refresh_budget();
         let admission = Arc::clone(&self.admission.read());
         let payload = EdgeStatus {
             edge_id: self.edge_id.clone(),

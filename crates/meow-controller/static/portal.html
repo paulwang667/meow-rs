@@ -1257,6 +1257,12 @@ th.right {
   box-shadow: var(--shadow-lg);
 }
 
+#personal-code { display:block; padding:12px; overflow-wrap:anywhere; user-select:all; background:var(--line); }
+.device-group { margin:22px 0 0; }
+.device-group b, .device-line b { overflow-wrap:anywhere; }
+.dialog-fields.columns { grid-template-columns:repeat(2,minmax(0,1fr)); }
+.columns .dialog-field, .columns input { min-width:0; width:100%; }
+@media (max-width:359px) { .dialog-fields.columns { grid-template-columns:minmax(0,1fr); } }
 .modal.wide {
   max-width: 760px;
 }
@@ -1713,6 +1719,7 @@ th.right {
         <p class="page-desc">使用自助签发的消费凭证作为代理用户名，代理密码仅在签发或轮换时显示一次；明文不落盘、不重发。积分仅限平台内使用，不可提现或转让。</p>
       </div>
       <div class="card" id="connect-summary"></div>
+      <div class="card hidden" id="region-preference"></div>
       <div class="card" id="connect-config"></div>
       <div class="card" id="connect-usage"></div>
     </section>
@@ -1845,6 +1852,12 @@ th.right {
     "invite_account_too_new": "账号需使用满 24 小时后再生成邀请码",
     "invite_bootstrap_unavailable": "运营尚未配置自助邀请入口",
     "edge_revoked_cleanup_failed": "授权已撤销，设备凭证清理失败。请在账号与安全中检查。",
+    "invalid_edge_settings": "请检查名称、分组和贡献限制",
+    "invalid_group": "请选择包含 1 至 256 台设备的分组",
+    "group_paused": "请先恢复整组，再调整分组",
+    "group_changed": "组成员已变化，请刷新后重试",
+    "new_device_required": "请填写尚未入网的新设备公开标识",
+    "invalid_region": "请选择有效的国家或地区",
     "edge_not_found": "设备授权已变更，请刷新列表。",
     "geo_version": "试点授权版本已变化，请刷新后重新确认",
     "geo_unavailable": "当前设备暂不可参与地区出口试点",
@@ -2041,14 +2054,18 @@ th.right {
     return new Promise(function (resolve) {
       var fields = opts.fields || [];
       var fieldsHtml = fields.map(function (f) {
-        var control = '<input name="' + esc(f.name) + '" type="' + esc(f.type || "text") + '" value="' + esc(f.value == null ? "" : f.value) + '" placeholder="' + esc(f.placeholder || "") + '" autocomplete="off" spellcheck="false">';
+        var control = f.options ? '<select name="'+esc(f.name)+'">'+f.options.map(function(pair) {
+          return '<option value="'+esc(pair[0])+'"'+(pair[0]===f.value ? " selected" : "")+'>'+esc(pair[1])+'</option>';
+        }).join("")+'</select>' : '<input '+(f.max ? 'min="0" max="'+esc(f.max)+'" ' : "")+
+          (f.maxlength ? 'maxlength="'+esc(f.maxlength)+'" ' : "")+'name="' + esc(f.name) + '" type="' + esc(f.type || "text") + '" value="' + esc(f.value == null ? "" : f.value) + '" placeholder="' + esc(f.placeholder || "") + '" autocomplete="off" spellcheck="false">';
         return '<label class="dialog-field">' + esc(f.label) + (f.required ? ' <span class="req">*</span>' : "") + control + "</label>";
       }).join("");
       var modal = openModal(
         '<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true" aria-label="' + esc(opts.title) + '">' +
         "<h3>" + esc(opts.title) + "</h3>" +
         (opts.body ? "<p>" + esc(opts.body) + "</p>" : "") +
-        '<form class="dialog-form"><div class="dialog-fields">' + fieldsHtml + "</div>" +
+        (opts.code ? '<code id="personal-code">'+esc(opts.code)+'</code>' : "") +
+        '<form class="dialog-form"><div class="dialog-fields'+(opts.columns ? " columns" : "")+'">' + fieldsHtml + "</div>" +
         '<div class="dialog-error" data-dialog-error></div>' +
         '<div class="modal-actions">' +
         '<button type="button" class="btn" data-dialog="cancel">取消</button>' +
@@ -2616,6 +2633,7 @@ th.right {
   function geoService(item, geo, fresh) {
     if (item.pending) return "等待设备确认";
     if (item.paused || (fresh && item.status && item.status.local_paused)) return "已暂停";
+    if (fresh && item.limits_status && item.limits_status.blocked) return "贡献限制暂停";
     if (geo.admission === "closed") return "地区试点未开放";
     if (state.termsBlocked) return "请先同意平台条款";
     if (!geo.consented) return consentRevision(geo) ? "需单独同意" : "授权版本未知，请刷新";
@@ -2633,6 +2651,7 @@ th.right {
     else if (item.paused) pause = "远程已暂停";
     else if (!fresh || !item.status) pause = "待确认";
     else if (item.status.local_paused) pause = "本机已暂停";
+    else if (item.limits_status && item.limits_status.blocked) pause = "贡献限制暂停";
     var status = geoService(item, geo, fresh);
     var residential = country && geo.kind === "residential" ? "类型匹配，资格另审" : "不满足住宅筛选";
     return '<section class="geo-pilot"><div class="split"><b>通用地区出口试点</b>' +
@@ -2651,6 +2670,144 @@ th.right {
       (geo.consented ? "撤回同意" : "了解并加入") + '</button></div></section>';
   }
 
+  function clockText(m) {
+    return String(Math.floor(m/60)).padStart(2,"0") + ":" + String(m%60).padStart(2,"0");
+  }
+
+  function limitSummary(item, fresh) {
+    var p = item.profile, report = item.limits_status;
+    if (!p) return "";
+    var l = p.limits;
+    var confirmed = fresh && report && Object.keys(l).every(function(k){ return l[k] === report.applied[k]; });
+    function quota(n, used, label) {
+      return n ? label + (confirmed ? fmtBytes(used) + " / " : "") + n + " MiB" : "";
+    }
+    var rows = [
+      l.start_minute === l.end_minute ? "全天" : clockText(l.start_minute)+"–"+clockText(l.end_minute)+"（北京时间）",
+      quota(l.daily_mib, report && report.daily_bytes, "今日 "),
+      quota(l.monthly_mib, report && report.monthly_bytes, "本月 "),
+      l.upload_kib ? "上传 "+l.upload_kib+" KiB/s" : "",
+      l.download_kib ? "下载 "+l.download_kib+" KiB/s" : ""
+    ].filter(Boolean);
+    if (rows.length === 1) rows.push("不限流量和速率");
+    if (item.legacy_hold) rows.push("请升级设备以应用限制，已请求暂停");
+    else if (report || Object.values(l).some(Boolean)) rows.push(confirmed ? "已生效" : "等待设备确认");
+    if (p.group_paused) rows.push("组暂停");
+    if (item.manual_paused) rows.push("单机暂停");
+    return '<p class="hint">'+esc(rows.join(" · "))+'</p>';
+  }
+
+  function renderDeviceGroups(devices) {
+    var groups = new Map(), rest = [];
+    var html = '<div class="split"><h3>设备与分组</h3><button class="btn primary" data-action="add-device">添加本人设备</button></div>';
+    devices.forEach(function(e){
+      var item = e.active && edgeControl(e.edge_id,e.accepted_ts_ms);
+      var group = item && item.profile && item.profile.group;
+      if (!group) { rest.push(e); return; }
+      if (!groups.has(group)) groups.set(group,{paused:item.profile.group_paused,edges:[]});
+      groups.get(group).edges.push(e);
+    });
+    groups.forEach(function(g,name){
+      html += '<div class="split device-group"><b>'+esc(name)+' · '+g.edges.length+' 台</b>'+
+        '<button class="btn" data-action="hold-group" data-group="'+esc(name)+'" data-paused="'+g.paused+'">'+
+        (g.paused ? "恢复整组" : "暂停整组")+'</button></div>';
+      g.edges.forEach(function(e){ html += deviceBlock(e,true); });
+    });
+    if (groups.size && rest.length) html += '<h3 class="device-group">其他设备</h3>';
+    return html + rest.map(function(e){return deviceBlock(e,true);}).join("");
+  }
+
+  function regionName(code) {
+    try { return new Intl.DisplayNames(["zh-CN"], {type:"region"}).of(code) + " · " + code; }
+    catch (_) { return code; }
+  }
+
+  function renderRegion(region) {
+    var el = $("region-preference");
+    el.classList.toggle("hidden", !region);
+    if (!region) { el.innerHTML = ""; return; }
+    var p = region.preference;
+    el.innerHTML = '<div class="split"><h3>出口地区偏好</h3>'+badge("neutral","调度未开放")+'</div>'+
+      '<p><b>'+esc(p ? regionName(p.country) : "未选择")+'</b>'+
+      (p ? " · "+(p.residential ? "仅住宅" : "通用")+" · "+(p.sticky ? "保持会话" : "不保持会话") : "")+'</p>'+
+      '<p class="hint">供给未核验。仅保存到当前账号，不改变连接配置，不发起地区请求，不计积分。</p>'+
+      '<div class="split"><button class="btn primary" data-action="choose-region">选择地区</button>'+
+      (p ? '<button class="btn" data-action="clear-region">清除偏好</button>' : "")+'</div>';
+  }
+
+  async function editProfile(item) {
+    var p = item.profile || {}, l = p.limits || {};
+    function amount(key, label) {
+      return {name:key,label:label,type:"number",required:true,value:l[key]||0,max:key==="monthly_mib"?32505856:1048576};
+    }
+    var fields = [
+      {name:"name",label:"设备别名",value:p.name,maxlength:32,placeholder:"如书房电脑"},
+      {name:"group",label:"分组",value:p.group,maxlength:32,placeholder:"同名归组，留空移出"},
+      {name:"start",label:"开始时间",type:"time",required:true,value:clockText(l.start_minute||0)},
+      {name:"end",label:"结束时间",type:"time",required:true,value:clockText(l.end_minute||0)},
+      amount("daily_mib","每日总量 (MiB)"), amount("monthly_mib","每月总量 (MiB)"),
+      amount("upload_kib","上传 (KiB/s)"), amount("download_kib","下载 (KiB/s)")
+    ];
+    var f = await formDialog({title:"贡献设置 · "+shortId(item.edge_id),fields:fields,columns:true,
+      body:"按北京时间，可跨午夜，起止相同表示全天。额度和速率填 0 表示不限。设置额度后累计双向转发量，每次重启最多多计 256 KiB。云出口可能产生流量费。",
+      okLabel:"保存设置"});
+    if (!f) return;
+    function minutes(t) { return Number(t.slice(0,2))*60+Number(t.slice(3)); }
+    return {edge_id:item.edge_id,accepted_ts_ms:item.accepted_ts_ms,name:f.name,group:f.group,
+      limits:{start_minute:minutes(f.start),end_minute:minutes(f.end),daily_mib:Number(f.daily_mib),
+        monthly_mib:Number(f.monthly_mib),upload_kib:Number(f.upload_kib),download_kib:Number(f.download_kib)}};
+  }
+
+  async function productAction(btn) {
+    var session = state.session, action = btn.dataset.action, path, body, f;
+    if (action === "edit-edge") {
+      var item = edgeControl(btn.dataset.id,Number(btn.dataset.agreement));
+      if (!item) return;
+      path = "edge-profile";
+      body = await editProfile(item);
+    } else if (action === "hold-group") {
+      var group = btn.dataset.group, paused = btn.dataset.paused !== "true";
+      var members = safeArray(state.controls.edges).filter(function(e){return e.profile && e.profile.group === group;})
+        .map(function(e){return {edge_id:e.edge_id,accepted_ts_ms:e.accepted_ts_ms};});
+      path = "edge-group";
+      if (!await formDialog({title:paused ? "暂停整组？" : "恢复整组？",
+        body:group+" · "+members.length+" 台。设备将在心跳时接收指令。单机暂停、本机暂停和贡献限制继续有效。",
+        focusCancel:true, okLabel:paused ? "暂停整组" : "恢复整组"})) return;
+      body = {group:group, members:members, paused:paused};
+    } else if (action === "add-device") {
+      path = "device-invite";
+      body = await formDialog({title:"添加本人设备",okLabel:"生成绑定码",
+        body:"在本人新设备执行 meow iroh-edge-id --key ~/.meow/edge.key，填入输出的 64 位公开标识。不要输入私钥。绑定码占用一次自助邀请额度。",
+        fields:[{name:"edge_id",label:"新设备 Endpoint ID",required:true,maxlength:64}]});
+    } else {
+      path = "region";
+      if (action === "clear-region") {
+        if (!await formDialog({title:"清除账号的地区偏好？",okLabel:"清除"})) return;
+        body = null;
+      } else {
+        var region = state.connection.region, p = region.preference || {};
+        f = await formDialog({title:"选择出口地区",okLabel:"保存偏好",
+          body:"列表仅供选择，未核验当地供给。保存后不会切换当前连接。",
+          fields:[
+            {name:"country",label:"国家或地区",required:true,value:p.country || "",
+              options:[["","请选择"]].concat(region.countries.map(function(c){return [c,regionName(c)];}))},
+            {name:"network",label:"出口类型",value:p.residential?"residential":"any",options:[["any","通用"],["residential","仅住宅"]]},
+            {name:"session",label:"会话",value:p.sticky?"sticky":"normal",options:[["normal","不保持会话"],["sticky","保持会话"]]}
+          ]});
+        if (!f) return;
+        body = {country:f.country,residential:f.network==="residential",sticky:f.session==="sticky"};
+      }
+    }
+    if ((body == null && action !== "clear-region") || session !== state.session) return;
+    var result = await accountApi(accountPath(path),{method:"POST",body:body});
+    if (session !== state.session) return;
+    if (path === "device-invite") {
+      await formDialog({title:"本人设备绑定码",code:result.invite_code,okLabel:"已在新设备使用",
+        body:"在指定设备入网时填写，仅显示一次，10 分钟内有效。请勿分享。"});
+    } else toast(path === "region" ? (body ? "已保存地区偏好" : "已清除地区偏好") : "设置已保存，等待设备心跳确认","success");
+    if (session === state.session) await refreshAll();
+  }
+
   function deviceBlock(edge, detailed) {
     var item = edgeControl(edge.edge_id, edge.accepted_ts_ms);
     var geo = edge.active && geoPilot(item);
@@ -2666,6 +2823,7 @@ th.right {
       if (item.pending) title = "等待设备确认";
       else if (data.local_paused) title = "本机已暂停";
       else if (item.paused) title = "远程已暂停";
+      else if (item.limits_status && item.limits_status.blocked) title = "贡献限制暂停";
       else if (!data.connected) title = "网关未连接";
       else if (!geo && edge.eligibility && edge.eligibility.status !== "eligible") title = "资格异常";
       else { title = "运行中"; tone = "ok"; }
@@ -2678,13 +2836,17 @@ th.right {
     if (edge.active && item) {
       if (item.pending) note = (item.paused ? "暂停" : "恢复") + "请求已保存，等待设备确认。";
       else if (data && data.local_paused) note = "需在本机继续贡献。远程操作不会解除本机暂停。";
-      if (data && !item.pending && (item.paused || !data.local_paused)) {
+      if (data && !item.pending && !item.legacy_hold && !(item.profile && item.profile.group_paused) && (item.paused || !data.local_paused)) {
         buttons = '<button class="btn" data-action="hold-edge" data-id="'+esc(edge.edge_id)+'" data-agreement="'+esc(edge.accepted_ts_ms)+'" data-paused="'+item.paused+'"'+
           (item.paused && (!fresh || state.termsBlocked) ? " disabled" : "")+'>'+(item.paused ? "恢复贡献" : "暂停贡献")+'</button>';
       }
     }
+    if (detailed && edge.active && item) buttons += '<button class="btn" data-action="edit-edge" data-id="'+esc(edge.edge_id)+'" data-agreement="'+esc(edge.accepted_ts_ms)+'">贡献设置</button>';
+    var alias = item && item.profile && item.profile.name;
     if (detailed && edge.active) buttons += '<button class="btn danger" data-action="revoke-edge" data-id="'+esc(edge.edge_id)+'">撤销授权</button>';
-    return '<article class="device-line"><div class="split"><b class="mono">'+esc(shortId(edge.edge_id))+'</b>'+badge(tone,title)+'</div>'+
+    return '<article class="device-line"><div class="split">'+
+      (alias ? '<b>'+esc(alias)+'</b><span class="mono">'+esc(shortId(edge.edge_id))+'</span>' : '<b class="mono">'+esc(shortId(edge.edge_id))+'</b>')+badge(tone,title)+'</div>'+
+      (detailed && item ? limitSummary(item,fresh) : "")+
       '<p class="hint">'+esc(detail)+'</p>'+(note?'<p class="edge-note">'+esc(note)+'</p>':"")+
       '<div class="split"><span class="hint">'+(data ? '本次转发 <strong>'+esc(fmtBytes(data.bytes_relayed))+'</strong>':"")+'</span>'+buttons+'</div>'+
       (geo ? (detailed ? geoBlock(item, geo, fresh) :
@@ -2719,7 +2881,7 @@ th.right {
       (active.length ? active.slice(0,3).map(function(e){return deviceBlock(e,false);}).join("") :
         '<p class="hint">'+(state.edges?"还没有已授权的贡献设备。请先在桌面客户端入网。":"暂未获取设备列表")+'</p>')+'</section>'+
       '<div class="shortcuts">'+jump("pair","配对与邀请")+jump("notifications","通知中心")+jump("account","账号安全")+'</div>';
-    $("device-control").innerHTML = devices.map(function(e){return deviceBlock(e,true);}).join("");
+    $("device-control").innerHTML = renderDeviceGroups(devices);
   }
 
   async function changeGeoConsent(btn) {
@@ -3036,6 +3198,7 @@ th.right {
     var usageEl = $("connect-usage");
     if (!summaryEl || !configEl || !usageEl) return;
     var conn = state.connection;
+    renderRegion(conn && conn.region);
     if (!conn) {
       summaryEl.innerHTML = '<div class="empty small">当前后端未提供连接配置接口</div>';
       configEl.innerHTML = "";
@@ -3440,6 +3603,7 @@ th.right {
 
   function handleAction(btn) {
     var action = btn.dataset.action;
+    if (["edit-edge","hold-group","add-device","choose-region","clear-region"].includes(action)) return productAction(btn);
     if (action === "wallet-review") return reviewWallet(btn);
     if (action === "geo-consent") return changeGeoConsent(btn);
     if (action === "hold-edge" || action === "revoke-edge") return controlEdge(btn);

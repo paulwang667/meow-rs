@@ -503,6 +503,7 @@ fn next_invite_code() -> String {
 
 fn fresh_invite(code: &str, owner_id: &str, subject_id: &str) -> Invite {
     Invite {
+        own_device: false,
         code_hash: hash_invite_code(code),
         owner_id: owner_id.into(),
         subject_id: subject_id.into(),
@@ -4566,4 +4567,152 @@ async fn review_multi_subject_capacity() {
     }
     assert_eq!(state.ledger.counters().seq, before);
     assert_eq!(state.ledger.counters().settled_events, 0);
+}
+
+#[tokio::test]
+async fn product_owner_device_binding_is_single_use() {
+    let f = fixture_with_experience(|e| {
+        e.self_invite_gateway_id = Some(GATEWAY.into());
+        e.self_invite_min_account_age_ms = 0;
+    });
+    let first = join_fresh(&f, EDGE1, "primary").await;
+    let dev = first["device_token"].as_str().unwrap();
+    let (acc, _) = pair(&f, &mint_pair_code(&f, dev).await).await;
+    let invite = "/api/v1/account/device-invite";
+    let req = json!({"edge_id":EDGE2});
+    assert!(!call(
+        &f.router,
+        "POST",
+        invite,
+        Some(dev),
+        None,
+        Some(req.clone())
+    )
+    .await
+    .0
+    .is_success());
+    let (status, issued, _) = call(&f.router, "POST", invite, Some(&acc), None, Some(req)).await;
+    assert_eq!(status, StatusCode::OK);
+    let join = |id: &str| {
+        call(
+            &f.router,
+            "POST",
+            "/api/v1/billing/join",
+            None,
+            None,
+            Some(json!({
+                "invite_code":issued["invite_code"],"endpoint_id":id,"owner_consent":"personal","accepts_tos":true
+            })),
+        )
+    };
+    assert!(!join(EDGE3).await.0.is_success());
+    let (status, second, _) = join(EDGE2).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["account_id"], second["account_id"]);
+    assert!(!join(EDGE2).await.0.is_success());
+}
+
+#[tokio::test]
+async fn product_profile_and_group_do_not_clear_manual_hold() {
+    let f = fixture();
+    let first = join_fresh(&f, EDGE1, "primary").await;
+    let dev = first["device_token"].as_str().unwrap();
+    let (acc, _) = pair(&f, &mint_pair_code(&f, dev).await).await;
+    join_fresh(&f, EDGE2, "primary").await;
+    join_fresh(&f, EDGE3, "unrelated").await;
+    let control = "/api/v1/account/edge-control";
+    let get = || call(&f.router, "GET", control, Some(&acc), None, None);
+    let list = get().await.1;
+    let members: Vec<Value> = list["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            json!({
+        "edge_id":e["edge_id"],"accepted_ts_ms":e["accepted_ts_ms"]})
+        })
+        .collect();
+    assert_eq!(members.len(), 2);
+    let post =
+        |path: &'static str, body| call(&f.router, "POST", path, Some(&acc), None, Some(body));
+    let profile = "/api/v1/account/edge-profile";
+    let limits = json!({"daily_mib":128,"monthly_mib":4096,"upload_kib":256,"download_kib":512,
+                       "start_minute":1200,"end_minute":480});
+    for m in &members {
+        let mut data = m.clone();
+        data["name"] = json!("工作机");
+        data["group"] = json!("家");
+        data["limits"] = limits.clone();
+        assert_eq!(post(profile, data.clone()).await.0, StatusCode::OK);
+        data["limits"]["start_minute"] = json!(1440);
+        assert!(!post(profile, data.clone()).await.0.is_success());
+        data["limits"] = limits.clone();
+        data["edge_id"] = json!(EDGE3);
+        assert_eq!(post(profile, data).await.0, StatusCode::NOT_FOUND);
+    }
+    let mut hold = members[0].clone();
+    hold["paused"] = json!(true);
+    assert_eq!(post(control, hold).await.0, StatusCode::OK);
+    let group = "/api/v1/account/edge-group";
+    let command = |paused| json!({"group":"家","members":members,"paused":paused});
+    let mut stale = command(true);
+    stale["members"][1]["accepted_ts_ms"] = json!(0);
+    assert!(!post(group, stale).await.0.is_success());
+    assert_eq!(post(group, command(true)).await.0, StatusCode::OK);
+    assert!(get().await.1["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["paused"] == true));
+    assert_eq!(post(group, command(false)).await.0, StatusCode::OK);
+    for edge in get().await.1["edges"].as_array().unwrap() {
+        assert_eq!(edge["paused"], edge["edge_id"] == members[0]["edge_id"]);
+        assert_eq!(edge["profile"]["limits"], limits);
+    }
+}
+
+#[tokio::test]
+async fn product_region_is_account_scoped_and_never_dials() {
+    let f = fixture();
+    let first = join_fresh(&f, EDGE1, "first").await;
+    let other = join_fresh(&f, EDGE2, "second").await;
+    let (access, _) = pair(
+        &f,
+        &mint_pair_code(&f, first["device_token"].as_str().unwrap()).await,
+    )
+    .await;
+    let (foreign, _) = pair(
+        &f,
+        &mint_pair_code(&f, other["device_token"].as_str().unwrap()).await,
+    )
+    .await;
+    let path = "/api/v1/account/connection";
+    let before = call(&f.router, "GET", path, Some(&access), None, None)
+        .await
+        .1;
+    let region = "/api/v1/account/region";
+    let choice = json!({"country":"JP","residential":true,"sticky":true});
+    let save = |v| call(&f.router, "POST", region, Some(&access), None, Some(v));
+    assert_eq!(save(choice.clone()).await.0, StatusCode::OK);
+    for code in ["ZZ", "jp", "USA", ""] {
+        let mut bad = choice.clone();
+        bad["country"] = json!(code);
+        assert!(!save(bad).await.0.is_success());
+    }
+    let after = call(&f.router, "GET", path, Some(&access), None, None)
+        .await
+        .1;
+    assert_eq!(after["region"]["preference"], choice);
+    assert_eq!(after["region"]["dispatch"], false);
+    assert_eq!(after["region"]["credit"], false);
+    assert_eq!(after["clash_template"], before["clash_template"]);
+    assert!(call(&f.router, "GET", path, Some(&foreign), None, None)
+        .await
+        .1["region"]["preference"]
+        .is_null());
+    assert_eq!(save(Value::Null).await.0, StatusCode::OK);
+    assert!(call(&f.router, "GET", path, Some(&access), None, None)
+        .await
+        .1["region"]["preference"]
+        .is_null());
 }

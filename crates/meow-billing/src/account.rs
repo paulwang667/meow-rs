@@ -419,6 +419,37 @@ pub struct AccountState {
     /// is deliberately excluded from the durable account snapshot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_holds: Vec<EdgeHold>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_profiles: Vec<EdgeProfile>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub region_preferences: std::collections::BTreeMap<String, RegionPreference>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegionPreference {
+    pub country: String,
+    pub residential: bool,
+    pub sticky: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeProfile {
+    pub binding: EdgeHold,
+    pub name: String,
+    pub group: String,
+    pub group_paused: bool,
+    pub limits: meow_common::contribution::ContributionLimits,
+}
+
+pub type DeviceControl = (DeviceScope, Option<EdgeHold>, Option<EdgeProfile>);
+
+impl AccountState {
+    pub fn group_paused(&self, edge: &crate::api::EdgeOwnershipView) -> bool {
+        self.edge_profiles
+            .iter()
+            .any(|p| p.binding.matches(edge) && p.group_paused)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -572,14 +603,18 @@ impl AccountState {
         }
     }
 
-    pub fn device_control(&self, token_hash: &str) -> Option<(DeviceScope, Option<EdgeHold>)> {
+    pub fn device_control(&self, token_hash: &str) -> Option<DeviceControl> {
         let scope = self.resolve_device(token_hash)?;
         let id = scope.edge_id.as_deref()?;
         let hold = self
             .edge_holds
             .iter()
             .find(|h| h.edge_id == id && h.owner_id == scope.owner_id);
-        Some((scope, hold.cloned()))
+        let profile = self
+            .edge_profiles
+            .iter()
+            .find(|p| p.binding.edge_id == id && p.binding.owner_id == scope.owner_id);
+        Some((scope, hold.cloned(), profile.cloned()))
     }
 
     pub fn resolve_device(&self, token_hash: &str) -> Option<DeviceScope> {
@@ -748,7 +783,7 @@ pub trait AccountStore: Send + Sync {
     fn snapshot(&self) -> AccountState;
     /// Heartbeats read only the credential and current hold. Durable stores
     /// can serve both under a read lock without cloning the account history.
-    fn device_control(&self, token_hash: &str) -> Option<(DeviceScope, Option<EdgeHold>)> {
+    fn device_control(&self, token_hash: &str) -> Option<DeviceControl> {
         self.snapshot().device_control(token_hash)
     }
     fn update(

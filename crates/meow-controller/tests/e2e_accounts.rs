@@ -592,6 +592,10 @@ async fn regional_clients_controller() {
         "ingest",
         "local-ingest",
     )));
+    if root.join("product-test").exists() {
+        b.experience.self_invite_gateway_id = Some(GATEWAY.into());
+        b.experience.self_invite_min_account_age_ms = 0;
+    }
     b.consumption.enabled = true;
     fs::create_dir_all(b.accounts_path().with_file_name("geo-consents")).unwrap();
     let (state, billing) = build_all(cfg).await;

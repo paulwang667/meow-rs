@@ -43,6 +43,7 @@ use crate::report::parse_utc_date;
 use crate::risk::utc_day;
 
 mod edge_control;
+mod preferences;
 
 // Return modules only in the one-time issuance response. No credentials in
 // page URLs, external image requests or third-party QR services.
@@ -74,6 +75,7 @@ const MAX_APPEAL_DETAIL: usize = 2000;
 pub fn account_router(state: BillingApiState) -> Router {
     Router::new()
         .merge(edge_control::router())
+        .merge(preferences::router())
         .route("/api/v1/account/terms", get(get_terms))
         .route("/api/v1/account/announcements", get(get_announcements))
         .route("/api/v1/account/connection", get(get_connection))
@@ -2043,6 +2045,9 @@ async fn get_connection(
         "consumption_enabled": state.consumption_enabled,
         "credentials": creds,
         "clash_template": clash_snippet(server, portal.port, first_user),
+        "region": {"preference":snap.region_preferences.get(&scope.account_id),
+        "countries":preferences::countries().collect::<Vec<_>>(),"dispatch":false,"credit":false,
+        "availability":"unknown"},
         "notice": "明文代理密码仅在签发或轮换时显示一次；如需新密码请轮换凭证。",
     })))
 }
