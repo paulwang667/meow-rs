@@ -34,6 +34,21 @@ public class SessionTest {
         assert s.track(90000, true);
         assert s.track(120000, false);
         assert !s.track(145000, true);
+        s.finished();
+        assert s.begin(11, true, true, "A");
+        assert s.systemReady(false, false, false, false);
+        assert !s.systemReady(false, true, false, false);
+        assert !s.systemReady(false, false, false, false);
+        s.finished();
+        assert s.begin(11, true, true, "A");
+        assert !s.systemReady(true, false, false, false);
+        s.finished();
+        assert s.begin(11, true, true, "A");
+        assert !s.systemReady(false, false, true, false);
+        s.finished();
+        assert s.begin(11, true, true, "A");
+        assert !s.systemReady(false, false, false, true);
+        assert !s.systemReady(false, false, false, false);
         System.out.println("PASS bound device, explicit start, network change and stop latch");
     }
 }

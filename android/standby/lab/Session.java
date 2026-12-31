@@ -26,6 +26,11 @@ final class Session {
         links = snapshot;
         return true;
     }
+    boolean systemReady(boolean idle, boolean lightIdle, boolean restricted, boolean lowMemory) {
+        if (idle || lightIdle || restricted || lowMemory)
+            return check(0, false, null);
+        return wifi != 0;
+    }
     boolean check(long current, boolean ready, Object currentLinks) {
         if (wifi == 0)
             return false;

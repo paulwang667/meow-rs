@@ -264,8 +264,11 @@ public final class LabActivity extends Activity {
             finish();
             return;
         }
-        if (!TransferService.busy)
+        if (!TransferService.busy) {
             Device.refresh(this);
+            if (lab && bound() && TransferService.interrupted(this))
+                TransferService.message = "设备已绑定 · 上次转发中断，请重新确认";
+        }
         int ink = 0xff103b37, green = 0xff00775c;
         ScrollView view = new ScrollView(this);
         view.setBackgroundColor(0xfff2f6f5);

@@ -203,18 +203,22 @@ def verify_disconnect(client, response, at):
     print("Gateway observed EOF/reset after %.2fs" % (time.monotonic() - at), flush=True)
 
 
-def upgrade(config):
-    previous, expected = (1, 2) if config.binding_only else (3, 4)
-
+def upgrade(config, *, retire=False):
     def version():
         return int(re.search(r"versionCode=(\d+)", shell("dumpsys", "package", APP)).group(1))
 
-    assert version() == previous
-    for apk in (config.reject_update, config.upgrade_to):
+    previous = version()
+    expected = previous + 1
+    for apk in (
+        (config.retire_to,)
+        if retire
+        else (config.reject_update, config.upgrade_to, config.reject_old_signer)
+    ):
         if not apk:
             continue
         info = sp.check_output(["aapt2", "dump", "badging", apk], text=True)
-        assert info.startswith(f"package: name='{APP}' versionCode='{expected}'")
+        target = expected + int(apk == config.reject_old_signer)
+        assert info.startswith(f"package: name='{APP}' versionCode='{target}'")
         result = sp.run(
             [*adb, "install", "--no-incremental", "-r", apk],
             check=False,
@@ -222,13 +226,17 @@ def upgrade(config):
             text=True,
             capture_output=True,
         )
-        if apk == config.reject_update:
+        if apk in (config.reject_update, config.reject_old_signer):
             assert (
                 result.returncode
                 and "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in result.stdout + result.stderr
             )
-            assert version() == previous
-            print("PASS other signer rejected, prior version retained")
+            assert version() == (expected if apk == config.reject_old_signer else previous)
+            print(
+                "PASS refused old signer after rotation"
+                if apk == config.reject_old_signer
+                else "PASS refused unlinked signer"
+            )
         else:
             result.check_returncode()
             assert version() == expected
@@ -327,8 +335,37 @@ def exercise(stack, config):
     launch()
     find("设备已绑定")
 
+    def change_tls(directory):
+        server.socket.context.load_cert_chain(directory / "cert.pem", directory / "key.pem")
+
+    if config.cached_kill:
+        pid = shell("pidof", APP)
+        shell("input", "keyevent", "KEYCODE_HOME")
+
+        def reclaimed():
+            shell("am", "kill", APP)
+            return pid not in shell("ps", "-A", "-o", "PID").split()
+
+        wait(reclaimed, 18)
+        launch()
+        find("设备已绑定")
+        assert pid and pid != shell("pidof", APP)
+        assert any(n.get("text") == key for n in screen())
+        assert "isForeground=true" not in shell("dumpsys", "activity", "services", APP)
+        assert find("开始隔离转发")["enabled"] == "false"
+        print("PASS cached process killed, fresh PID with same identity and no transfer")
+
     def unregister():
-        if config.system_stop:
+        if config.retire_to:
+            change_tls(config.certdir)
+            tap("注销本机")
+            tap("确认注销")
+            find("注销待确认")
+            assert "unregister" not in server.actions
+            change_tls(config.next_certdir)
+            tap("重试注销")
+            print("PASS retired TLS certificate refused on device API")
+        elif config.system_stop:
             shell("svc", "wifi", "disable")
             wait(mobile_default, 10)
             tap("注销本机")
@@ -501,6 +538,34 @@ def exercise(stack, config):
         find("转发服务运行中")
         shell("input", "keyevent", "KEYCODE_HOME")
         assert active()
+    if config.retire_to:
+        client, response = wait(lambda: download(ADDR, True))
+        launch()
+        at = tap("立即停止")
+        wait(lambda: not active(), 5)
+        verify_disconnect(client, response, at)
+        print("PASS overlap release accepted previous controller certificate")
+        change_tls(config.next_certdir)
+        client, response = fresh_stream("overlap release with new controller")
+        at = time.monotonic()
+        upgrade(config, retire=True)
+        verify_disconnect(client, response, at)
+        launch()
+        find("上次转发中断")
+        assert any(n.get("text") == key for n in screen())
+        assert not active() and find("开始隔离转发")["enabled"] == "false"
+        change_tls(config.certdir)
+        fresh_stream("retired controller certificate", watch_only=True)
+        wait(lambda: not active(), 4)
+        find("授权等待超时")
+        change_tls(config.next_certdir)
+        client, response = fresh_stream("new certificate only")
+        at = tap("立即停止")
+        wait(lambda: not active(), 5)
+        verify_disconnect(client, response, at)
+        assert server.actions == ["bind"]
+        unregister()
+        return
     if config.background_seconds:
         start = time.monotonic()
         prior_beats = len(server.beats)
@@ -527,6 +592,62 @@ def exercise(stack, config):
     client, response = wait(lambda: download(ADDR, True))
     assert server.beats
     print("PASS persisted binding, foreground service, TLS over QUIC", flush=True)
+    if config.lifecycle:
+        for mode in ("light", "deep"):
+            assert shell("cmd", "battery", "get", "ac") == "true"
+            enabled = shell("cmd", "deviceidle", "enabled", mode)
+            assert enabled in ("0", "1")
+            try:
+                if enabled == "0":
+                    shell("cmd", "deviceidle", "enable", mode)
+                at = time.monotonic()
+                shell("cmd", "deviceidle", "force-idle", mode)
+                wait(lambda mode=mode: shell("cmd", "deviceidle", "get", mode) == "IDLE", 5)
+                wait(lambda: not active(), 5)
+                print("PASS", mode, "Doze stopped foreground in", round(time.monotonic() - at, 2))
+                verify_disconnect(client, response, at)
+                assert shell("cmd", "battery", "get", "ac") == "true"
+                assert shell("cmd", "deviceidle", "get", mode) == "IDLE"
+            finally:
+                shell("cmd", "deviceidle", "unforce")
+                if enabled == "0":
+                    shell("cmd", "deviceidle", "disable", mode)
+                assert shell("cmd", "deviceidle", "enabled", mode) == enabled
+                shell("input", "keyevent", "KEYCODE_WAKEUP")
+                shell("wm", "dismiss-keyguard")
+            launch()
+            find("Wi-Fi 已验证")
+            assert not active() and find("开始隔离转发")["enabled"] == "false"
+            client, response = fresh_stream("manual after " + mode)
+            shell("input", "keyevent", "KEYCODE_HOME")
+        pid = shell("pidof", APP)
+        at = time.monotonic()
+        shell("am", "force-stop", APP)
+        verify_disconnect(client, response, at)
+        assert not active()
+        launch()
+        find("上次转发中断")
+        assert pid and pid != shell("pidof", APP)
+        assert any(n.get("text") == key for n in screen())
+        assert not active() and find("开始隔离转发")["enabled"] == "false"
+        print("PASS abrupt process loss, identity retained, no implicit consent")
+        client, response = fresh_stream("manual after process loss")
+        # The foreground service keeps the process foreground even under HOME.
+        # BACKGROUND is not a valid trim injection for this process class.
+        at = time.monotonic()
+        shell("am", "send-trim-memory", APP, "RUNNING_CRITICAL")
+        wait(lambda: not active(), 5)
+        verify_disconnect(client, response, at)
+        launch()
+        find("系统内存紧张")
+        assert not active() and find("开始隔离转发")["enabled"] == "false"
+        print("PASS injected RUNNING_CRITICAL memory trim, session released")
+        client, response = fresh_stream("manual after memory trim")
+        at = tap("立即停止")
+        wait(lambda: not active(), 5)
+        verify_disconnect(client, response, at)
+        unregister()
+        return
     baseline = uid_stats()
     at = time.monotonic()
     shell("svc", "wifi", "disable")
@@ -610,8 +731,13 @@ if __name__ == "__main__":
     for option in ("gateway", "controller", "certdir"):
         parser.add_argument("--" + option, type=lambda p: Path(p).resolve(), required=True)
     parser.add_argument("--upgrade-to", type=lambda p: Path(p).resolve(strict=True))
+    parser.add_argument("--next-certdir", type=lambda p: Path(p).resolve(strict=True))
+    parser.add_argument("--retire-to", type=lambda p: Path(p).resolve(strict=True))
+    parser.add_argument("--reject-old-signer", type=lambda p: Path(p).resolve(strict=True))
     parser.add_argument("--reject-update", type=lambda p: Path(p).resolve(strict=True))
     parser.add_argument("--startup-faults", action="store_true")
+    parser.add_argument("--cached-kill", action="store_true")
+    parser.add_argument("--lifecycle", action="store_true")
     parser.add_argument("--system-stop", action="store_true")
     parser.add_argument("--reject-recovery-once", action="store_true")
     parser.add_argument("--drop-replies", action="store_true")
@@ -621,8 +747,16 @@ if __name__ == "__main__":
     parser.add_argument("--background-seconds", type=int, default=0)
     cfg = parser.parse_args()
     assert cfg.background_seconds == 0 or 20 <= cfg.background_seconds <= 240
+    assert bool(cfg.retire_to) == bool(cfg.next_certdir)
+    if cfg.retire_to:
+        assert cfg.upgrade_to and not (
+            cfg.binding_only or cfg.lifecycle or cfg.metered or cfg.system_stop or cfg.background_seconds
+        )
+    assert not (cfg.cached_kill and cfg.binding_only)
+    assert not cfg.lifecycle or not (cfg.binding_only or cfg.system_stop or cfg.metered)
     assert not cfg.startup_faults or (cfg.metered and not cfg.binding_only)
     assert not cfg.reject_update or cfg.upgrade_to
+    assert not cfg.reject_old_signer or (cfg.binding_only and cfg.upgrade_to)
     if cfg.upgrade_to:
         assert cfg.binding_only == cfg.drop_replies
     assert not cfg.reject_recovery_once or cfg.drop_replies

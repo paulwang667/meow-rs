@@ -52,7 +52,7 @@ fn client(origin: &str, ca: &str) -> Option<reqwest::blocking::Client> {
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(7))
-        .tls_certs_only([reqwest::Certificate::from_pem(ca.as_bytes()).ok()?])
+        .tls_certs_only(meow_iroh::control::mobile_roots(ca).ok()?)
         .build()
         .ok()
 }

@@ -17,9 +17,23 @@ public final class TransferService extends Service {
     private Network wifi;
     private long deadline;
     private boolean registered, stopped, established;
+    // This marker records an incomplete shutdown, never permission to restart.
+    static boolean interrupted(Context app) {
+        return app.getSharedPreferences("transfer", MODE_PRIVATE).getBoolean("in_progress", false);
+    }
+    private boolean mark(boolean running) {
+        return getSharedPreferences("transfer", MODE_PRIVATE)
+            .edit()
+            .putBoolean("in_progress", running)
+            .commit();
+    }
     private final BroadcastReceiver battery = new BroadcastReceiver() {
         @Override
         public void onReceive(Context c, Intent i) {
+            if (!Intent.ACTION_BATTERY_CHANGED.equals(i.getAction())) {
+                checkSystem();
+                return;
+            }
             if (!Host.powered(i))
                 end("已断电");
         }
@@ -69,7 +83,9 @@ public final class TransferService extends Service {
                 end("已达到演练时限");
                 return;
             }
-            if (!allowed()) {
+            if (!checkSystem())
+                return;
+            if (!notificationsAllowed()) {
                 end("系统限制或通知关闭");
                 return;
             }
@@ -92,13 +108,34 @@ public final class TransferService extends Service {
             main.postDelayed(this, 500);
         }
     };
-    private boolean allowed() {
+    private final ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
+    private long nextMemoryCheck;
+    private boolean lowMemory() {
+        long now = SystemClock.elapsedRealtime();
+        if (now >= nextMemoryCheck) {
+            getSystemService(ActivityManager.class).getMemoryInfo(memory);
+            nextMemoryCheck = now + 5000;
+        }
+        return memory.lowMemory;
+    }
+    private boolean restricted() {
+        return power.isPowerSaveMode() || getSystemService(ActivityManager.class).isBackgroundRestricted();
+    }
+    private boolean checkSystem() {
+        if (stopped || owner != this)
+            return false;
+        boolean idle = power.isDeviceIdleMode(), light = power.isDeviceLightIdleMode();
+        boolean low = lowMemory();
+        if (gate.systemReady(idle, light, restricted(), low))
+            return true;
+        end(low ? "系统内存紧张" : idle || light ? "系统进入休眠" : "系统限制后台运行");
+        return false;
+    }
+    private boolean notificationsAllowed() {
         NotificationManager nm = getSystemService(NotificationManager.class);
         NotificationChannel channel = nm.getNotificationChannel("transfer");
         return nm.areNotificationsEnabled() && channel != null
-            && channel.getImportance() != NotificationManager.IMPORTANCE_NONE
-            && !getSystemService(ActivityManager.class).isBackgroundRestricted() && !power.isPowerSaveMode()
-            && !power.isDeviceIdleMode();
+            && channel.getImportance() != NotificationManager.IMPORTANCE_NONE;
     }
     private Notification notification() {
         NotificationManager nm = getSystemService(NotificationManager.class);
@@ -130,9 +167,15 @@ public final class TransferService extends Service {
         power = getSystemService(PowerManager.class);
         Notification notice = notification();
         LinkProperties links = intent.getParcelableExtra("links", LinkProperties.class);
+        if (lowMemory()) {
+            message = "系统内存紧张，请稍后再试";
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         if (!Host.initialize(getApplicationContext()) || busy || wifi == null || links == null
             || !links.equals(cm.getLinkProperties(wifi))
-            || wifi.getNetworkHandle() != intent.getLongExtra("wifi", 0) || !allowed()) {
+            || wifi.getNetworkHandle() != intent.getLongExtra("wifi", 0) || !notificationsAllowed()
+            || restricted() || power.isDeviceIdleMode() || power.isDeviceLightIdleMode()) {
             message = "请重新确认当前网络和通知授权";
             stopSelf();
             return START_NOT_STICKY;
@@ -147,7 +190,8 @@ public final class TransferService extends Service {
         if (!cm.bindProcessToNetwork(wifi)
             || !gate.begin(wifi.getNetworkHandle(), wifi.equals(cm.getBoundNetworkForProcess()),
                 links.equals(cm.getLinkProperties(wifi)), links)
-            || !Device.prepare(this)) {
+            || !mark(true) || !Device.prepare(this)) {
+            mark(false);
             gate.finished();
             cm.bindProcessToNetwork(null);
             message = "无法启动，请核对绑定";
@@ -159,7 +203,11 @@ public final class TransferService extends Service {
         message = "正在连接网关";
         cm.registerDefaultNetworkCallback(watch, main);
         power.addThermalStatusListener(getMainExecutor(), heat);
-        registerReceiver(battery, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        IntentFilter changes = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+        changes.addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
+        changes.addAction(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED);
+        changes.addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
+        registerReceiver(battery, changes, RECEIVER_NOT_EXPORTED);
         registered = true;
         deadline = SystemClock.elapsedRealtime() + 900000;
         check.run();
@@ -193,9 +241,24 @@ public final class TransferService extends Service {
         end("会话结束");
         cm.bindProcessToNetwork(null);
         gate.finished();
+        mark(false);
         owner = null;
         busy = false;
         stopSelf();
+    }
+    @SuppressWarnings("deprecation")
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        // UI_HIDDEN is an ordinary HOME action, not an instruction to stop.
+        // RUNNING_CRITICAL can be injected by the test shell. Recent systems
+        // need not deliver it, so lowMemory() is checked independently.
+        if (level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_BACKGROUND)
+            end("系统内存紧张");
+    }
+    @Override
+    public void onTimeout(int id, int type) {
+        onTimeout(id);
     }
     @Override
     public void onTimeout(int id) {

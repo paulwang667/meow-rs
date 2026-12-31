@@ -38,6 +38,36 @@ fn heartbeat_delay(mobile_startup: bool, transient: bool, retries: &mut u8) -> D
     }
 }
 
+/// Android account requests and heartbeats share the same bounded, APK-supplied trust set.
+pub fn mobile_roots(pem: &str) -> Result<Vec<reqwest::Certificate>, &'static str> {
+    const BAD: &str = "invalid Android portal trust set";
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut remaining = pem.trim();
+    let mut roots = Vec::new();
+    while !remaining.is_empty() {
+        if roots.len() == 2 || !remaining.starts_with(BEGIN) {
+            return Err(BAD);
+        }
+        let end = remaining.find(END).ok_or(BAD)? + END.len();
+        let block = &remaining[..end];
+        if block[BEGIN.len()..end - END.len()].contains("-----") {
+            return Err(BAD);
+        }
+        let mut parsed =
+            reqwest::Certificate::from_pem_bundle(block.as_bytes()).map_err(|_| BAD)?;
+        if parsed.len() != 1 {
+            return Err(BAD);
+        }
+        roots.append(&mut parsed);
+        remaining = remaining[end..].trim_start();
+    }
+    if roots.is_empty() {
+        return Err(BAD);
+    }
+    Ok(roots)
+}
+
 /// Commands the desktop control panel may send to a running edge agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -414,17 +444,19 @@ impl EdgeControl {
         let mut client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5));
+        #[cfg(target_os = "android")]
+        {
+            let pem = file
+                .ca_cert_pem
+                .as_deref()
+                .ok_or("missing Android portal CA")?;
+            client = client.tls_certs_only(mobile_roots(pem)?).no_proxy();
+        }
+        #[cfg(not(target_os = "android"))]
         if let Some(pem) = &file.ca_cert_pem {
             let ca =
                 reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|_| "invalid portal CA")?;
-            #[cfg(target_os = "android")]
-            {
-                client = client.tls_certs_only([ca]).no_proxy();
-            }
-            #[cfg(not(target_os = "android"))]
-            {
-                client = client.add_root_certificate(ca);
-            }
+            client = client.add_root_certificate(ca);
         }
         let client = client.build().map_err(|_| "cannot build portal client")?;
         let url = reqwest::Url::parse(&format!(
@@ -774,6 +806,18 @@ mod tests {
         c.set_remote_pause(false);
         assert!(!c.is_paused());
         assert!(watch.has_changed().unwrap());
+    }
+
+    #[test]
+    fn mobile_trust_never_falls_back_to_default_roots() {
+        for pem in [
+            "",
+            "garbage",
+            "-----BEGIN PRIVATE KEY-----",
+            "-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----",
+        ] {
+            assert!(mobile_roots(pem).is_err());
+        }
     }
 
     #[test]
