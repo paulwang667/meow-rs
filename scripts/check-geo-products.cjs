@@ -9,6 +9,8 @@ const {chromium} = require('playwright-core')
 process.chdir(path.join(__dirname, '..'))
 const out = execFileSync('cargo', ['test','--locked','--offline','--no-run','-p','meow-controller',
   '--test','e2e_accounts','--message-format=json-render-diagnostics'], {encoding:'utf8',maxBuffer:32*1024*1024})
+const resident = execFileSync('cargo',['build','-p','meow-resident','--locked','--offline','--message-format=json-render-diagnostics'],
+  {encoding:'utf8'}).trim().split('\n').map(JSON.parse).find(x=>x.executable && x.target.name==='meow-resident').executable
 const server = out.trim().split('\n').map(JSON.parse).find(x=>x.executable && x.target.name==='e2e_accounts').executable
 process.umask(0o077)
 const root = fs.mkdtempSync(path.join(os.tmpdir(),'geo-products-'))
@@ -19,6 +21,28 @@ fs.writeFileSync(file('product-test'),'')
 const child = spawn(server,['--ignored','--exact','regional_clients_controller'],{env,stdio:'inherit'})
 const done = new Promise(resolve=>child.once('exit',resolve))
 let browser
+// Private TLS listener forwards only the standby endpoint to the loopback fixture.
+async function reportResident(origin, token, id){
+  execFileSync('openssl',['req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256',
+    '-nodes','-days','1','-subj','/CN=standby','-addext','subjectAltName=IP:127.0.0.1',
+    '-addext','extendedKeyUsage=serverAuth','-out',file('cert'),'-keyout',file('key')],{stdio:'ignore'})
+  const cert=fs.readFileSync(file('cert'),'utf8')
+  const tls=require('node:https').createServer({cert,key:fs.readFileSync(file('key'))},(req,res)=>{
+    if(req.method!=='POST' || req.url!=='/api/v1/account/resident-heartbeat') return res.writeHead(404).end()
+    const forward=require('node:http').request(origin+req.url,{method:'POST',headers:req.headers},r=>{
+      res.writeHead(r.statusCode,r.headers)
+      r.pipe(res)
+    })
+    req.pipe(forward)
+  })
+  await new Promise(resolve=>tls.listen(0,'127.0.0.1',resolve))
+  try {
+    fs.writeFileSync(file('edge.json'),JSON.stringify({version:1,edge_id:id,device_token:token,
+      agreement_version:'test',terms_version:'test',ca_cert_pem:cert,controller_url:'https://127.0.0.1:'+tls.address().port}))
+    const proc=spawn(resident,['once',file('edge.json')],{env,stdio:'inherit'})
+    assert.equal(await new Promise(resolve=>proc.once('exit',resolve)),0)
+  } finally {tls.close()}
+}
 async function run(){
   for(let n=0; n<100 && !fs.existsSync(file('fixture.json')); n++) await sleep(100)
   const {addr,pair,device_token} = JSON.parse(fs.readFileSync(file('fixture.json')))
@@ -100,6 +124,62 @@ async function run(){
   await save('edge-group')
   for(const t of [device_token,second]) assert.equal((await heartbeat(t,empty)).paused,false)
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+  const primary='ab'.repeat(32), standby='c'.repeat(64)
+  const view=async()=>{
+    const next=page.waitForResponse(r=>r.url()===origin+'/api/v1/account/edge-control' && r.request().method()==='GET')
+    await tap('#btn-refresh')
+    return (await next).json()
+  }
+  const current=await view()
+  assert.equal(current.edges.length,2)
+  await action('create-household')
+  await page.selectOption('[name=primary]',primary)
+  await page.selectOption('[name=standby]',standby)
+  await save('household')
+  await page.waitForSelector('#household:has-text("待核验")')
+  // Two independent synthetic observations for the same home. Never use a P1 policy.
+  const policy=JSON.parse(fs.readFileSync(file('policy.json')))
+  assert(!policy.geo_dispatch && !policy.geo_credit)
+  policy.devices=current.edges.map(({edge_id,accepted_ts_ms})=>({owner_id:'owner-e2e',edge_id,accepted_ts_ms}))
+  fs.writeFileSync(file('policy.json'),JSON.stringify(policy))
+  const at=Math.floor(Date.now()/1000)
+  const paths=policy.devices.map((binding,i)=>({...binding,kind:'residential',country:'JP',
+    egress_ip:'203.0.113.42',epoch:'test'+i,evidence_id:'proof'+i,verified_at:at,valid_until:at+120}))
+  const publish=entries=>fs.writeFileSync(file('display.json'),JSON.stringify({gateway_id:policy.gateway_id,at,paths:entries}))
+  for(const token of [device_token,second]) {
+    const {limits}=await heartbeat(token,empty)
+    await heartbeat(token,limits)
+  }
+  publish([...paths,{...paths[0],owner_id:'foreign',edge_id:'d'.repeat(64)}])
+  assert.equal((await view()).household.holder,null)
+  for (const change of [{kind:'datacenter'},{country:'SG'},{egress_ip:'203.0.113.111'},
+      {evidence_id:paths[0].evidence_id},{accepted_ts_ms:0},{valid_until:at-1}]){
+    publish([paths[0],{...paths[1],...change}])
+    assert.equal((await view()).household.holder,null,'invalid household evidence '+Object.keys(change)[0])
+  }
+  publish(paths)
+  const initial=(await view()).household
+  assert.equal(initial.holder,primary)
+  assert(!initial.dispatch && !initial.credit)
+  await page.waitForSelector('#household:has-text("影子主机")')
+  await action('pause-household')
+  await save('household')
+  for(const t of [device_token,second]) assert.equal((await heartbeat(t,empty,true)).paused,true)
+  assert.equal((await view()).household.holder,null)
+  await page.waitForSelector('#household:has-text("恢复家庭")')
+  await action('resume-household')
+  await save('household')
+  for(const t of [device_token,second]) assert.equal((await heartbeat(t,empty)).paused,false)
+  await page.waitForSelector('#household:has-text("解除主备")')
+  await action('remove-household')
+  await save('household')
+  await page.waitForSelector('#household:has-text("设置家庭主备")')
+  await reportResident(origin,second,standby)
+  const appliance=(await view()).edges.find(e=>e.edge_id===standby)
+  assert.equal(appliance.resident.online,true)
+  assert.equal(appliance.status.bytes_relayed,0)
+  await page.waitForSelector('#device-control:has-text("常驻监测")')
+  console.log('PASS household preview, third-party conflict, pause/resume, removal and real standby client')
   await tab('connect')
   await tap('[data-action=choose-region]')
   await page.selectOption('[name=country]','JP')

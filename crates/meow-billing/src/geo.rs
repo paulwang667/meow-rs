@@ -262,6 +262,41 @@ impl GeoPilot {
         })
     }
 
+    /// Only for household previews. Both authorizations must have distinct,
+    /// fresh residential observations, with no third device on this exit.
+    pub(crate) fn household_exit(
+        &self,
+        members: &[EdgeHold; 2],
+        state: &crate::api::BillingApiState,
+        now: u64,
+    ) -> Option<String> {
+        let p = self.policy()?;
+        let paths = self.paths(&p, now)?;
+        let mut previous: Option<&Proof> = None;
+        for binding in members {
+            let edge = state.ownership.get(&binding.edge_id)?;
+            if !edge.active || !binding.matches(&edge) || !p.devices.contains(binding) {
+                return None;
+            }
+            let mut candidates = paths.paths.iter().filter(|v| v.edge_id == edge.edge_id);
+            let v = candidates.next()?;
+            if candidates.next().is_some()
+                || v.kind != "residential"
+                || !v.valid_for(&edge, now)
+                || previous.is_some_and(|first| {
+                    first.egress_ip != v.egress_ip
+                        || first.country != v.country
+                        || first.evidence_id == v.evidence_id
+                })
+            {
+                return None;
+            }
+            previous = Some(v);
+        }
+        let ip = previous?.egress_ip;
+        (paths.paths.iter().filter(|v| v.egress_ip == ip).count() == 2).then(|| ip_digest(ip))
+    }
+
     pub(crate) fn view(
         &self,
         e: &EdgeOwnershipView,
@@ -319,23 +354,7 @@ impl GeoPilot {
 impl Paths {
     fn proof(&self, e: &EdgeOwnershipView, now: u64) -> Option<&Proof> {
         let v = self.paths.iter().find(|x| x.edge_id == e.edge_id)?;
-        if v.owner_id != e.owner_id
-            || v.accepted_ts_ms != e.accepted_ts_ms
-            || v.egress_ip != v.egress_ip.to_canonical()
-            || v.egress_ip.is_unspecified()
-            || v.egress_ip.is_multicast()
-            || v.epoch.is_empty()
-            || v.evidence_id.is_empty()
-            || v.verified_at > now
-            || now.checked_sub(v.verified_at)? >= 900
-            || v.valid_until <= now
-            || !include_str!("../../../deploy/controller/geo-shadow/countries.txt")
-                .split_whitespace()
-                .any(|cc| cc == v.country)
-            || !matches!(
-                v.kind.as_str(),
-                "datacenter" | "residential" | "business" | "unknown"
-            )
+        if !v.valid_for(e, now)
             || self
                 .paths
                 .iter()
@@ -346,6 +365,29 @@ impl Paths {
             return None;
         }
         Some(v)
+    }
+}
+
+impl Proof {
+    fn valid_for(&self, e: &EdgeOwnershipView, now: u64) -> bool {
+        let v = self;
+        !(v.owner_id != e.owner_id
+            || v.accepted_ts_ms != e.accepted_ts_ms
+            || v.egress_ip != v.egress_ip.to_canonical()
+            || v.egress_ip.is_unspecified()
+            || v.egress_ip.is_multicast()
+            || v.epoch.is_empty()
+            || v.evidence_id.is_empty()
+            || v.verified_at > now
+            || now.saturating_sub(v.verified_at) >= 900
+            || v.valid_until <= now
+            || !include_str!("../../../deploy/controller/geo-shadow/countries.txt")
+                .split_whitespace()
+                .any(|cc| cc == v.country)
+            || !matches!(
+                v.kind.as_str(),
+                "datacenter" | "residential" | "business" | "unknown"
+            ))
     }
 }
 
@@ -376,6 +418,7 @@ fn compliant(auth: &dyn BillingEdgeAuthenticity, v: &Proof) -> bool {
 
 fn provider_active(s: &AccountState, e: &EdgeOwnershipView, now: u64) -> bool {
     e.active
+        && !s.household_paused(e)
         && !s.group_paused(e)
         && !s.edge_holds.iter().any(|h| h.matches(e))
         && s.devices.iter().any(|d| {

@@ -4716,3 +4716,158 @@ async fn product_region_is_account_scoped_and_never_dials() {
         .1["region"]["preference"]
         .is_null());
 }
+
+#[tokio::test]
+async fn product_household_is_bound_to_two_authorizations_and_pause_is_independent() {
+    let f = fixture();
+    let first = join_fresh(&f, EDGE1, "family").await;
+    let other = join_fresh(&f, EDGE2, "family").await;
+    let stranger = join_fresh(&f, EDGE3, "stranger").await;
+    let dev = first["device_token"].as_str().unwrap();
+    let (access, _) = pair(&f, &mint_pair_code(&f, dev).await).await;
+    let (foreign, _) = pair(
+        &f,
+        &mint_pair_code(&f, stranger["device_token"].as_str().unwrap()).await,
+    )
+    .await;
+    let path = "/api/v1/account/edge-control";
+    let get = || call(&f.router, "GET", path, Some(&access), None, None);
+    let post = |body| {
+        call(
+            &f.router,
+            "POST",
+            "/api/v1/account/household",
+            Some(&access),
+            None,
+            Some(body),
+        )
+    };
+    let list = get().await.1;
+    let binding = |i: usize| {
+        let v = &list["edges"][i];
+        json!({"edge_id":v["edge_id"],"accepted_ts_ms":v["accepted_ts_ms"]})
+    };
+    let setup = json!({"action":"create","primary":binding(0),"standby":binding(1)});
+    let mut wrong = setup.clone();
+    wrong["standby"]["edge_id"] = json!(EDGE3);
+    assert!(!post(wrong).await.0.is_success());
+    assert!(
+        !post(json!({"action":"create","primary":binding(0),"standby":binding(0)}))
+            .await
+            .0
+            .is_success()
+    );
+    assert_eq!(post(setup.clone()).await.0, StatusCode::OK);
+    assert!(!post(setup).await.0.is_success());
+    let view = get().await.1;
+    let h = &view["household"];
+    assert_eq!(h["dispatch"], false);
+    assert_eq!(h["credit"], false);
+    assert!(h["holder"].is_null());
+    assert!(call(&f.router, "GET", path, Some(&foreign), None, None)
+        .await
+        .1["household"]
+        .is_null());
+    let pause = json!({"action":"pause","revision":h["revision"]});
+    assert!(!call(
+        &f.router,
+        "POST",
+        "/api/v1/account/household",
+        Some(&foreign),
+        None,
+        Some(pause.clone())
+    )
+    .await
+    .0
+    .is_success());
+    let mut single = binding(0);
+    single["paused"] = json!(true);
+    assert_eq!(
+        call(&f.router, "POST", path, Some(&access), None, Some(single))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(post(pause.clone()).await.0, StatusCode::OK);
+    assert!(!post(pause).await.0.is_success());
+    let held = get().await.1;
+    let rev = &held["household"]["revision"];
+    assert!(!post(json!({"action":"remove","revision":rev}))
+        .await
+        .0
+        .is_success());
+    for token in [dev, other["device_token"].as_str().unwrap()] {
+        let status = json!({"connected":true,"local_paused":false,"remote_paused":false,"active_streams":0,"bytes_relayed":0,"uptime_secs":1});
+        let reply = call(
+            &f.router,
+            "POST",
+            "/api/v1/account/edge-heartbeat",
+            Some(token),
+            None,
+            Some(status),
+        )
+        .await
+        .1;
+        assert_eq!(reply["paused"], true);
+    }
+    assert_eq!(
+        post(json!({"action":"resume","revision":rev})).await.0,
+        StatusCode::OK
+    );
+    let resumed = get().await.1;
+    for v in resumed["edges"].as_array().unwrap() {
+        assert_eq!(v["paused"], v["edge_id"] == binding(0)["edge_id"]);
+    }
+    assert_eq!(
+        post(json!({"action":"remove","revision":resumed["household"]["revision"]}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert!(get().await.1["household"].is_null());
+}
+
+#[tokio::test]
+async fn product_resident_health_never_impersonates_forwarding_heartbeat() {
+    let f = fixture();
+    let first = join_fresh(&f, EDGE1, "appliance").await;
+    let dev = first["device_token"].as_str().unwrap();
+    let (access, _) = pair(&f, &mint_pair_code(&f, dev).await).await;
+    let post = |token, body| {
+        call(
+            &f.router,
+            "POST",
+            "/api/v1/account/resident-heartbeat",
+            Some(token),
+            None,
+            Some(body),
+        )
+    };
+    let data = json!({"arch":"aarch64","health":"low_memory","version":1});
+    assert!(!post(&access, data.clone()).await.0.is_success());
+    let (status, response, _) = post(dev, data).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["edge_id"], EDGE1);
+    assert_eq!(response["dispatch"], false);
+    assert_eq!(response["credit"], false);
+    assert!(!post(
+        dev,
+        json!({"arch":"x86_64","health":"ok","version":1,"edge_id":EDGE2})
+    )
+    .await
+    .0
+    .is_success());
+    let list = call(
+        &f.router,
+        "GET",
+        "/api/v1/account/edge-control",
+        Some(&access),
+        None,
+        None,
+    )
+    .await
+    .1;
+    assert_eq!(list["edges"][0]["resident"]["health"], "low_memory");
+    assert_eq!(list["edges"][0]["online"], false);
+    assert!(list["edges"][0]["status"].is_null());
+}

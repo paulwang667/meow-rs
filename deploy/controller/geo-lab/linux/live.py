@@ -175,6 +175,8 @@ def drill(name, compose_cmd, keys, args):
                    key=(keys/"gateway.key").read_text(),admission=admission)
         edge = start("edge",files=["cp.crt","www.crt","pilot.token"],key=secrets.token_hex(32),admission=admission)
         eid, gid = edge.first["identity"], gw.first["identity"]
+        if args.household:
+            (root/"product-test").touch()
         fixture, env = controller(stack,root,args.controller,eid,gid)
         bridge = Bridge(stack,ids["edge"],fixture)
         probe = gw.call(eid)["probe"]
@@ -247,13 +249,14 @@ def drill(name, compose_cmd, keys, args):
                     pause_ms=held["updated_ts_ms"]-click["at"], resume_ms=ready["updated_ts_ms"]-resume["at"],
                     flat_ms=last["updated_ts_ms"]-held["updated_ts_ms"],bytes=[s["bytes_relayed"] for s in
                     [before,held,last,final]],active=[before["active_streams"],held["active_streams"]],
-                    dispatch=False,credit=False,real_regions=0)
+                    dispatch=False,credit=False,real_regions=0,household=args.household)
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cache",required=True,type=Path)
     p.add_argument("--kit",required=True,type=Path)
+    p.add_argument("--household",action="store_true",help="use household pause with a synthetic standby")
     args = p.parse_args()
     args.mode = "docker"
     args.controller = build("meow-controller","e2e_accounts",["--test","e2e_accounts"])

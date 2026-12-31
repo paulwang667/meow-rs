@@ -41,20 +41,49 @@ async function run() {
       await page.tap('#btn-refresh')
     }
     assert.match(await confirmed.innerText(), /12 MiB.*2048 KiB/)
+    const household = fs.existsSync('product-test')
+    const primary = JSON.parse(fs.readFileSync('identities.json'))[0]
+    let standbyToken
+    if (household) {
+      const standby = 'cd'.repeat(32)
+      await page.tap('[data-action=add-device]')
+      await page.fill('[name=edge_id]',standby)
+      await page.tap('[role=dialog] button[type=submit]')
+      const code = await page.locator('#personal-code').innerText()
+      const joined = await context.request.post(origin+'/api/v1/billing/join',{data:{
+        invite_code:code,endpoint_id:standby,owner_consent:'owned',accepts_tos:true,egress_ip:'203.0.113.12'}})
+      assert(joined.ok())
+      standbyToken = (await joined.json()).device_token
+      await page.tap('[role=dialog] button[type=submit]')
+      await page.tap('[data-action=create-household]')
+      await page.selectOption('[name=primary]',primary)
+      await page.selectOption('[name=standby]',standby)
+      await page.tap('[role=dialog] button[type=submit]')
+      await page.waitForSelector('[data-action=pause-household]')
+    }
     reply({paired:true})
     for await (const action of readline.createInterface({input:process.stdin})) {
       if (action === 'finish') break
       if (action === 'pause' || action === 'resume') {
-        const accepted = page.waitForResponse(r => r.url() === origin+'/api/v1/account/edge-control' &&
+        const endpoint = household ? 'household' : 'edge-control'
+        const accepted = page.waitForResponse(r => r.url() === origin+'/api/v1/account/'+endpoint &&
           r.request().method() === 'POST', {timeout:6000})
         const at = Date.now()
-        await page.tap(hold)
-        if (action === 'resume') await page.tap('[role=dialog] button[type=submit]')
+        await page.tap(household ? '[data-action='+action+'-household]' : hold)
+        if (household || action === 'resume') await page.tap('[role=dialog] button[type=submit]')
         const res = await accepted
         assert(res.ok())
         const data = res.request().postDataJSON()
-        assert.equal(data.paused, action === 'pause')
-        assert.equal(data.edge_id, JSON.parse(fs.readFileSync('identities.json'))[0])
+        if (household) {
+          assert.equal(data.action,action)
+          const beat = await context.request.post(origin+'/api/v1/account/edge-heartbeat',{
+            headers:{Authorization:'Bearer '+standbyToken},data:{connected:false,local_paused:false,
+              remote_paused:action==='resume',uptime_secs:10,active_streams:0,bytes_relayed:0}})
+          assert.equal((await beat.json()).paused, action === 'pause')
+        } else {
+          assert.equal(data.paused, action === 'pause')
+          assert.equal(data.edge_id, primary)
+        }
         reply({at, code:res.status()})
       } else {
         assert(['held','verified'].includes(action))

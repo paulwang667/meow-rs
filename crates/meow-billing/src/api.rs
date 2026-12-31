@@ -3016,7 +3016,9 @@ async fn get_ingest_authorized_edges(State(state): State<BillingIngestState>) ->
         .authorized()
         .into_iter()
         .filter(|edge| {
-            !accounts.group_paused(edge) && !accounts.edge_holds.iter().any(|h| h.matches(edge))
+            !accounts.household_paused(edge)
+                && !accounts.group_paused(edge)
+                && !accounts.edge_holds.iter().any(|h| h.matches(edge))
         })
         .filter(|record| state.authenticity.is_eligible(&record.edge_id))
         .collect();

@@ -1,0 +1,18 @@
+#!/bin/sh /etc/rc.common
+START=96
+STOP=10
+USE_PROCD=1
+
+start_service() {
+    local config=/etc/meow-resident/edge.json
+    [ -f /etc/meow-resident/enabled ] && [ -f "$config" ] || return 0
+    id meowresident >/dev/null 2>&1 || return 1
+    procd_open_instance
+    procd_set_param command /usr/bin/meow-resident run "$config"
+    procd_set_param user meowresident
+    procd_set_param group meowresident
+    procd_set_param limits nofile="64 64" core="0 0"
+    procd_set_param respawn 3600 15 3
+    procd_set_param file "$config"
+    procd_close_instance
+}

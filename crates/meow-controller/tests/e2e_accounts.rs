@@ -663,3 +663,64 @@ async fn regional_clients_controller() {
     .unwrap();
     assert_eq!(billing.ledger.counters().seq, before);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn household_pause_survives_restart_without_restoring_runtime_observations() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(root.path());
+    let (state, billing) = build_all(cfg.clone()).await;
+    let router = mount(&state, &billing);
+    let (first, session, _) = join_and_pair(&router).await;
+    let (second, _, _) = join_and_pair_for(&router, &"cc".repeat(32), GATEWAY).await;
+    let path = "/api/v1/account/edge-control";
+    let family = "/api/v1/account/household";
+    let list = call(&router, "GET", path, Some(&session), None, None)
+        .await
+        .1;
+    let member = |i: usize| {
+        let e = &list["edges"][i];
+        json!({"edge_id":e["edge_id"],"accepted_ts_ms":e["accepted_ts_ms"]})
+    };
+    let create = json!({"action":"create","primary":member(0),"standby":member(1)});
+    assert_eq!(
+        call(&router, "POST", family, Some(&session), None, Some(create))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let snapshot = call(&router, "GET", path, Some(&session), None, None)
+        .await
+        .1;
+    let pause = json!({"action":"pause","revision":snapshot["household"]["revision"]});
+    assert_eq!(
+        call(&router, "POST", family, Some(&session), None, Some(pause))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let before = billing.ledger.counters().seq;
+    drop((router, billing, state));
+    let (state, billing) = build_all(cfg).await;
+    let router = mount(&state, &billing);
+    let snapshot = call(&router, "GET", path, Some(&session), None, None)
+        .await
+        .1;
+    assert_eq!(snapshot["household"]["paused"], true);
+    assert!(snapshot["household"]["holder"].is_null());
+    assert_eq!(snapshot["edges"].as_array().unwrap().len(), 2);
+    for token in [first, second] {
+        let beat = json!({"connected":true,"local_paused":false,"remote_paused":false,"uptime_secs":0,"bytes_relayed":0,"active_streams":0});
+        let ack = call(
+            &router,
+            "POST",
+            "/api/v1/account/edge-heartbeat",
+            Some(&token),
+            None,
+            Some(beat),
+        )
+        .await
+        .1;
+        assert_eq!(ack["paused"], true);
+    }
+    assert_eq!(billing.ledger.counters().seq, before);
+}

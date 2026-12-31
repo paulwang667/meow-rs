@@ -421,6 +421,8 @@ pub struct AccountState {
     pub edge_holds: Vec<EdgeHold>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_profiles: Vec<EdgeProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub households: Vec<Household>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub region_preferences: std::collections::BTreeMap<String, RegionPreference>,
 }
@@ -442,9 +444,28 @@ pub struct EdgeProfile {
     pub limits: meow_common::contribution::ContributionLimits,
 }
 
-pub type DeviceControl = (DeviceScope, Option<EdgeHold>, Option<EdgeProfile>);
+/// One explicitly selected pair per owner for the first household pilot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Household {
+    pub id: String,
+    pub revision: String,
+    pub members: [EdgeHold; 2],
+    pub paused: bool,
+}
+
+pub type DeviceControl = (
+    DeviceScope,
+    Option<EdgeHold>,
+    Option<EdgeProfile>,
+    Option<EdgeHold>,
+);
 
 impl AccountState {
+    pub fn household_paused(&self, edge: &crate::api::EdgeOwnershipView) -> bool {
+        self.households
+            .iter()
+            .any(|h| h.paused && h.members.iter().any(|m| m.matches(edge)))
+    }
     pub fn group_paused(&self, edge: &crate::api::EdgeOwnershipView) -> bool {
         self.edge_profiles
             .iter()
@@ -614,7 +635,14 @@ impl AccountState {
             .edge_profiles
             .iter()
             .find(|p| p.binding.edge_id == id && p.binding.owner_id == scope.owner_id);
-        Some((scope, hold.cloned(), profile.cloned()))
+        let family = self
+            .households
+            .iter()
+            .filter(|h| h.paused)
+            .flat_map(|h| &h.members)
+            .find(|m| m.owner_id == scope.owner_id && m.edge_id == id)
+            .cloned();
+        Some((scope, hold.cloned(), profile.cloned(), family))
     }
 
     pub fn resolve_device(&self, token_hash: &str) -> Option<DeviceScope> {

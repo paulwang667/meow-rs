@@ -1855,6 +1855,8 @@ th.right {
     "invalid_edge_settings": "请检查名称、分组和贡献限制",
     "invalid_group": "请选择包含 1 至 256 台设备的分组",
     "group_paused": "请先恢复整组，再调整分组",
+    "household_changed": "家庭主备设置已变化，请刷新并重新选择两台不同设备",
+    "household_paused": "请先恢复家庭，再解除主备关系",
     "group_changed": "组成员已变化，请刷新后重试",
     "new_device_required": "请填写尚未入网的新设备公开标识",
     "invalid_region": "请选择有效的国家或地区",
@@ -2697,6 +2699,72 @@ th.right {
     return '<p class="hint">'+esc(rows.join(" · "))+'</p>';
   }
 
+  function residentSummary(item) {
+    var monitor = item && item.resident;
+    if (!monitor) return "";
+    var labels = {ok:"资源正常",hot:"温度过高",low_memory:"内存不足",busy:"系统繁忙",unknown:"资源待核验"};
+    var fresh = monitor.online && Date.now()-state.controlReadAt<35000;
+    return '<p class="edge-note">常驻监测 · '+esc(monitor.arch)+' · '+
+      esc(fresh ? labels[monitor.health] : "心跳过期")+' · 仅监测，不转发</p>';
+  }
+
+  function deviceLabel(e) {
+    return (e.profile && e.profile.name ? e.profile.name+" · " : "") + shortId(e.edge_id);
+  }
+
+  function householdCard() {
+    var controls = state.controls;
+    if (!controls || !Object.hasOwn(controls,"household")) return "";
+    var h = controls.household, edges = safeArray(controls.edges);
+    function label(id) {
+      var e = edgeControl(id,id===h.primary ? h.primary_ts : h.standby_ts);
+      return e ? deviceLabel(e) : "授权失效";
+    }
+    var html = '<section class="device-line" id="household"><div class="split"><b>家庭主备</b>'+badge("neutral","仅预演")+'</div>';
+    if (!h) return html+'<p class="hint">指定本人的两台设备，观察主备选择。不会接管连接或产生积分。</p>'+
+      (edges.length<2 ? '<p class="hint">添加第二台本人设备后可设置。</p>' :
+        '<button class="btn" data-action="create-household">设置家庭主备</button>')+'</section>';
+    var reason = {paused:"家庭已暂停",unverified:"同一住宅出口待核验",waiting:"等待可用设备",guard:"旧租约保护期",
+      stale:"数据已过期",conflict:"出口存在冲突",preview:"影子主机 · "+(h.holder ? label(h.holder) : "")};
+    var status = Date.now()-state.controlReadAt>=35000 && !h.paused ? "预演过期，请刷新" : reason[h.state];
+    return html+kv("首选主机",esc(label(h.primary)))+kv("备用设备",esc(label(h.standby)))+
+      '<p class="edge-note">'+esc(status||"待核验")+'</p>'+
+      '<p class="hint">主备选择仅供预览，调度与积分关闭。家庭暂停会实际暂停两台设备。</p>'+
+      '<div class="split"><button class="btn" data-action="'+(h.paused?"resume":"pause")+'-household">'+(h.paused?"恢复家庭":"暂停家庭")+'</button>'+
+      (h.can_return ? '<button class="btn" data-action="failback-household">预演切回主机</button>' : "")+
+      (h.paused ? "" : '<button class="btn" data-action="remove-household">解除主备</button>')+'</div></section>';
+  }
+
+  async function changeHousehold(btn) {
+    var session=state.session, controls=state.controls, h=controls.household;
+    var action=btn.dataset.action.split("-")[0], body={action:action};
+    if (action==="create") {
+      var edges=safeArray(controls.edges);
+      var options=[["","请选择"]].concat(edges.map(function(e){return [e.edge_id,deviceLabel(e)];}));
+      var selection=await formDialog({title:"设置家庭主备",body:"请选择同一家庭的两台设备。授权变更后需重新设置，不会自动合并同一出口的设备。",
+        fields:[{name:"primary",label:"首选主机",required:true,options:options},
+                {name:"standby",label:"备用设备",required:true,options:options}],okLabel:"保存主备"});
+      if (!selection) return;
+      if (selection.primary===selection.standby) return toast("请选择两台不同的设备","error");
+      ["primary","standby"].forEach(function(key){
+        var e=edges.find(function(v){return v.edge_id===selection[key];});
+        body[key]={edge_id:e.edge_id,accepted_ts_ms:e.accepted_ts_ms};
+      });
+    } else {
+      if (!h) return;
+      body.revision=h.revision;
+      if (action==="failback") body.epoch=h.epoch;
+      var title={failback:"预演切回主机",pause:"暂停家庭",resume:"恢复家庭",remove:"解除主备"}[action];
+      var note={failback:"首选主机已连续稳定 5 分钟。原租约保护期结束后重新检查两台设备，仅更新预演。",pause:"暂停两台设备的贡献并停止主备预演。离线设备将在下次心跳接收指令。",
+        resume:"只解除家庭暂停，保留单机、分组、本机及贡献限制。",
+        remove:"保留设备授权和分组，停止该家庭的主备预演。"}[action];
+      if (!await formDialog({title:title+"？",body:note,focusCancel:true,okLabel:title})) return;
+    }
+    if (session!==state.session) return;
+    await accountApi(accountPath("household"),{method:"POST",body:body});
+    if (session===state.session) await refreshAll();
+  }
+
   function renderDeviceGroups(devices) {
     var groups = new Map(), rest = [];
     var html = '<div class="split"><h3>设备与分组</h3><button class="btn primary" data-action="add-device">添加本人设备</button></div>';
@@ -2707,6 +2775,7 @@ th.right {
       if (!groups.has(group)) groups.set(group,{paused:item.profile.group_paused,edges:[]});
       groups.get(group).edges.push(e);
     });
+    html += householdCard();
     groups.forEach(function(g,name){
       html += '<div class="split device-group"><b>'+esc(name)+' · '+g.edges.length+' 台</b>'+
         '<button class="btn" data-action="hold-group" data-group="'+esc(name)+'" data-paused="'+g.paused+'">'+
@@ -2836,7 +2905,7 @@ th.right {
     if (edge.active && item) {
       if (item.pending) note = (item.paused ? "暂停" : "恢复") + "请求已保存，等待设备确认。";
       else if (data && data.local_paused) note = "需在本机继续贡献。远程操作不会解除本机暂停。";
-      if (data && !item.pending && !item.legacy_hold && !(item.profile && item.profile.group_paused) && (item.paused || !data.local_paused)) {
+      if (data && !item.pending && !item.legacy_hold && !item.household_paused && !(item.profile && item.profile.group_paused) && (item.paused || !data.local_paused)) {
         buttons = '<button class="btn" data-action="hold-edge" data-id="'+esc(edge.edge_id)+'" data-agreement="'+esc(edge.accepted_ts_ms)+'" data-paused="'+item.paused+'"'+
           (item.paused && (!fresh || state.termsBlocked) ? " disabled" : "")+'>'+(item.paused ? "恢复贡献" : "暂停贡献")+'</button>';
       }
@@ -2846,7 +2915,8 @@ th.right {
     if (detailed && edge.active) buttons += '<button class="btn danger" data-action="revoke-edge" data-id="'+esc(edge.edge_id)+'">撤销授权</button>';
     return '<article class="device-line"><div class="split">'+
       (alias ? '<b>'+esc(alias)+'</b><span class="mono">'+esc(shortId(edge.edge_id))+'</span>' : '<b class="mono">'+esc(shortId(edge.edge_id))+'</b>')+badge(tone,title)+'</div>'+
-      (detailed && item ? limitSummary(item,fresh) : "")+
+      (detailed && item ? residentSummary(item)+limitSummary(item,fresh) : "")+
+      (item && item.household_paused ? '<p class="hint">家庭暂停</p>' : "")+
       '<p class="hint">'+esc(detail)+'</p>'+(note?'<p class="edge-note">'+esc(note)+'</p>':"")+
       '<div class="split"><span class="hint">'+(data ? '本次转发 <strong>'+esc(fmtBytes(data.bytes_relayed))+'</strong>':"")+'</span>'+buttons+'</div>'+
       (geo ? (detailed ? geoBlock(item, geo, fresh) :
@@ -3603,6 +3673,7 @@ th.right {
 
   function handleAction(btn) {
     var action = btn.dataset.action;
+    if (["create-household","pause-household","resume-household","remove-household","failback-household"].includes(action)) return changeHousehold(btn);
     if (["edit-edge","hold-group","add-device","choose-region","clear-region"].includes(action)) return productAction(btn);
     if (action === "wallet-review") return reviewWallet(btn);
     if (action === "geo-consent") return changeGeoConsent(btn);

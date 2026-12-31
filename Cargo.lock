@@ -5023,6 +5023,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "meow-resident"
+version = "0.30.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "meow-rules"
 version = "0.30.0"
 dependencies = [

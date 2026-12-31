@@ -12,6 +12,7 @@ members = [
     "crates/meow-transport",
     "crates/meow-proxy",
     "crates/meow-iroh",
+    "crates/meow-resident",
     "crates/meow-tunnel",
     "crates/meow-listener",
     "crates/meow-api",

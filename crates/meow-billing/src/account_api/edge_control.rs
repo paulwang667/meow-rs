@@ -13,6 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
 
+mod household;
+mod resident;
+mod shadow;
+
+type Preview = Arc<Mutex<shadow::Book>>;
 const ONLINE_MS: u64 = 35_000;
 type Live = Arc<Mutex<HashMap<String, Report>>>;
 
@@ -48,6 +53,10 @@ pub(super) fn router() -> Router<BillingApiState> {
         .route("/api/v1/account/geo-consent", post(geo_consent))
         .route("/api/v1/account/edge-heartbeat", post(heartbeat))
         .route("/api/v1/account/edge-control", get(list).post(set_hold))
+        .route("/api/v1/account/household", post(household::change))
+        .route("/api/v1/account/resident-heartbeat", post(resident::beat))
+        .layer(Extension(resident::Residents::default()))
+        .layer(Extension(Preview::default()))
         .layer(Extension(Live::default()))
 }
 
@@ -58,7 +67,7 @@ async fn heartbeat(
     headers: HeaderMap,
     Json(status): Json<Heartbeat>,
 ) -> Result<Json<Value>, ApiError> {
-    let (device, hold, profile) = bearer_token(&headers)
+    let (device, hold, profile, family) = bearer_token(&headers)
         .filter(|t| t.starts_with(DEVICE_TOKEN_PREFIX))
         .and_then(|t| state.accounts.device_control(&hash_invite_code(t)))
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
@@ -74,8 +83,10 @@ async fn heartbeat(
         .get("x-meow-contribution")
         .and_then(|h| serde_json::from_slice::<LimitsReport>(h.as_bytes()).ok());
     let legacy = applied.is_none() && limits != Default::default();
-    let paused =
-        hold.is_some_and(|h| h.matches(&edge)) || profile.is_some_and(|p| p.group_paused) || legacy;
+    let paused = family.is_some_and(|h| h.matches(&edge))
+        || hold.is_some_and(|h| h.matches(&edge))
+        || profile.is_some_and(|p| p.group_paused)
+        || legacy;
     let binding = EdgeHold {
         owner_id: edge.owner_id.clone(),
         edge_id: edge.edge_id.clone(),
@@ -124,6 +135,8 @@ async fn heartbeat(
 }
 
 async fn list(
+    Extension(residents): Extension<resident::Residents>,
+    Extension(preview): Extension<Preview>,
     pilot: Option<Extension<crate::geo::GeoPilot>>,
     State(state): State<BillingApiState>,
     Extension(live): Extension<Live>,
@@ -134,7 +147,15 @@ async fn list(
     let holds = &accounts.edge_holds;
     let now = now_ms();
     let records = state.ownership.list();
+    let family = accounts
+        .households
+        .iter()
+        .find(|h| h.members[0].owner_id == scope.owner_id)
+        .cloned();
+    let mut beats = [None; 2];
     let edges: Vec<_> = {
+        let mut monitors = residents.lock();
+        monitors.retain(|_, (_, ts, _)| now.saturating_sub(*ts) < 86400000);
         let mut reports = live.lock();
         reports.retain(|_, r| now.saturating_sub(r.seen) < 86_400_000);
         records
@@ -147,11 +168,22 @@ async fn list(
             let profile=accounts.edge_profiles.iter().find(|p|p.binding.matches(&e));
             let applied=report.and_then(|r|r.limits.as_ref());
             let legacy=report.is_some() && applied.is_none() && profile.is_some_and(|p|p.limits!=Default::default());
-            let paused = manual || profile.is_some_and(|p|p.group_paused) || legacy;
+            let health=monitors.get(&e.edge_id).filter(|(b,_,_)|b.matches(&e));
+            let fresh_health=health.filter(|(_,ts,_)|now.saturating_sub(*ts)<=ONLINE_MS);
+            let family_hold=accounts.household_paused(&e);
+            let paused = family_hold || manual || profile.is_some_and(|p|p.group_paused) || legacy;
             let pending = report.map_or(paused, |r| {
                 r.status.remote_paused != paused || (paused && r.status.active_streams != 0)
             });
-            let item = json!({"edge_id":e.edge_id,"accepted_ts_ms":e.accepted_ts_ms,"online":online,
+            if let Some(i)=family.as_ref().and_then(|h|h.members.iter().position(|b|b.matches(&e))){
+                if !paused && !pending && online && health.is_none_or(|(_,_,data)|data.eligible() && fresh_health.is_some())
+                    && applied.is_some_and(|a|!a.blocked && a.applied==profile.map(|p|p.limits).unwrap_or_default()){
+                    beats[i]=report.filter(|r|r.status.connected && !r.status.local_paused).map(|r|r.seen);
+                }
+            }
+            let item = json!({"household_paused":family_hold,
+               "resident":health.map(|(_,ts,data)|json!({"health":data.health,"arch":data.arch,"seen_ts_ms":ts,"online":fresh_health.is_some()})),
+               "edge_id":e.edge_id,"accepted_ts_ms":e.accepted_ts_ms,"online":online,
                "paused":paused,"pending":pending,"seen_ts_ms":report.map(|r|r.seen),
                "manual_paused":manual, "legacy_hold":legacy,"limits_status":applied,
                "profile":profile.map(|p|json!({"name":p.name,"group":p.group,"limits":p.limits,"group_paused":p.group_paused})),
@@ -159,6 +191,28 @@ async fn list(
             (e,paused,item)
         })
         .collect()
+    };
+    let household = if let Some(h) = family {
+        let exit = if let Some(Extension(ref p)) = pilot {
+            let p = p.clone();
+            let api = state.clone();
+            let members = h.members.clone();
+            tokio::task::spawn_blocking(move || p.household_exit(&members, &api, now / 1000))
+                .await
+                .unwrap_or_default()
+        } else {
+            None
+        };
+        let mut book = preview.lock();
+        let (reason, index, epoch) = book.observe(&h.id, exit.as_deref(), beats, now, h.paused);
+        let can_return = book.can_return(&h.id, epoch, now);
+        Some(
+            json!({"id":h.id,"revision":h.revision,"can_return":can_return,"primary":h.members[0].edge_id,"standby":h.members[1].edge_id,
+            "primary_ts":h.members[0].accepted_ts_ms,"standby_ts":h.members[1].accepted_ts_ms,
+           "paused":h.paused,"holder":index.map(|i|&h.members[i].edge_id),"state":reason,"epoch":epoch,"dispatch":false,"credit":false}),
+        )
+    } else {
+        None
     };
     let edges = if let Some(Extension(pilot)) = pilot {
         tokio::task::spawn_blocking(move || {
@@ -177,7 +231,7 @@ async fn list(
     } else {
         edges.into_iter().map(|(_, _, item)| item).collect()
     };
-    Ok(Json(json!({"edges":edges})))
+    Ok(Json(json!({"edges":edges,"household":household})))
 }
 
 #[derive(Deserialize)]

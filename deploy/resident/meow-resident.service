@@ -1,0 +1,29 @@
+[Unit]
+Description=MewEdge standby resource monitor
+After=network-online.target
+ConditionPathExists=/etc/meow-resident/enabled
+ConditionPathExists=/etc/meow-resident/edge.json
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+User=meowresident
+Group=meowresident
+ExecStart=/usr/bin/meow-resident run /etc/meow-resident/edge.json
+Restart=on-failure
+RestartSec=15
+LimitNOFILE=64
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=-/srv -/media -/mnt
+MemoryMax=128M
+CPUQuota=10%
+
+[Install]
+WantedBy=multi-user.target
