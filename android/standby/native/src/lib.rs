@@ -374,6 +374,24 @@ pub extern "system" fn Java_org_mewedge_standby_Host_prepare(
     work().is_some().into()
 }
 #[no_mangle]
+pub extern "system" fn Java_org_mewedge_standby_Host_status(
+    _: JNIEnv,
+    _: JClass,
+) -> jni::sys::jint {
+    ACTIVE
+        .lock()
+        .ok()
+        .and_then(|slot| {
+            let state = &slot.as_ref()?.state;
+            if state.is_stopped() || !state.is_connected() {
+                None
+            } else {
+                Some(if state.is_paused() { 1 } else { 2 })
+            }
+        })
+        .unwrap_or(0)
+}
+#[no_mangle]
 pub extern "system" fn Java_org_mewedge_standby_Host_stop(_: JNIEnv, _: JClass) {
     if let Ok(slot) = ACTIVE.lock() {
         if let Some(s) = slot.as_ref() {

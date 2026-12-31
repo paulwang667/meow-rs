@@ -6,6 +6,7 @@ import android.security.keystore.KeyProperties;
 import android.util.AtomicFile;
 import android.util.Base64;
 import java.io.*;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.*;
@@ -111,6 +112,16 @@ final class Vault {
         if (!Arrays.equals(sealed, Arrays.copyOfRange(atomic.readFully(), 13, 13 + sealed.length)))
             throw new IOException("persist failed");
     }
+    // The Android 15 runtime lacks Files.readString. Reject malformed UTF-8
+    // before migrating or deleting any legacy credentials.
+    private static String legacyText(File file) throws IOException {
+        byte[] bytes = Files.readAllBytes(file.toPath());
+        try {
+            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+        } finally {
+            Arrays.fill(bytes, (byte) 0);
+        }
+    }
     private void removeLegacy() throws IOException {
         for (String name : new String[] {"edge.json", "admission", "edge.key"})
             Files.deleteIfExists(new File(dir, name).toPath());
@@ -133,7 +144,7 @@ final class Vault {
                                       .put("seed", Base64.encodeToString(raw, Base64.NO_WRAP))
                                       .put("state", "new");
                 if (cfg.exists()) {
-                    JSONObject legacy = new JSONObject(Files.readString(cfg.toPath()));
+                    JSONObject legacy = new JSONObject(legacyText(cfg));
                     if (!legacy.getString("edge_id").equals(Host.identity(raw))
                         || !legacy.getString("device_token").startsWith("and-"))
                         throw new IOException("wrong legacy binding");
@@ -142,7 +153,7 @@ final class Vault {
                         data.put(name, legacy.getString(name));
                     data.put("origin", legacy.getString("controller_url")).put("state", "bound");
                     if (grant.exists())
-                        data.put("admission", Files.readString(grant.toPath()));
+                        data.put("admission", legacyText(grant));
                 }
                 createKey();
                 save(data);

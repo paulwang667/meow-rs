@@ -67,10 +67,14 @@ async fn standby_gateway() {
                 let (mut local,_)=incoming.unwrap();
                 let gateway=Arc::clone(&gw);
                 tokio::spawn(async move {
-                    if let Ok(mut stream)=gateway.dial(&peer,wire::Target::Ipv4(target),port,rand::random()).await {
+                    if android && !gateway.has_edge(&peer) {
+                        let _=local.write_all(b"OFF").await;
+                    } else if let Ok(mut stream)=gateway.dial(&peer,wire::Target::Ipv4(target),port,rand::random()).await {
                         if local.write_all(b"OK\n").await.is_ok(){
                             let _=tokio::io::copy_bidirectional(&mut local,&mut stream).await;
                         }
+                    } else if android {
+                        let _=local.write_all(b"ERR").await;
                     }
                 });
             }

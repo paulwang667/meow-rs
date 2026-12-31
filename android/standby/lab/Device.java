@@ -90,8 +90,11 @@ final class Device {
                 if (action.equals("unregister"))
                     return "注销未确认，请在门户核实";
                 int status = data.getInt("error");
-                if ((action.equals("recover") && status == 401)
-                    || (action.equals("bind") && status >= 400 && status <= 409)) {
+                // An authorization error on a retry cannot tell us whether the original
+                // bind committed. Keep its credential until the owner resolves it.
+                if (action.equals("recover") && (status == 401 || status == 403))
+                    return "恢复未获授权，已保留本机凭据。请核对门户后重试";
+                if (action.equals("bind") && status >= 400 && status <= 409) {
                     vault.save(new JSONObject().put("seed", j.getString("seed")).put("state", "new"));
                     return "未确认有效绑定，请在门户核实后重新绑定";
                 }

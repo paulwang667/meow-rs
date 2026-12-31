@@ -20,6 +20,20 @@ public class SessionTest {
         assert s.begin(8, true, true, "link-A");
         assert !s.check(8, true, "link-B");
         assert !s.check(8, true, "link-A");
+        s.finished();
+        assert s.begin(7, true, true, "A");
+        assert s.track(100, false);
+        assert s.track(25099, false);
+        assert !s.track(25100, false);
+        assert !s.track(25101, true);
+        s.finished();
+        assert s.begin(7, true, true, "A");
+        assert s.track(30000, false);
+        assert s.track(31000, true);
+        assert s.track(80000, false);
+        assert s.track(90000, true);
+        assert s.track(120000, false);
+        assert !s.track(145000, true);
         System.out.println("PASS bound device, explicit start, network change and stop latch");
     }
 }

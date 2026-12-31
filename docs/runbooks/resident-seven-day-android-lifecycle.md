@@ -2,6 +2,8 @@
 
 2026-12-31 · P3 基线 `664414fa` · [实施计划](../specs/edge-device-expansion-plan.md) · [前置环境与构建步骤](resident-recovery-android-binding.md)
 
+后续进展见 [M5 恢复超时对照与升级验证](android-reconnect-upgrade.md)，下文保留本轮原始观察。
+
 ## M4 运行记录
 
 当前状态为观察中。Mac 上的单次用户会话任务于 2026-12-31 05:23:24 UTC 启动。两次异常中止演练后，约 05:24:25 UTC 开始 604800 秒连续采样。预计 2027-01-07 05:24 UTC 左右进入收尾。没有设置自动重启，不把多个运行窗口拼接成七日。

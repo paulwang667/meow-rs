@@ -27,6 +27,17 @@ pub const EDGE_COMMAND_FILE: &str = "edge-command.json";
 /// Poll interval for the dedicated OS control thread.
 pub const CONTROL_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+// Allow two short retries while a newly confirmed Android network settles.
+// Never accelerate policy denials or change the steady-state poll interval.
+fn heartbeat_delay(mobile_startup: bool, transient: bool, retries: &mut u8) -> Duration {
+    if mobile_startup && transient && *retries < 2 {
+        *retries += 1;
+        Duration::from_secs(u64::from(*retries))
+    } else {
+        Duration::from_secs(10)
+    }
+}
+
 /// Commands the desktop control panel may send to a running edge agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -429,6 +440,7 @@ impl EdgeControl {
         }
         let started = tokio::time::Instant::now();
         let mut last_ok = None;
+        let mut startup_retries = 0;
         // A fresh process must learn any outstanding hold before forwarding.
         self.set_remote_pause(true);
         loop {
@@ -437,7 +449,7 @@ impl EdgeControl {
                 "local_paused":flags.local || flags.resource, "remote_paused":flags.remote,
                 "uptime_secs":started.elapsed().as_secs(),
                 "active_streams":self.admission.read().active(),
-                "connected":self.connected.load(Ordering::Acquire),
+                "connected":self.is_connected(),
                 "bytes_relayed":self.bytes_relayed.load(Ordering::Relaxed),
             });
             let report = self.budget.lock().report(now_ms() / 1000);
@@ -448,8 +460,19 @@ impl EdgeControl {
                 .json(&body)
                 .send()
                 .await;
+            let mut transient = false;
             let desired = match response {
-                Ok(r) if r.status().is_success() => r.json::<Desired>().await.ok(),
+                Ok(r) if r.status().is_success() => r
+                    .json::<Desired>()
+                    .await
+                    .inspect_err(|e| {
+                        transient = e.is_timeout();
+                    })
+                    .ok(),
+                Err(e) => {
+                    transient = e.is_timeout() || e.is_connect();
+                    None
+                }
                 Ok(r) if matches!(r.status().as_u16(), 401 | 403) => {
                     self.set_remote_pause(true);
                     None
@@ -488,12 +511,22 @@ impl EdgeControl {
                     self.set_remote_pause(true);
                 }
             }
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::time::sleep(heartbeat_delay(
+                cfg!(target_os = "android") && last_ok.is_none(),
+                transient,
+                &mut startup_retries,
+            ))
+            .await;
         }
     }
 
     pub fn add_bytes(&self, n: u64) {
         self.bytes_relayed.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Transport status only. Admission still depends on the current pause sources.
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
     }
 
     pub fn set_connected(&self, connected: bool) {
@@ -524,7 +557,7 @@ impl EdgeControl {
             running,
             paused: self.is_paused() && admission.active() == 0,
             remote_paused: self.pause_sources.lock().remote,
-            connected: self.connected.load(Ordering::Acquire),
+            connected: self.is_connected(),
             egress_ip: self.egress_ip.lock().clone(),
             geo: self
                 .geo
@@ -741,6 +774,23 @@ mod tests {
         c.set_remote_pause(false);
         assert!(!c.is_paused());
         assert!(watch.has_changed().unwrap());
+    }
+
+    #[test]
+    fn bounded_mobile_startup_retries_only_before_first_heartbeat() {
+        let mut retries = 0;
+        for (booting, transient, expected) in [
+            (false, true, 10),
+            (true, false, 10),
+            (true, true, 1),
+            (true, true, 2),
+            (true, true, 10),
+        ] {
+            assert_eq!(
+                heartbeat_delay(booting, transient, &mut retries),
+                Duration::from_secs(expected)
+            );
+        }
     }
 
     #[test]

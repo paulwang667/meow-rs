@@ -16,7 +16,7 @@ public final class TransferService extends Service {
     private PowerManager power;
     private Network wifi;
     private long deadline;
-    private boolean registered, stopped;
+    private boolean registered, stopped, established;
     private final BroadcastReceiver battery = new BroadcastReceiver() {
         @Override
         public void onReceive(Context c, Intent i) {
@@ -38,6 +38,11 @@ public final class TransferService extends Service {
         public void onLinkPropertiesChanged(Network n, LinkProperties links) {
             if (!gate.check(n.getNetworkHandle(), wifi.equals(n), links))
                 end("Wi-Fi 链路变化");
+        }
+        @Override
+        public void onBlockedStatusChanged(Network n, boolean blocked) {
+            if (n.equals(wifi) && blocked)
+                end("系统限制网络访问");
         }
         @Override
         public void onLosing(Network n, int ms) {
@@ -70,10 +75,21 @@ public final class TransferService extends Service {
             }
             Network now = Host.ready(TransferService.this);
             if (!gate.check(now == null ? 0 : now.getNetworkHandle(),
-                    wifi.equals(cm.getBoundNetworkForProcess()), cm.getLinkProperties(wifi)))
+                    wifi.equals(cm.getBoundNetworkForProcess()), cm.getLinkProperties(wifi))) {
                 end("待机条件变化");
-            else
-                main.postDelayed(this, 500);
+                return;
+            }
+            int status = Host.status();
+            established |= status == Host.RUNNING;
+            // An explicit hold on an established transport is not a connection loss.
+            if (!gate.track(SystemClock.elapsedRealtime(), established && status != Host.CONNECTING)) {
+                end(status == Host.HELD ? "授权等待超时，请核对门户暂停状态" : "网关连接超时，请检查网络");
+                return;
+            }
+            message = status == Host.RUNNING ? "转发服务运行中"
+                : status == Host.HELD        ? (established ? "已暂停转发" : "等待转发授权")
+                                             : "正在连接网关";
+            main.postDelayed(this, 500);
         }
     };
     private boolean allowed() {
@@ -140,7 +156,7 @@ public final class TransferService extends Service {
         }
         busy = true;
         owner = this;
-        message = "转发服务运行中";
+        message = "正在连接网关";
         cm.registerDefaultNetworkCallback(watch, main);
         power.addThermalStatusListener(getMainExecutor(), heat);
         registerReceiver(battery, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));

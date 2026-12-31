@@ -93,9 +93,13 @@ public final class LabActivity extends Activity {
                                : "确认绑定本机");
         action.setEnabled(
             running || (!busy && n != null && (pending || (approved != null && consent.isChecked()))));
-        forget.setVisibility(
-            !busy && (bound || locked || Device.state.equals("revoking")) ? View.VISIBLE : View.GONE);
-        forget.setText(locked ? "清除不可用的本地数据" : bound ? "注销本机" : "重试注销");
+        forget.setVisibility(!busy && (bound || locked || pending || Device.state.equals("revoking"))
+                ? View.VISIBLE
+                : View.GONE);
+        forget.setText(locked ? "清除不可用的本地数据"
+                : pending     ? "放弃恢复绑定"
+                : bound       ? "注销本机"
+                              : "重试注销");
     }
     private void change(Network n, String command, String code) {
         if (TransferService.busy)
@@ -140,16 +144,20 @@ public final class LabActivity extends Activity {
     private void withdraw() {
         if (TransferService.busy)
             return;
-        boolean locked = Device.state.equals("locked");
+        String state = Device.state;
+        boolean pending = state.equals("pending");
+        boolean localOnly = pending || state.equals("locked");
         new AlertDialog.Builder(this)
-            .setMessage(locked ? "无法使用本机密钥。清除后请务必在门户撤销旧设备。"
-                               : "确认停止本机贡献并撤销服务端授权？注销后再次绑定需新绑定码。")
+            .setMessage(pending
+                    ? "请先在门户确认未绑定或已撤销。清除本地凭据后无法恢复旧绑定，也不会撤销服务端授权。"
+                    : localOnly ? "无法使用本机密钥。清除后请务必在门户撤销旧设备。"
+                                : "确认停止本机贡献并撤销服务端授权？注销后再次绑定需新绑定码。")
             .setNegativeButton("取消", null)
-            .setPositiveButton(locked ? "仅清除本地" : "确认注销",
+            .setPositiveButton(localOnly ? "仅清除本地" : "确认注销",
                 (d, w) -> {
-                    if (TransferService.busy)
+                    if (TransferService.busy || !state.equals(Device.state))
                         return;
-                    if (!locked) {
+                    if (!localOnly) {
                         change(Host.ready(this), "unregister", "");
                         return;
                     }

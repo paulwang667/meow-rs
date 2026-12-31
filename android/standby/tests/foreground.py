@@ -45,7 +45,9 @@ def tap(text):
     n = find(text)
     assert n["enabled"] == "true", text
     a, b, c, d = map(int, re.findall(r"\d+", n["bounds"]))
+    at = time.monotonic()
     shell("input", "tap", str((a + c) // 2), str((b + d) // 2))
+    return at
 
 
 def launch():
@@ -85,6 +87,9 @@ class Bridge(http.server.BaseHTTPRequestHandler):
         if manage:
             assert action in ("recover", "unregister")
             assert self.server.token and self.headers["Authorization"] == "Bearer " + self.server.token
+            if action == "recover" and self.server.reject_once:
+                self.server.reject_once = False
+                return self.send_error(401)
             headers["Authorization"] = self.headers["Authorization"]
         elif join:
             if json.loads(data)["endpoint_id"] != Path("peer").read_text():
@@ -93,6 +98,15 @@ class Bridge(http.server.BaseHTTPRequestHandler):
             self.path == "/api/v1/account/edge-heartbeat"
             and self.headers.get("Authorization") == "Bearer " + self.server.token
         ):
+            if self.server.stalls:
+                self.server.stalls -= 1
+                print("Inject heartbeat timeout", 2 - self.server.stalls)
+                time.sleep(6)
+                self.close_connection = True
+                return
+            if self.server.unavailable:
+                self.server.denied += 1
+                return self.send_error(503)
             headers.update(Authorization=self.headers["Authorization"])
             headers["x-meow-contribution"] = self.headers["x-meow-contribution"]
         else:
@@ -131,6 +145,7 @@ class Bridge(http.server.BaseHTTPRequestHandler):
                 else:
                     assert r["gateway_id"] == Path("gateway").read_text()
             else:
+                self.server.beat_times.append(time.monotonic())
                 self.server.beats.append(json.loads(data))
         else:
             print("controller", res.status, self.path, flush=True)
@@ -188,6 +203,38 @@ def verify_disconnect(client, response, at):
     print("Gateway observed EOF/reset after %.2fs" % (time.monotonic() - at), flush=True)
 
 
+def upgrade(config):
+    previous, expected = (1, 2) if config.binding_only else (3, 4)
+
+    def version():
+        return int(re.search(r"versionCode=(\d+)", shell("dumpsys", "package", APP)).group(1))
+
+    assert version() == previous
+    for apk in (config.reject_update, config.upgrade_to):
+        if not apk:
+            continue
+        info = sp.check_output(["aapt2", "dump", "badging", apk], text=True)
+        assert info.startswith(f"package: name='{APP}' versionCode='{expected}'")
+        result = sp.run(
+            [*adb, "install", "--no-incremental", "-r", apk],
+            check=False,
+            timeout=30,
+            text=True,
+            capture_output=True,
+        )
+        if apk == config.reject_update:
+            assert (
+                result.returncode
+                and "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in result.stdout + result.stderr
+            )
+            assert version() == previous
+            print("PASS other signer rejected, prior version retained")
+        else:
+            result.check_returncode()
+            assert version() == expected
+            print("PASS in-place package update", previous, "->", expected)
+
+
 def exercise(stack, config):
     launch()
     key = next(n.get("text") for n in screen() if re.fullmatch("[a-f0-9]{64}", n.get("text", "")))
@@ -236,8 +283,12 @@ def exercise(stack, config):
     server.binding_only = config.binding_only
     server.actions = []
     server.drop = config.drop_replies
+    server.reject_once = config.reject_recovery_once
+    server.stalls = server.denied = 0
+    server.unavailable = False
     server.token = ""
     server.beats = []
+    server.beat_times = []
     portal = run("node", HERE / "invite.cjs")
     code = wait(lambda: Path("invite").read_text())
     assert re.fullmatch("inv-[0-9a-fA-F]{36}", code)
@@ -250,10 +301,21 @@ def exercise(stack, config):
     tap("确认绑定本机")
     if config.drop_replies:
         find("绑定待确认")
-        shell("am", "force-stop", APP)
+        if config.upgrade_to and config.binding_only:
+            upgrade(config)
+        else:
+            shell("am", "force-stop", APP)
         launch()
         find("绑定待确认")
         tap("恢复绑定")
+        if config.reject_recovery_once:
+            find("恢复未获授权")
+            assert not server.reject_once and server.actions == ["bind"]
+            shell("am", "force-stop", APP)
+            launch()
+            find("绑定待确认")
+            tap("恢复绑定")
+            print("PASS transient recovery denial retained the pending identity")
         find("设备已绑定")
         assert server.actions == ["bind", "recover"]
         print("PASS lost binding reply, restart, same device recovered with no second invite redemption")
@@ -336,9 +398,112 @@ def exercise(stack, config):
     def active():
         return "isForeground=true" in shell("dumpsys", "activity", "services", APP)
 
+    def fresh_stream(cause, *, stalls=0, watch_only=False):
+        tap("我拥有")
+        before = len(server.beats)
+        server.stalls = stalls
+        start = tap("开始隔离转发")
+        end = start + 25
+        failures = {}
+        while time.monotonic() < end:
+            trace = []
+            try:
+                pair = download(ADDR, True, trace=trace, deadline=end)
+            except (ConnectionError, TimeoutError) as exc:
+                reason = trace[-1] + "/" + type(exc).__name__
+                failures[reason] = failures.get(reason, 0) + 1
+                time.sleep(min(0.25, max(0, end - time.monotonic())))
+                continue
+            elapsed = time.monotonic() - start
+            assert not watch_only, "data during control outage"
+            assert not server.stalls and len(server.beats) > before
+            assert elapsed <= 25
+            print(
+                "PASS tap to verified TLS block",
+                cause,
+                round(elapsed, 3),
+                "s",
+                "first beat",
+                round(server.beat_times[before] - start, 3),
+                failures,
+            )
+            return pair
+        beats = [(b["connected"], b["remote_paused"]) for b in server.beats[before:]]
+        print("25s deadline", cause, failures, "foreground", active(), "connected/hold", beats)
+        if watch_only:
+            assert (
+                not server.stalls
+                and not beats
+                and failures.get("open-failed/ConnectionRefusedError", 0) > 0
+            )
+            return start
+        raise TimeoutError("no verified TLS block within 25s of tap")
+
+    def meter_and_restore(client, response):
+        policy = ("cmd", "netpolicy")
+
+        def set_metered(value):
+            # Android 15 netpolicy can exit -1 even on a successful update.
+            # Require an exact read-back on the dedicated emulator for both transitions.
+            proc = sp.run(
+                [*adb, "shell", *policy, "set", "metered-network", "AndroidWifi", value],
+                check=False,
+                timeout=10,
+            )
+            if proc.returncode not in (0, 255):
+                proc.check_returncode()
+            expected = "none" if value == "undefined" else value
+            wait(
+                lambda: (
+                    set(shell(*policy, "list", "wifi-networks").splitlines())
+                    == {"AndroidWifi;" + expected}
+                ),
+                5,
+            )
+
+        initial = shell(*policy, "list", "wifi-networks").splitlines()
+        assert initial and set(initial) == {"AndroidWifi;none"}
+        try:
+            at = time.monotonic()
+            set_metered("true")
+            wait(lambda: not active(), 5)
+            verify_disconnect(client, response, at)
+            find("请检查电源")
+            assert "enabled" in shell("cmd", "wifi", "status").splitlines()[0].lower()
+        finally:
+            set_metered("undefined")
+        find("Wi-Fi 已验证")
+        assert not active() and find("开始隔离转发")["enabled"] == "false"
+        print("PASS Wi-Fi metered transition closes active stream, no automatic restart")
+
     assert active()
+    if config.upgrade_to:
+        client, response = wait(lambda: download(ADDR, True))
+        if config.startup_faults:
+            launch()
+            meter_and_restore(client, response)
+            started = fresh_stream("old release", stalls=2, watch_only=True)
+            client, response = wait(lambda: download(ADDR, True), 12)
+            assert not server.stalls
+            print("PASS baseline missed 25s, recovered after", round(time.monotonic() - started, 2))
+        at = time.monotonic()
+        upgrade(config)
+        verify_disconnect(client, response, at)
+        assert not active()
+        launch()
+        find("设备已绑定")
+        assert any(n.get("text") == key for n in screen())
+        assert find("开始隔离转发")["enabled"] == "false" and not active()
+        assert server.actions == ["bind"]
+        print("PASS active upgrade stopped stream, kept binding and cleared consent")
+        tap("我拥有")
+        tap("开始隔离转发")
+        find("转发服务运行中")
+        shell("input", "keyevent", "KEYCODE_HOME")
+        assert active()
     if config.background_seconds:
         start = time.monotonic()
+        prior_beats = len(server.beats)
         count = 0
         shell("input", "keyevent", "KEYCODE_SLEEP")
         try:
@@ -352,9 +517,9 @@ def exercise(stack, config):
                 count += 1
                 time.sleep(5)
             assert "mWakefulness=Asleep" in shell("dumpsys", "power")
-            assert len(server.beats) >= 2
+            assert len(server.beats) - prior_beats >= 2
             print(
-                f"PASS HOME and sleep {time.monotonic() - start:.1f}s, {count} verified downloads, {len(server.beats)} beats"
+                f"PASS HOME and sleep {time.monotonic() - start:.1f}s, {count} verified downloads, {len(server.beats) - prior_beats} beats"
             )
         finally:
             shell("input", "keyevent", "KEYCODE_WAKEUP")
@@ -396,75 +561,34 @@ def exercise(stack, config):
     verify_disconnect(client, response, at)
     print("PASS manual restart, verified file and stop. dispatch=false credit=false")
     if config.metered:
-        policy = ("cmd", "netpolicy")
-
-        def set_metered(value):
-            # Android 15 netpolicy can exit -1 even on a successful update.
-            # Require an exact read-back on the dedicated emulator for both transitions.
-            proc = sp.run(
-                [*adb, "shell", *policy, "set", "metered-network", "AndroidWifi", value],
-                check=False,
-                timeout=10,
-            )
-            if proc.returncode not in (0, 255):
-                proc.check_returncode()
-            expected = "none" if value == "undefined" else value
-            wait(
-                lambda: (
-                    set(shell(*policy, "list", "wifi-networks").splitlines())
-                    == {"AndroidWifi;" + expected}
-                ),
-                5,
-            )
-
-        initial = shell(*policy, "list", "wifi-networks").splitlines()
-        assert initial and set(initial) == {"AndroidWifi;none"}
-        tap("我拥有")
-        tap("开始隔离转发")
-        client, response = wait(lambda: download(ADDR, True))
-        try:
-            at = time.monotonic()
-            set_metered("true")
+        for cycle in range(config.metered_rounds):
+            meter_and_restore(*fresh_stream("metered-" + str(cycle)))
+        if config.startup_faults:
+            client, response = fresh_stream("post-metered recovery", stalls=2)
+            at = tap("立即停止")
             wait(lambda: not active(), 5)
             verify_disconnect(client, response, at)
-            find("请检查电源")
-            assert "enabled" in shell("cmd", "wifi", "status").splitlines()[0].lower()
-        finally:
-            set_metered("undefined")
-        find("Wi-Fi 已验证")
-        assert not active() and find("开始隔离转发")["enabled"] == "false"
-        print("PASS Wi-Fi metered transition closes active stream, no automatic restart")
-
-    if config.system_stop:
-        for cause in ("unplug", "stop-app"):
-            tap("我拥有")
-            tap("开始隔离转发")
-            find("转发服务运行中")
-            before = len(server.beats)
-            started = time.monotonic()
+            server.unavailable = True
             try:
-                client, response = wait(lambda: download(ADDR, True), 45)
-            except TimeoutError:
-                print(
-                    "no test stream",
-                    cause,
-                    "foreground",
-                    active(),
-                    "new heartbeats",
-                    len(server.beats) - before,
-                    "last connected",
-                    server.beats[-1]["connected"],
-                    "remote hold",
-                    server.beats[-1]["remote_paused"],
-                )
-                raise
-            print("Fresh download before", cause, "in", round(time.monotonic() - started, 2), "s")
+                fresh_stream("no authorization", watch_only=True)
+                wait(lambda: not active(), 4)
+                find("授权等待超时")
+                assert server.denied > 0
+            finally:
+                server.unavailable = False
+            assert find("开始隔离转发")["enabled"] == "false" and not active()
+            print("PASS startup timeout closed without forwarding or automatic restart")
+    if config.system_stop:
+        for cause in ("unplug", "notifications", "stop-app"):
+            client, response = fresh_stream(cause)
             shell("input", "keyevent", "KEYCODE_HOME")
             assert active()
             at = time.monotonic()
             try:
                 if cause == "unplug":
                     shell("cmd", "battery", "unplug", "-f")
+                elif cause == "notifications":
+                    shell("pm", "revoke", APP, "android.permission.POST_NOTIFICATIONS")
                 else:
                     shell("am", "stop-app", APP)
                 wait(lambda: not active(), 5)
@@ -472,6 +596,8 @@ def exercise(stack, config):
             finally:
                 if cause == "unplug":
                     shell("cmd", "battery", "reset", "-f")
+                elif cause == "notifications":
+                    shell("pm", "grant", APP, "android.permission.POST_NOTIFICATIONS")
             launch()
             find("Wi-Fi 已验证")
             assert find("开始隔离转发")["enabled"] == "false" and not active()
@@ -483,13 +609,23 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     for option in ("gateway", "controller", "certdir"):
         parser.add_argument("--" + option, type=lambda p: Path(p).resolve(), required=True)
+    parser.add_argument("--upgrade-to", type=lambda p: Path(p).resolve(strict=True))
+    parser.add_argument("--reject-update", type=lambda p: Path(p).resolve(strict=True))
+    parser.add_argument("--startup-faults", action="store_true")
     parser.add_argument("--system-stop", action="store_true")
+    parser.add_argument("--reject-recovery-once", action="store_true")
     parser.add_argument("--drop-replies", action="store_true")
+    parser.add_argument("--metered-rounds", type=int, choices=range(1, 7), default=1)
     parser.add_argument("--metered", action="store_true")
     parser.add_argument("--binding-only", action="store_true")
     parser.add_argument("--background-seconds", type=int, default=0)
     cfg = parser.parse_args()
     assert cfg.background_seconds == 0 or 20 <= cfg.background_seconds <= 240
+    assert not cfg.startup_faults or (cfg.metered and not cfg.binding_only)
+    assert not cfg.reject_update or cfg.upgrade_to
+    if cfg.upgrade_to:
+        assert cfg.binding_only == cfg.drop_replies
+    assert not cfg.reject_recovery_once or cfg.drop_replies
     if cfg.binding_only:
         APP = "org.mewedge.standby.binding"
     assert (

@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="org.mewedge.standby.lab" android:versionCode="3" android:versionName="0.3-lab">
+    package="org.mewedge.standby.lab" android:versionCode="4" android:versionName="0.4-lab">
     <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.INTERNET"/>

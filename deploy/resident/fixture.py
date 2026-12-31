@@ -41,18 +41,35 @@ class Origin(http.server.BaseHTTPRequestHandler):
             pass
 
 
-def download(host, stream=False):
+def download(host, stream=False, *, trace=None, deadline=None):
+    def stage(name):
+        if trace is not None:
+            trace.append(name)
+        if deadline is None:
+            return 6
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError(name)
+        return min(6, left)
+
     ctx = ssl.create_default_context(cafile="cert.pem")
-    with socket.create_connection(("127.0.0.1", 18080), timeout=6) as sock:
-        if sock.recv(3, socket.MSG_WAITALL) != b"OK\n":
+    with socket.create_connection(("127.0.0.1", 18080), timeout=stage("tcp")) as sock:
+        sock.settimeout(stage("gateway"))
+        reply = sock.recv(3, socket.MSG_WAITALL)
+        if reply != b"OK\n":
+            if trace is not None:
+                trace.append({b"OFF": "no-session", b"ERR": "open-failed"}.get(reply, "closed"))
             raise ConnectionRefusedError("not admitted")
+        sock.settimeout(stage("tls"))
         client = ctx.wrap_socket(sock, server_hostname=host)
     try:
+        client.settimeout(stage("http"))
         client.sendall(
             b"GET /" + (b"stream" if stream else b"small") + b" HTTP/1.0\r\nHost: lab\r\n\r\n"
         )
         response = http.client.HTTPResponse(client)
         response.begin()
+        client.settimeout(stage("payload"))
         assert response.status == 200 and response.read(len(BLOCK)) == BLOCK
         if stream:
             return client, response

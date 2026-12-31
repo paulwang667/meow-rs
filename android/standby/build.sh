@@ -10,6 +10,12 @@ tools=$sdk/build-tools/36.0.0
 platform=$sdk/platforms/android-36/android.jar
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+previous=${M5_UPGRADE_FROM:-}
+case "$previous" in
+  "") ;;
+  /*) ;;
+  *) previous="$PWD/$previous";;
+esac
 cd "$here"
 mkdir "$work/classes" "$work/tests"
 javac --release 11 -encoding UTF-8 -d "$work/tests" src/org/mewedge/standby/Readiness.java tests/ReadinessTest.java
@@ -50,9 +56,16 @@ if [ ! -e "$key" ]; then
   (umask 077; keytool -genkeypair -alias rehearsal -keystore "$key" -storepass android -keypass android \
     -keyalg RSA -keysize 2048 -validity 30 -dname 'CN=MewEdge Local Test')
 fi
-"$tools/apksigner" sign --ks "$key" --ks-pass pass:android --out "$apk" "$work/aligned.apk"
-"$tools/apksigner" verify "$apk"
-"$tools/aapt2" dump permissions "$apk"
+"$tools/apksigner" sign --ks "$key" --ks-pass pass:android --out "$work/signed.apk" "$work/aligned.apk"
+"$tools/apksigner" verify "$work/signed.apk"
+if [ -n "$previous" ]; then
+  python3 -B "$here/verify_upgrade.py" "$previous" "$work/signed.apk"
+fi
+"$tools/aapt2" dump permissions "$work/signed.apk"
+mv "$work/signed.apk" "$apk"
+if [ -f "$work/signed.apk.idsig" ]; then
+  mv "$work/signed.apk.idsig" "$apk.idsig"
+fi
 
 # A separate, opt-in instrumentation APK. No diagnostic components in the app.
 if [ "${M5_VAULT_TEST:-0}" = 1 ]; then

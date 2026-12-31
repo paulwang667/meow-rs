@@ -15,6 +15,8 @@ final class Host {
     static native boolean prepare(String dir, String ca, byte[] seed, String profile);
     static native String terms(String origin, String ca);
     static native String exchange(byte[] seed, String origin, String ca, String params, boolean lab);
+    static final int CONNECTING = 0, HELD = 1, RUNNING = 2;
+    static native int status();
     static native void run();
     static native void stop();
     static String directory(Context app) {
