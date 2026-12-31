@@ -1518,7 +1518,7 @@ th.right {
     <label>配对码或设备凭证
       <input id="gate-token" type="text" autocomplete="off" placeholder="pair-... 或 dev-... / wlt-..." spellcheck="false">
     </label>
-    <div id="gate-error" class="form-error"></div>
+    <div id="gate-error" class="form-error" role="status"></div>
     <button type="submit" class="btn primary block">配对并进入</button>
     <button id="scan-pair" type="button" class="btn block hidden" data-action="scan">扫码配对</button>
     <div class="gate-foot">
@@ -2068,7 +2068,7 @@ th.right {
         (opts.body ? "<p>" + esc(opts.body) + "</p>" : "") +
         (opts.code ? '<code id="personal-code">'+esc(opts.code)+'</code>' : "") +
         '<form class="dialog-form"><div class="dialog-fields'+(opts.columns ? " columns" : "")+'">' + fieldsHtml + "</div>" +
-        '<div class="dialog-error" data-dialog-error></div>' +
+        '<div class="dialog-error" data-dialog-error role="alert"></div>' +
         '<div class="modal-actions">' +
         '<button type="button" class="btn" data-dialog="cancel">取消</button>' +
         '<button type="submit" class="btn ' + (opts.danger ? "danger" : "primary") + '">' + esc(opts.okLabel || "确认") + "</button>" +
@@ -2091,6 +2091,7 @@ th.right {
           var el = modal.querySelector('[name="' + f.name + '"]');
           var value = el ? String(el.value || "").trim() : "";
           if (f.required && !value) error = error || ("请填写" + f.label);
+          if (value && f.validate) error = error || f.validate(value);
           result[f.name] = value;
         });
         if (error) {
@@ -2848,7 +2849,10 @@ th.right {
       body = await formDialog({title:"添加本人设备",okLabel:"生成绑定码",
         body:"Android 请复制绑定页的本机标识。其他设备执行 meow iroh-edge-id --key ~/.meow/edge.key。仅填写公开标识，绑定码占用一次邀请额度。",
         fields:[{name:"platform",label:"设备类型",value:"standard",options:[["standard","桌面或常驻设备"],["android","Android 备用设备"]]},
-          {name:"edge_id",label:"新设备 Endpoint ID",required:true,maxlength:64}]});
+          {name:"edge_id",label:"新设备 Endpoint ID",required:true,
+            validate:function (value) {
+              return /^[0-9a-f]{64}$/i.test(value) ? "" : "请粘贴完整的 64 位十六进制本机标识。";
+            }}]});
       if (body && body.platform === "standard") delete body.platform;
     } else {
       path = "region";
@@ -3834,6 +3838,8 @@ th.right {
   }
 
   function submitGate() {
+    var submit = $("gate-form").querySelector("button[type=submit]");
+    if (submit.disabled) return;
     var value = $("gate-token").value.trim();
     if (!value) {
       $("gate-error").textContent = "请输入配对码或设备凭证";
@@ -3844,6 +3850,8 @@ th.right {
       return;
     }
     $("gate-error").textContent = "";
+    submit.disabled = $("scan-pair").disabled = $("gate-token").readOnly = true;
+    submit.textContent = "正在配对…";
     var chain = value.indexOf("pair-") === 0
       ? Promise.resolve({ pairing_code: value })
       : api(accountPath("pairing-codes"), { method: "POST", body: {}, token: value })
@@ -3856,6 +3864,9 @@ th.right {
       return adoptSession(session);
     }).catch(function (err) {
       $("gate-error").textContent = err.message || "配对失败，请检查配对码或设备凭证";
+    }).finally(function () {
+      submit.disabled = $("scan-pair").disabled = $("gate-token").readOnly = false;
+      submit.textContent = "配对并进入";
     });
   }
 

@@ -2,6 +2,8 @@
 
 2026-12-31 · P3 对照提交 `f3c18560` · [实施计划](../specs/edge-device-expansion-plan.md) · [上一轮恢复与升级记录](android-reconnect-upgrade.md)
 
+本页版本轮换命令以 `85edd9fa` 为新包源码。后续[红米准入验证](android-real-admission.md)已把仅绑定包版本码升到 4，复现本页 2 → 3 → 拒绝旧签名 4 时需使用原对照版本。
+
 ## 设备行为
 
 应用保留单次 15 分钟、用户显式启动、充电、已验证的非计费 Wi-Fi 和通知可见等约束。普通切到后台或息屏时，在条件满足的情况下继续运行。启动和运行期间都检查轻度、深度休眠、省电及后台限制，监听系统状态广播，同时保留每 500 毫秒检查。进入休眠时终止本次会话，恢复供电或唤醒不恢复授权。参考 [Android PowerManager](https://developer.android.com/reference/android/os/PowerManager#isDeviceLightIdleMode())。

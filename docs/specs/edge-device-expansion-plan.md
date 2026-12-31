@@ -4,13 +4,15 @@
 
 ## 1. 当前实施顺序（2026-12-31）
 
-P3 的 `b9f5fdfb` 已包含 [M3 管理与影子切换、M4 待机监测和打包](../runbooks/household-resident.md)。`0f68aedb` 已包含 [M4 定向转发与安装升级、M5 Android 待机演练](../runbooks/resident-forward-android.md)。`667030f6` 已包含 [M4 安装包部署与 M5 Android 前台转发隔离联调](../runbooks/resident-android-live.md)。`664414fa` 已包含 [M4 重启恢复、连续采样与 M5 签名绑定和后台保护](../runbooks/resident-recovery-android-binding.md)。`8e4a1f27` 已包含 [M4 七日长稳与 M5 凭据生命周期](../runbooks/resident-seven-day-android-lifecycle.md)。`f3c18560` 已包含 [Android 计费网络恢复、后台保护与覆盖升级](../runbooks/android-reconnect-upgrade.md)。本轮推进 [M5 后台稳定性、Doze、进程回收与证书轮换](../runbooks/android-doze-rotation.md)。本批不改变 P1，不开放地区调度、主备接管或积分结算。
+P3 的 `b9f5fdfb` 已包含 [M3 管理与影子切换、M4 待机监测和打包](../runbooks/household-resident.md)。`0f68aedb` 已包含 [M4 定向转发与安装升级、M5 Android 待机演练](../runbooks/resident-forward-android.md)。`667030f6` 已包含 [M4 安装包部署与 M5 Android 前台转发隔离联调](../runbooks/resident-android-live.md)。`664414fa` 已包含 [M4 重启恢复、连续采样与 M5 签名绑定和后台保护](../runbooks/resident-recovery-android-binding.md)。`8e4a1f27` 已包含 [M4 七日长稳与 M5 凭据生命周期](../runbooks/resident-seven-day-android-lifecycle.md)。`f3c18560` 已包含 [Android 计费网络恢复、后台保护与覆盖升级](../runbooks/android-reconnect-upgrade.md)。`85edd9fa` 已包含 [M5 后台稳定性、Doze、进程回收与证书轮换](../runbooks/android-doze-rotation.md)。本轮暂停模拟器专项，优先[真机准入、门户体验及跨地区实测](../runbooks/android-real-admission.md)。本批不改变 P1，不开放地区调度、主备接管或积分结算。
 
 | 交付项 | 已完成隔离验证 | 继续放行前所缺 |
 |---|---|---|
 | M3 家庭主备 | 本人双设备选择、家庭暂停与恢复、撤销主备配置、重启保留暂停、影子切换与人工切回保护 | M2-R 实机、持久事务租约、双网关代次隔离、休眠停机与结算重试 |
 | M4 常驻设备 | 独立健康心跳、显式授权后单网关单目标转发、家庭和资源暂停停流、重新取证、双架构试验包、临时目录升级与回滚、ARM64 Linux 安装包实际 HTTPS 转发和撤销、两次强制中止后恢复、600 秒连续验证。七日容器观察已启动，尚未验收 | 真实 OpenWrt 和小主机实装、签名分发、物理断电、家庭网络基线和延迟联动、最低内存档与七日长稳 |
-| M5 Android 准备 | Android 专属码与签名绑定接口、Keystore 加密、丢包恢复和注销重试、Android 15 模拟器息屏前台服务、Rust 转发、Wi-Fi 断开及变为计费时停流、模拟蜂窝收发 0 增量、首启心跳连续超时对照、持续无授权停机、撤销通知、运行中升级、轻度和深度 Doze 停流、进程中止后重新确认、控制器 TLS 与 APK 签名分别轮换 | 正式环境接入、合规评审、三台授权真机、不同 Wi-Fi 和真实 SIM、厂商回收、长稳、正式签名分发与 CA 轮换 |
+| M5 Android 准备 | Android 专属码与签名绑定接口、Keystore 加密、丢包恢复和注销重试、Android 15 模拟器息屏前台服务、Rust 转发、Wi-Fi 断开及变为计费时停流、模拟蜂窝收发 0 增量、首启心跳连续超时对照、持续无授权停机、撤销通知、运行中升级、轻度和深度 Doze 停流、进程中止后重新确认、控制器 TLS 与 APK 签名分别轮换。红米 Android 13 实测离线待机、隔离签名绑定、重开与注销 | 正式环境接入、合规评审、再补两台授权真机并完成三台真机转发验收、不同 Wi-Fi 和真实 SIM、厂商回收、长稳、正式签名分发与 CA 轮换 |
+
+本轮优先补齐 M2-G 的日本出口、两地独立观测站与专用网关资源。现有批次保持 HOLD。M1 已通过红米小米浏览器竖屏回归，Android Chrome 和 iPhone Safari 验收仍待完成。M4 保留原单次观察任务，M5 真机仅完成基础准入，未开放转发。
 
 ### 上一批产品交付（已推送 `cae87fc2`）
 

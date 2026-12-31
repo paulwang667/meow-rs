@@ -21,7 +21,7 @@ public final class LabActivity extends Activity {
     private CheckBox consent;
     private TextView key;
     private TextView status, network;
-    private Button action, forget;
+    private Button action, forget, copyId;
     private EditText invite;
     private final Runnable poll = new Runnable() {
         @Override
@@ -80,6 +80,7 @@ public final class LabActivity extends Activity {
             key.setText(Device.id);
         network.setText(
             n == null ? "请检查电源、温度及非计费 Wi-Fi" : "Wi-Fi 已验证   ·   已接电   ·   温度正常");
+        copyId.setVisibility(!lab && fresh && !Device.id.isEmpty() ? View.VISIBLE : View.GONE);
         invite.setVisibility(fresh ? View.VISIBLE : View.GONE);
         loadTerms.setVisibility(fresh && terms == null ? View.VISIBLE : View.GONE);
         loadTerms.setEnabled(!busy && n != null);
@@ -93,6 +94,7 @@ public final class LabActivity extends Activity {
                                : "确认绑定本机");
         action.setEnabled(
             running || (!busy && n != null && (pending || (approved != null && consent.isChecked()))));
+        action.setAlpha(action.isEnabled() ? 1f : 0.45f);
         forget.setVisibility(!busy && (bound || locked || pending || Device.state.equals("revoking"))
                 ? View.VISIBLE
                 : View.GONE);
@@ -284,6 +286,14 @@ public final class LabActivity extends Activity {
         text(page, "本机标识   ·   在门户选择 Android 设备获取绑定码", 14, ink);
         key = text(page, Device.id, 14, ink);
         key.setTextIsSelectable(true);
+        copyId = new Button(this);
+        copyId.setText("复制本机标识");
+        copyId.setOnClickListener(v -> {
+            if (Device.state.equals("new") && Device.id.matches("[0-9a-f]{64}"))
+                getSystemService(ClipboardManager.class)
+                    .setPrimaryClip(ClipData.newPlainText("本机公开标识", Device.id));
+        });
+        page.addView(copyId);
         invite = new EditText(this);
         invite.setHint("本机专属邀请码");
         invite.setSingleLine();
