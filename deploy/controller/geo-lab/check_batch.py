@@ -187,13 +187,64 @@ def review(root, matrix=False, *, roles_only=False):
     return result
 
 
+def infrastructure(root):
+    """Separate offline P05/P06 preflight. Never infer a live switch from a local run."""
+    result = review(root, roles_only=True)
+    issues = set(result["issues"])
+    verified = 0
+    values = {}
+    expected = [(item, kind) for kind, items in prepare.INFRASTRUCTURE.items() for item in items]
+    try:
+        if "directory_invalid" in issues:
+            raise ValueError
+        rows = read(root/"infrastructure.csv")
+        for row, (item, kind) in zip(rows, expected, strict=True):
+            if (set(row) != {"batch", "item", "kind", "value", "review_ref"} or
+                    (row["batch"], row["item"], row["kind"]) != (root.name, item, kind)):
+                issues.add("template")
+                continue
+            value = row["value"]
+            valid = (reference(value) if kind == "ref" else
+                     bool(re.fullmatch("[a-f0-9]{64}", value)) if kind == "sha256" else
+                     value == ("0" if kind == "zero" else kind))
+            if not valid or not reference(row["review_ref"]):
+                issues.add(item)
+                continue
+            values[item] = value.lower()
+            verified += 1
+        for left, right in prepare.MATCHES:
+            if values.get(left) != values.get(right):
+                issues.add(left+"_mismatch")
+        hosts = {r["host_ref"].lower() for r in read(root/"roles.csv")}
+        for key in ("controller_host", "gateway_host", "collector_host"):
+            if values.get(key) in hosts:
+                issues.add(key+"_reuses_device_or_station")
+        for group in (("SG-O_domain", "JP-O_domain"), ("SG-O_target", "JP-O_target"),
+                      ("controller_tls", "collector_tls", "SG-O_tls", "JP-O_tls",
+                       "SG-O_client", "JP-O_client")):
+            ids = [values[key] for key in group if key in values]
+            if len(set(ids)) != len(ids):
+                issues.add(group[0]+"_shared")
+    except (OSError, KeyError, ValueError, csv.Error):
+        issues.add("infrastructure_invalid")
+    return dict(state="HOLD" if issues else "REVIEW", stage="infrastructure",
+                roles=result["complete"], filled=verified, total=len(expected),
+                issues=sorted(issues), dispatch=False, credit=False)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("batch", type=Path)
     stage = parser.add_mutually_exclusive_group()
     stage.add_argument("--matrix", action="store_true")
     stage.add_argument("--roles", action="store_true")
+    stage.add_argument("--infra", action="store_true")
+    stage.add_argument("--init-infra", action="store_true",
+                       help="add a blank infrastructure.csv to an existing private batch once")
     args = parser.parse_args()
-    result = review(args.batch, args.matrix, roles_only=args.roles)
+    if args.init_infra:
+        prepare.add_infrastructure(args.batch)
+        raise SystemExit(0)
+    result = infrastructure(args.batch) if args.infra else review(args.batch, args.matrix, roles_only=args.roles)
     print(json.dumps(result))
     raise SystemExit(0 if result["state"] == "REVIEW" else 2)

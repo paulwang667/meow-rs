@@ -14,7 +14,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "geo-shadow"))
+if not Path(__file__).with_name("shadow.py").is_file():
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "geo-shadow"))
 from shadow import Reason
 
 LOCAL = "127.0.0.1"
@@ -22,11 +23,12 @@ PREFIX = "/_mew/geo/v1/"
 SITES = ("cp", "www")
 
 
-def certificates(root):
+def certificates(root, *, ledger=False):
     """Ephemeral, individually trusted leaves. No system trust-store changes."""
     if root.stat().st_mode & 0o077:
         raise ValueError("private temporary directory required")
-    for name in ("collector", "cp", "www", "cp-client", "www-client"):
+    names = ("collector", "cp", "www", "cp-client", "www-client")
+    for name in names + (("ledger",) if ledger else ()):
         usage = "clientAuth" if name.endswith("-client") else "serverAuth"
         subprocess.run([
             "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
