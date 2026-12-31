@@ -3631,6 +3631,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -4702,6 +4704,25 @@ dependencies = [
  "serde_json",
  "tempfile",
  "time",
+ "tokio",
+]
+
+[[package]]
+name = "meow-collab"
+version = "0.30.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hex",
+ "image",
+ "iroh",
+ "meow-iroh",
+ "parking_lot",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
 ]
 

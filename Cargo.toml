@@ -12,6 +12,7 @@ members = [
     "crates/meow-transport",
     "crates/meow-proxy",
     "crates/meow-iroh",
+    "crates/meow-collab",
     "crates/meow-resident",
     "android/standby/native",
     "crates/meow-tunnel",
