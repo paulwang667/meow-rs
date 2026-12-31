@@ -24,13 +24,13 @@ def cli(*args, timeout=40):
 
 class Session:
     """Keep credentials and tickets out of command lines, environment, images and mounts."""
-    def __init__(self, stack, container, role, keys, *args):
+    def __init__(self, stack, container, role, keys, *args, worker="role.py", material=None):
         self.role = role
         self.process = subprocess.Popen(
-            [*ENGINE, "exec", "-i", container, "python3", "-EsBu", "/app/role.py", role, run.MANIFEST, *args],
+            [*ENGINE, "exec", "-i", container, "python3", "-EsBu", "/app/"+worker, role, run.MANIFEST, *args],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         stack.callback(self.close)
-        self.first = self.call(json.dumps(top.payload(keys, role)))
+        self.first = self.call(json.dumps(top.payload(keys, role) if material is None else material))
 
     def call(self, command):
         print(command, file=self.process.stdin, flush=True)
@@ -57,17 +57,17 @@ class Session:
         self.process.stdout.close()
 
 
-def inspect(name, ids):
-    nets = json.loads(cli(*ENGINE, "network", "inspect", *(name+"_"+n for n in top.SUBNETS)))
-    if len(nets) != len(top.SUBNETS) or not all(n["Internal"] and n["Driver"] == "bridge" for n in nets):
+def inspect(name, ids, addresses=top.ADDR, subnets=top.SUBNETS):
+    nets = json.loads(cli(*ENGINE, "network", "inspect", *(name+"_"+n for n in subnets)))
+    if len(nets) != len(subnets) or not all(n["Internal"] and n["Driver"] == "bridge" for n in nets):
         raise ValueError("unexpected network driver or external route")
     info = json.loads(cli(*ENGINE, "inspect", *ids.values()))
-    if len(info) != 5 or len({item["Id"] for item in info}) != 5:
-        raise ValueError("expected five distinct containers")
+    if len(info) != len(addresses) or len({item["Id"] for item in info}) != len(addresses):
+        raise ValueError("expected distinct containers")
     for role, item in zip(ids, info):
         if not item["State"]["Running"]:
             raise ValueError("stopped service")
-        top.inspect_service(name, role, item)
+        top.inspect_service(name, role, item, addresses)
 
 
 def drill(name, compose, keys):
@@ -115,7 +115,7 @@ def drill(name, compose, keys):
                     isolated_roles=len(ids), real_paths=0)
 
 
-def rehearse(work, args):
+def rehearse(work, args, live=None):
     endpoint = cli(*ENGINE, "context", "inspect", "desktop-linux", "--format", "{{.Endpoints.docker.Host}}")
     if not endpoint.startswith("unix://"):
         raise ValueError("local Docker Desktop socket required")
@@ -128,10 +128,12 @@ def rehearse(work, args):
     guests.issue(keys, dict(top.STATIONS, collector=top.CENTRAL))
     (keys/"pilot.token").write_text(secrets.token_hex(32))
     (keys/"pilot.sha256").write_text(run.standby.sha(keys/"pilot.token"))
+    if live:
+        live.prepare(context, keys, args)
     name = "meow-geo-"+uuid.uuid4().hex[:16]
     image = name+":offline"
     spec = work/"compose.yaml"
-    spec.write_text(json.dumps(top.project(image), indent=2))
+    spec.write_text(json.dumps((live or top).project(image), indent=2))
     compose = [*ENGINE, "compose", "--project-name", name, "--file", spec, "--env-file", "/dev/null"]
     cli(*compose, "config", "--quiet")
     print("isolated project", name, flush=True)
@@ -139,7 +141,7 @@ def rehearse(work, args):
     try:
         try:
             cli(*compose, "up", "-d", "--no-build", "--pull", "never")
-            report = drill(name, compose, keys)
+            report = live.drill(name, compose, keys, args) if live else drill(name, compose, keys)
         finally:
             cli(*compose, "down", "--timeout", "2")
     finally:

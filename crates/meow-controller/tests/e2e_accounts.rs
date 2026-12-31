@@ -273,6 +273,14 @@ async fn join_pairing_and_account_state_survive_restart_and_corruption_fails_clo
 }
 
 async fn join_and_pair(router: &Router) -> (String, String, String) {
+    join_and_pair_for(router, EDGE, GATEWAY).await
+}
+
+async fn join_and_pair_for(
+    router: &Router,
+    endpoint: &str,
+    gateway: &str,
+) -> (String, String, String) {
     let (status, invite, _) = call(
         router,
         "POST",
@@ -282,7 +290,7 @@ async fn join_and_pair(router: &Router) -> (String, String, String) {
         Some(json!({
             "owner_id": "owner-e2e",
             "subject_id": "subj-e2e",
-            "bootstrap": { "gateway_id": GATEWAY, "relay_urls": [] },
+            "bootstrap": { "gateway_id": gateway, "relay_urls": [] },
         })),
     )
     .await;
@@ -298,7 +306,7 @@ async fn join_and_pair(router: &Router) -> (String, String, String) {
         None,
         Some(json!({
             "invite_code": invite_code,
-            "endpoint_id": EDGE,
+            "endpoint_id": endpoint,
             "egress_ip": "203.0.113.10",
             "owner_consent": "self-owned",
             "accepts_tos": true,
@@ -588,7 +596,23 @@ async fn regional_clients_controller() {
     fs::create_dir_all(b.accounts_path().with_file_name("geo-consents")).unwrap();
     let (state, billing) = build_all(cfg).await;
     let router = mount(&state, &billing).merge(meow_controller::portal::portal_router());
-    let (dev, access, _) = join_and_pair(&router).await;
+    let ids = root.join("identities.json");
+    let (endpoint, gateway) = if ids.is_file() {
+        let ids: [String; 2] = serde_json::from_slice(&fs::read(ids).unwrap()).unwrap();
+        assert!(ids
+            .iter()
+            .all(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())));
+        let [a, b] = ids;
+        (a, b)
+    } else {
+        (EDGE.to_string(), GATEWAY.to_string())
+    };
+    let (dev, access, _) = join_and_pair_for(&router, &endpoint, &gateway).await;
+    // Keep the test-only administrator and ledger APIs off the listening socket.
+    let router = billing
+        .join_router
+        .clone()
+        .merge(meow_controller::portal::portal_router());
     let (status, view, _) = call(
         &router,
         "GET",
@@ -600,9 +624,9 @@ async fn regional_clients_controller() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let edge = &view["edges"][0];
-    assert_eq!(edge["edge_id"], EDGE);
-    let binding = json!({"edge_id":EDGE,"owner_id":"owner-e2e","accepted_ts_ms":edge["accepted_ts_ms"].as_u64().unwrap()});
-    let policy = json!({"geo_dispatch":false,"geo_credit":false,"gateway_id":GATEWAY,
+    assert_eq!(edge["edge_id"], endpoint);
+    let binding = json!({"edge_id":endpoint,"owner_id":"owner-e2e","accepted_ts_ms":edge["accepted_ts_ms"].as_u64().unwrap()});
+    let policy = json!({"geo_dispatch":false,"geo_credit":false,"gateway_id":gateway,
         "accounts":["fixture"],"devices":[binding],"targets":["127.0.0.1:9099"],"approved_p1_end":0});
     fs::write(root.join("policy.json"), policy.to_string()).unwrap();
     let (status, code, _) = call(

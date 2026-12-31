@@ -21,10 +21,10 @@ FILES = {
 }
 
 
-def project(image):
+def project(image, addresses=ADDR, subnets=SUBNETS):
     # JSON is a YAML subset. Render this model once into the private Compose project.
     services = {}
-    for role, networks in ADDR.items():
+    for role, networks in addresses.items():
         services[role] = dict(
             image=image, pull_policy="never", user="65532:65532", read_only=True,
             init=True, entrypoint=["/bin/sleep", "180"], restart="no",
@@ -35,7 +35,7 @@ def project(image):
         )
     return dict(services=services, networks={
         name: dict(internal=True, driver="bridge", ipam=dict(config=[dict(subnet=cidr)]))
-        for name, cidr in SUBNETS.items()
+        for name, cidr in subnets.items()
     })
 
 
@@ -43,10 +43,10 @@ def payload(keys, role):
     return {name: (keys/name).read_text() for name in FILES[role]}
 
 
-def inspect_service(name, role, item):
+def inspect_service(name, role, item, addresses=ADDR):
     host = item["HostConfig"]
     observed = {n: info["IPAddress"] for n, info in item["NetworkSettings"]["Networks"].items()}
-    expected = {name+"_"+net: addr for net, addr in ADDR[role].items()}
+    expected = {name+"_"+net: addr for net, addr in addresses[role].items()}
     if (observed != expected or host.get("CapAdd")
             or any(m["Type"] != "tmpfs" or m["Destination"] != "/tmp" for m in item.get("Mounts", []))
             or host["PortBindings"] or host["Binds"] or host["Privileged"]

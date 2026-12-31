@@ -1037,3 +1037,7 @@ mod tests {
         accept.await.unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "compose_live.rs"]
+mod compose_live;

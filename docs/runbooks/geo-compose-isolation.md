@@ -4,6 +4,8 @@
 
 **结论**　Docker Compose 实际停启第二站后，同一轮未过期票据可完成双站配对。暂停后当前证明清空，恢复必须重新取证。各阶段均未导出路径，调度与积分结算关闭。实机验收仍为 HOLD。
 
+网关到边缘的实际 HTTPS 转发、门户远程暂停、旧连接停流与恢复取证见[七容器联调](geo-compose-live.md)。两种演练分开运行。
+
 ## 环境及通信路径
 
 [启动入口](../../deploy/controller/geo-lab/linux/compose.py)根据[角色与网络配置](../../deploy/controller/geo-lab/linux/topology.py)在私有临时目录生成一次性 compose.yaml。使用本机 Docker Desktop 29.7.2、Compose v5.3.1 和已核验的 Alpine ARM64 缓存，运行原 Linux x86_64 musl 二进制。不同角色共享内核及无凭据镜像，各有独立容器、网络命名空间和内存临时目录。

@@ -43,9 +43,9 @@ def ledger():
     respond(wal_unchanged=True, counters_unchanged=True)
 
 
-def collector(identity):
+def collector(identity, edge="device"):
     require(len(bytes.fromhex(identity)) == 32, "missing probe identity")
-    monitor = guest.fixture(identity, top.SOURCE, (KEYS/"pilot.sha256").read_text())
+    monitor = guest.fixture(identity, top.SOURCE, (KEYS/"pilot.sha256").read_text(), edge)
     pins = {ssl.PEM_cert_to_DER_cert((KEYS/(s+"-client.crt")).read_text()):s for s in top.STATIONS}
     require(len(pins) == 2, "duplicate station identity")
 
@@ -71,6 +71,8 @@ def collector(identity):
                 previous = row["evidence"]
             else:
                 require(row["evidence"] is None, "retained proof")
+            if edge != "device":
+                report["proof"] = {k: row[k] for k in ("verified_at","epoch","evidence","kind","country")}
             respond(**report)
     respond(closed=True)
 
@@ -223,7 +225,7 @@ if __name__ == "__main__":
     if role in top.STATIONS:
         station(role)
     elif role == "collector":
-        collector(sys.argv[3])
+        collector(*sys.argv[3:])
     elif role == "gateway":
         gateway()
     else:

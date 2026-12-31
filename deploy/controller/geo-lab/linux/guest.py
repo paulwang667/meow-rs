@@ -98,11 +98,11 @@ def station(site):
     print(site, "peer matched, mTLS observed, echo=32")
 
 
-def fixture(gateway, source, token_hash):
+def fixture(gateway, source, token_hash, identity="device"):
     sys.path.insert(0, str(KIT/"collector"))
     from observer import Monitor
     now = int(time.time())
-    row = dict(identity="device", binding="one", bound=True, online=True, device_active=True,
+    row = dict(identity=identity, binding="one", bound=True, online=True, device_active=True,
                gateway_agrees=True, ip=source, terms_ok=True, manual=None, remote_pause=False,
                duplicate=False, legacy_status="ineligible", v1=False, network_kind="datacenter",
                asn=64500, captures=[0,0])
@@ -110,7 +110,7 @@ def fixture(gateway, source, token_hash):
     prefix = dict(prefix=source+"/32", country="SG", kind="datacenter", asn=64500,
                   source="fixture", observed_at=now-1, valid_until=now+3600)
     directory = dict(version=1, dataset_version=1, entries=[prefix])
-    pilot = dict(binding="one", identity="device", token_hash=token_hash)
+    pilot = dict(binding="one", identity=identity, token_hash=token_hash)
     config = dict(start=now, end=now+604800, geo_shadow=True, gateway=gateway, pilots={"a":pilot})
     work = Path.cwd()
     for name, data in (("config", config), ("directory", directory), ("context", ctx)):
