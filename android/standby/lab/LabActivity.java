@@ -8,7 +8,7 @@ import android.os.*;
 import android.view.*;
 import android.widget.*;
 
-/** Signed binding on a dedicated origin. Only the emulator flavor declares a relay service. */
+/** Signed binding on a dedicated origin. Only isolated transport builds declare a relay service. */
 public final class LabActivity extends Activity {
     private final Handler main = new Handler(Looper.getMainLooper());
     private String origin, terms;
@@ -260,9 +260,13 @@ public final class LabActivity extends Activity {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         cm = getSystemService(ConnectivityManager.class);
-        lab = getPackageName().equals("org.mewedge.standby.lab");
+        boolean emulator = getPackageName().equals("org.mewedge.standby.lab");
+        boolean trial = getPackageName().equals("org.mewedge.standby.trial");
+        lab = emulator || trial;
         origin = Host.asset(this, "origin");
-        if ((lab && !Build.HARDWARE.equals("ranchu")) || !Host.initialize(getApplicationContext())) {
+        if ((emulator && !Build.HARDWARE.equals("ranchu"))
+            || (trial && (Build.HARDWARE.equals("ranchu") || !origin.equals("https://127.0.0.1:19467")))
+            || !Host.initialize(getApplicationContext())) {
             finish();
             return;
         }
@@ -303,7 +307,8 @@ public final class LabActivity extends Activity {
         page.addView(invite);
         text(page, origin, 13, ink);
         text(page,
-            lab ? "仅连接模拟器固定测试源站。后台运行最多 15 分钟，切换网络即停止。无调度和积分。"
+            trial ? "仅通过当前 Wi-Fi 连接专用网关，转发至固定回环测试源站。最长 15 分钟，可随时停止。无调度和积分。"
+                : emulator ? "仅连接模拟器固定测试源站。后台运行最多 15 分钟，切换网络即停止。无调度和积分。"
                 : "只绑定本人设备，不启动转发，不参与调度或积分结算。",
             14, ink);
         versions = text(page, "", 13, green);

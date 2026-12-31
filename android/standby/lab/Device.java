@@ -40,6 +40,8 @@ final class Device {
             byte[] raw = Vault.seed(j);
             j.remove("seed");
             try {
+                if (c.getPackageName().equals("org.mewedge.standby.trial"))
+                    j.put("wifi_gateway", Host.asset(c, "wifi_gateway"));
                 return Host.prepare(Host.directory(c), Host.ca(c), raw, j.toString());
             } finally {
                 Arrays.fill(raw, (byte) 0);

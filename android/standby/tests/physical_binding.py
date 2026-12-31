@@ -1,10 +1,11 @@
-"""Host side of a single, isolated, binding-only Android acceptance run."""
+"""Host side of an isolated Android binding or fixed-destination trial."""
 
 import argparse
 import http.client
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess as sp
 import sys
@@ -20,11 +21,13 @@ from fixture import serve, wait
 
 
 @contextmanager
-def session(controller, tls, peer):
-    """No ADB, gateway, service, public listener, or persistent account."""
+def session(controller, tls, peer, *, trial_gateway=None):
+    """By default, no gateway. Only an explicit trial enables test heartbeats."""
     if not __debug__ or not re.fullmatch("[0-9a-f]{64}", peer):
         raise ValueError("expected assertions enabled and a public Android endpoint ID")
     controller, tls = controller.resolve(strict=True), tls.resolve(strict=True)
+    if trial_gateway is not None:
+        trial_gateway = trial_gateway.resolve(strict=True)
     env = {
         k: v
         for k, v in os.environ.items()
@@ -41,11 +44,7 @@ def session(controller, tls, peer):
         )
         for name in ("cert.pem", "key.pem"):
             shutil.copyfile(tls / name, name)
-        # Placeholder for the controller's invite configuration. No gateway private key.
-        gateway = "58" + "66" * 31
-        Path("gateway").write_text(gateway)
         Path("peer").write_text(peer)
-        Path("identities.json").write_text(json.dumps(["ab" * 32, gateway]))
         Path("product-test").touch()
 
         def run(*cmd):
@@ -57,12 +56,26 @@ def session(controller, tls, peer):
                     assert proc.wait(timeout=10) == 0
                 except sp.TimeoutExpired:
                     proc.terminate()
-                    proc.wait(timeout=5)
+                    try:
+                        proc.wait(timeout=5)
+                    except sp.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
                     raise
 
             stack.callback(stop)
             return proc
 
+        if trial_gateway is None:
+            # Binding only needs a public placeholder. No private gateway key.
+            gateway = "58" + "66" * 31
+            Path("gateway").write_text(gateway)
+        else:
+            Path("physical").touch()
+            Path("admission").write_text(secrets.token_hex(32))
+            run(trial_gateway, "--ignored", "--exact", "standby_gateway")
+            gateway = wait(lambda: Path("gateway").read_text())
+        Path("identities.json").write_text(json.dumps(["ab" * 32, gateway]))
         run(controller, "--ignored", "--exact", "regional_clients_controller")
         addr = json.loads(wait(lambda: Path("fixture.json").read_text()))["addr"]
         assert re.fullmatch(r"127\.0\.0\.1:\d+", addr)
@@ -71,7 +84,9 @@ def session(controller, tls, peer):
         bridge = serve(("127.0.0.1", 0), Bridge)
         stack.callback(bridge.server_close)
         stack.callback(bridge.shutdown)
-        bridge.addr, bridge.binding_only = addr, True
+        bridge.addr, bridge.binding_only = addr, trial_gateway is None
+        bridge.beats, bridge.beat_times = [], []
+        bridge.stalls, bridge.unavailable = 0, False
         bridge.drop = bridge.reject_once = False
         bridge.token, bridge.actions = "", []
         portal = run("node", HERE / "invite.cjs")

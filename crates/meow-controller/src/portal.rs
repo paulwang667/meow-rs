@@ -17,6 +17,22 @@ use axum::Router;
 const PORTAL_HTML: &str = include_str!("../static/portal.html");
 
 pub async fn serve_portal() -> Html<&'static str> {
+    #[cfg(feature = "private-compute")]
+    {
+        static PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            PORTAL_HTML
+                .replace(
+                    "<!-- private-compute -->",
+                    include_str!("../static/private-compute.html"),
+                )
+                .replace(
+                    "/* private-compute */",
+                    include_str!("../static/private-compute.js"),
+                )
+        });
+        Html(PAGE.as_str())
+    }
+    #[cfg(not(feature = "private-compute"))]
     Html(PORTAL_HTML)
 }
 
@@ -58,6 +74,10 @@ mod tests {
                 .await
                 .unwrap();
             let body = String::from_utf8(bytes.to_vec()).unwrap();
+            assert_eq!(
+                body.contains("id=\"compute\""),
+                cfg!(feature = "private-compute")
+            );
             assert!(body.contains("贡献者门户"), "{uri} missing title");
             assert!(
                 body.contains("/api/v1/billing/wallet/"),

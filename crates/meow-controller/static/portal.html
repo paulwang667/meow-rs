@@ -1656,6 +1656,7 @@ th.right {
         <h2 class="page-title">同一所有者名下的边缘设备</h2>
         <p class="page-desc">列出该账号所有者名下的全部边缘设备与授权状态。暂停和恢复需设备确认。远程撤销仅停止贡献授权，设备凭证解绑见「账号与安全」。</p>
       </div>
+      <!-- private-compute -->
       <div class="card" id="device-control"></div>
       <div class="toolbar"><span id="devices-summary" class="muted"></span></div>
       <div class="table-wrap">
@@ -2337,7 +2338,11 @@ th.right {
     });
   }
 
+  var resetCompute;
+  /* private-compute */
+
   function dropSession(message) {
+    if (resetCompute) resetCompute();
     state.session++;
     state.refreshing = null;
     closeModal();
@@ -3500,6 +3505,7 @@ th.right {
   function switchTab(tab) {
     var known = TABS;
     if (known.indexOf(tab) < 0) tab = known[0];
+    if (resetCompute && state.tab === "devices" && tab !== "devices") resetCompute();
     state.tab = tab;
     var buttons = document.querySelectorAll("#tabs [data-tab]");
     for (var i = 0; i < buttons.length; i += 1) {

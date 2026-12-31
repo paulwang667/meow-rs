@@ -2,6 +2,8 @@
 
 2026-12-31 · P3 基线 `85edd9fa` · [实施计划](../specs/edge-device-expansion-plan.md) · [跨地区清单](geo-cross-region-checklist.csv)
 
+后续独立试验包的[红米停流与恢复结果](android-real-transfer.md)另行记录。下文保留仅绑定阶段的范围。
+
 **本次通过一台红米的离线待机与隔离绑定验收。仍禁止真机转发、地区调度和积分结算。** 测试对象为已授权的 Redmi 22101317C，Android 13 / API 33，ARM64。使用无线 ADB 定向操作。没有启动模拟器，没有修改手机网络、电池或浏览器设置。未操作其他设备。以下时间均为 UTC。
 
 ## 真机与门户

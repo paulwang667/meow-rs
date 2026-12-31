@@ -7,8 +7,11 @@ use tokio::io::AsyncWriteExt;
 #[tokio::test]
 #[ignore = "disposable local integration fixture only"]
 async fn standby_gateway() {
-    let android = Path::new("emulator").is_file();
-    let (addr, target, port) = if android {
+    let physical = Path::new("physical").is_file();
+    let android = physical || Path::new("emulator").is_file();
+    let (addr, target, port) = if physical {
+        ("127.0.0.1:18443", [127, 0, 0, 1], 19466)
+    } else if android {
         ("127.0.0.1:18443", [10, 0, 2, 2], 18444)
     } else {
         assert_eq!(std::env::consts::OS, "linux");

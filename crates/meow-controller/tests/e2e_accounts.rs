@@ -914,3 +914,50 @@ async fn android_device_flow(v2: bool) {
         .0
         .is_success());
 }
+
+#[tokio::test]
+async fn private_compute_access() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, billing) = build_all(config(root.path())).await;
+    let router = mount(&state, &billing);
+    let (dev, pc, _) = join_and_pair(&router).await;
+    let path = "/api/v1/account/private-compute";
+    let signal = async |token: &str, body: Value| {
+        let (status, data, _) = call(&router, "POST", path, Some(token), None, Some(body)).await;
+        (status, data)
+    };
+    let offer = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+    let open = json!({"action":"open","offer":offer,"consent":"thumbnail-v1"});
+    if !cfg!(feature = "private-compute") {
+        assert_eq!(signal(&pc, open).await.0, StatusCode::NOT_FOUND);
+        return;
+    }
+    for denied in [&dev[..], "admin-secret", ""] {
+        assert_eq!(
+            signal(denied, open.clone()).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let (status, result) = signal(&pc, open).await;
+    assert_eq!(status, StatusCode::OK);
+    let code = &result["code"];
+    let join = json!({"action":"join","code":code,"consent":"thumbnail-v1"});
+    assert!(!signal(&pc, join.clone()).await.0.is_success());
+    let (_, phone, _) = join_and_pair_for(&router, &"cc".repeat(32), GATEWAY).await;
+    let before = billing.ledger.counters().seq;
+    assert_eq!(signal(&phone, join.clone()).await.1["offer"], offer);
+    assert!(!signal(&phone, join).await.0.is_success());
+    let answer = json!({"action":"answer","code":code,"answer":offer});
+    assert!(!signal(&pc, answer.clone()).await.0.is_success());
+    assert_eq!(signal(&phone, answer.clone()).await.0, StatusCode::OK);
+    assert!(!signal(&phone, answer).await.0.is_success());
+    let poll = json!({"action":"poll","code":code});
+    assert_eq!(signal(&pc, poll.clone()).await.1["answer"], offer);
+    assert!(signal(&phone, poll.clone()).await.1.get("answer").is_none());
+    assert_eq!(
+        signal(&phone, json!({"action":"stop","code":code})).await.0,
+        StatusCode::OK
+    );
+    assert!(!signal(&pc, poll).await.0.is_success());
+    assert_eq!(before, billing.ledger.counters().seq);
+}

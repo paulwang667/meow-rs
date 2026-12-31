@@ -44,6 +44,8 @@ use crate::risk::utc_day;
 
 mod edge_control;
 mod preferences;
+#[cfg(feature = "private-compute")]
+mod private_compute;
 
 // Return modules only in the one-time issuance response. No credentials in
 // page URLs, external image requests or third-party QR services.
@@ -73,7 +75,10 @@ const MAX_APPEAL_DETAIL: usize = 2000;
 
 /// Public account router (no operator RBAC Bearer middleware).
 pub fn account_router(state: BillingApiState) -> Router {
-    Router::new()
+    let router = Router::new();
+    #[cfg(feature = "private-compute")]
+    let router = router.merge(private_compute::router());
+    router
         .merge(edge_control::router())
         .merge(preferences::router())
         .route("/api/v1/account/terms", get(get_terms))

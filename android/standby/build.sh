@@ -35,6 +35,13 @@ java -ea -cp "$work/tests" org.mewedge.standby.ReadinessTest
 manifest=AndroidManifest.xml
 apk=$out/MewEdge-standby-test.apk
 set -- src/org/mewedge/standby/*.java
+if [ -n "${M5_TRIAL_GATEWAY:-}" ]; then
+  test -n "${M5_LAB_CA:-}" && test -z "${M5_BIND_CA:-}${previous}${M5_NEXT_CA:-}" || exit 1
+  python3 -c 'import ipaddress,sys
+ip=ipaddress.IPv4Address(sys.argv[1])
+if not any(ip in ipaddress.ip_network(n) for n in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")):
+    sys.exit("private trial gateway required")' "$M5_TRIAL_GATEWAY"
+fi
 if [ -n "${M5_LAB_CA:-}${M5_BIND_CA:-}" ]; then
   manifest=lab/AndroidManifest.xml
   apk=$out/MewEdge-foreground-lab.apk
@@ -47,6 +54,11 @@ if [ -n "${M5_LAB_CA:-}${M5_BIND_CA:-}" ]; then
     base=${M5_BIND_ORIGIN:?dedicated HTTPS origin required}
     case "$base" in https://*) ;; *) exit 1;; esac
     printf '%s' "${base%/}" > "$work/assets/origin"
+  elif [ -n "${M5_TRIAL_GATEWAY:-}" ]; then
+    manifest=lab/TrialManifest.xml
+    apk=$out/MewEdge-trial-test.apk
+    printf '%s' 'https://127.0.0.1:19467' > "$work/assets/origin"
+    printf '%s' "$M5_TRIAL_GATEWAY" > "$work/assets/wifi_gateway"
   else
     printf '%s' 'https://10.0.2.2:18445' > "$work/assets/origin"
   fi
@@ -68,7 +80,7 @@ fi
 "$tools/aapt2" link -I "$platform" --manifest "$manifest" "$@" -o "$work/raw.apk"
 (cd "$work" && zip -q raw.apk classes.dex)
 if [ -n "${M5_LAB_CA:-}${M5_BIND_CA:-}" ]; then
-  (cd "$work" && zip -q raw.apk lib/arm64-v8a/*.so assets/controller.pem assets/origin)
+  (cd "$work" && zip -q raw.apk lib/arm64-v8a/*.so assets/*)
 fi
 "$tools/zipalign" -f 4 "$work/raw.apk" "$work/aligned.apk"
 key=${M5_DEBUG_KEY:-$work/debug.p12}

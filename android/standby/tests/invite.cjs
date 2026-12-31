@@ -6,6 +6,32 @@ const fixture=JSON.parse(fs.readFileSync("fixture.json"))
 const id=fs.readFileSync("peer","utf8")
 assert.match(fixture.addr,/^127\.0\.0\.1:\d+$/)
 const origin="http://"+fixture.addr
+async function controlTrial(page){
+  const delay=()=>new Promise(r=>setTimeout(r,150))
+  for(const action of ["pause","resume"]){
+    const deadline=Date.now()+150000
+    while(!fs.existsSync(action)){
+      if(fs.existsSync("done")) return
+      if(Date.now()>deadline) throw Error("trial control timeout")
+      await delay()
+    }
+    const pause=action==="pause"
+    const button='#device-control [data-action=hold-edge][data-id="'+id+'"]'
+    await page.tap("#btn-refresh")
+    await page.waitForSelector(button+'[data-paused="'+!pause+'"]:enabled')
+    const reply=page.waitForResponse(r=>r.url()===origin+"/api/v1/account/edge-control" &&
+      r.request().method()==="POST")
+    fs.writeFileSync(action+".tap","")
+    await page.tap(button)
+    if(!pause) await page.tap('[role=dialog] button[type=submit]')
+    const res=await reply
+    const body=res.request().postDataJSON()
+    assert(res.ok() && body.edge_id===id && body.paused===pause)
+    fs.writeFileSync(action+".accepted","")
+    await page.waitForSelector(button+'[data-paused="'+pause+'"]:enabled',{timeout:35000})
+    fs.writeFileSync(action+".confirmed","")
+  }
+}
 async function main(){
   const browser=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,
     args:["--disable-background-networking","--no-proxy-server"]})
@@ -32,6 +58,7 @@ async function main(){
         await page.tap("[role=tab][data-tab=devices]")
         await page.waitForSelector('#device-control [data-action=edit-edge][data-id="'+id+'"]')
         fs.writeFileSync("paired","")
+        if(fs.existsSync("physical")) await controlTrial(page)
         return
       }
       await new Promise(r=>setTimeout(r,500))

@@ -1,0 +1,49 @@
+<details id="compute" class="card">
+  <summary><b>本机协同 · 照片缩略图</b><span>试用</span></summary>
+  <p class="hint">两端用同一账号打开本页。电脑只处理你确认的这一批，照片直接在浏览器之间传输。直连失败就停止，平台不接收原图或结果，不计积分。请留在“我的设备”，切换栏目会结束协同并清除预览。</p>
+  <div id="compute-setup">
+    <div>
+      <h4>在电脑上</h4>
+      <p class="hint">生成一次性协同码。收到请求后，再决定是否使用本机处理图片。</p>
+      <button id="compute-host" class="btn">生成协同码</button>
+    </div>
+    <div>
+      <h4>在手机上</h4>
+      <label for="compute-pin">输入本人电脑上的 10 位协同码</label>
+      <input id="compute-pin" inputmode="numeric" autocomplete="off" placeholder="0000000000">
+      <button id="compute-join" class="btn primary">连接电脑</button>
+    </div>
+  </div>
+  <div id="compute-status" role="status" aria-live="polite"></div>
+  <output id="compute-code" hidden></output>
+  <div id="compute-select" hidden>
+    <label for="compute-files">选择 1–8 张 JPEG 或 PNG，每张最多 4 MiB、1600 万像素，合计最多 12 MiB。</label>
+    <input id="compute-files" type="file" multiple accept="image/jpeg,image/png">
+    <p class="hint">确认后，原图（可能含位置等信息）将直传到你的电脑。生成最长边 320 像素的 JPEG 缩略图，不放大原图。</p>
+    <button id="compute-send" class="btn primary">向电脑请求处理</button>
+  </div>
+  <div id="compute-actions">
+    <button id="compute-approve" class="btn primary" hidden>同意并处理这批照片</button>
+    <button id="compute-stop" class="btn danger" hidden>停止协同</button>
+  </div>
+  <div id="compute-results"></div>
+  <button id="compute-clear" class="btn" hidden>清除结果</button>
+</details>
+<style>
+#compute { margin-bottom:16px; font-size:14px; line-height:1.65; }
+#compute [hidden] { display:none!important }
+#compute summary { cursor:pointer; font-size:16px }
+#compute summary span { margin-left:10px; padding:3px 8px; font-size:12px; border-radius:8px; color:var(--accent-deep); background:var(--accent-soft) }
+#compute h4 { margin:0 0 6px; font-size:14px; color:var(--ink) }
+#compute-setup { display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:14px }
+#compute-setup > div { border-radius:12px;background:var(--surface-2);padding:16px;min-width:0 }
+#compute input { display:block;width:100%;min-width:0;max-width:100%;margin:10px 0;font:inherit }
+#compute-pin { padding:10px;border:1px solid var(--line-2);color:var(--ink);background:var(--surface);border-radius:10px;letter-spacing:.15em }
+#compute-status:not(:empty) { margin-top:14px;font-weight:600 }
+#compute-code { display:block;letter-spacing:.12em;font:600 clamp(20px,5vw,30px) var(--mono);margin:12px 0;user-select:all }
+#compute-actions { display:flex;flex-wrap:wrap;gap:10px }
+#compute button { min-height:44px;margin-top:10px;white-space:normal }
+#compute-results:not(:empty) { display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,140px),1fr));gap:12px;margin-top:14px }
+#compute-results a { color:var(--accent-deep);font-weight:600 }
+#compute-results img { width:100%;height:120px;object-fit:contain;display:block;border-radius:10px;background:var(--surface-2) }
+</style>

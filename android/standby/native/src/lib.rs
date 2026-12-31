@@ -1,4 +1,4 @@
-//! Signed device binding and the separate, fixed-destination emulator transport.
+//! Signed device binding and the separate, fixed-destination test transports.
 use iroh::{
     endpoint::{presets::Minimal, QuicTransportConfig, VarInt},
     Endpoint, EndpointAddr, RelayMode, SecretKey,
@@ -13,20 +13,46 @@ use meow_iroh::{
     wire, EdgeConfigFile, EdgeControl,
 };
 use std::{
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 const LAB: &str = "https://10.0.2.2:18445";
-struct Fixture;
+const PHYSICAL: &str = "https://127.0.0.1:19467";
+enum Fixture {
+    Emulator,
+    Physical(Ipv4Addr),
+}
+impl Fixture {
+    // The signed APK supplies the Wi-Fi gateway address, never a user or a server.
+    fn new(origin: &str, wifi: &str) -> Option<Self> {
+        match origin {
+            LAB if wifi.is_empty() => Some(Self::Emulator),
+            PHYSICAL => {
+                let ip: Ipv4Addr = wifi.parse().ok()?;
+                ip.is_private().then_some(Self::Physical(ip))
+            }
+            _ => None,
+        }
+    }
+    fn gateway(&self) -> Ipv4Addr {
+        match self {
+            Self::Emulator => Ipv4Addr::new(10, 0, 2, 2),
+            Self::Physical(ip) => *ip,
+        }
+    }
+}
 impl AclPolicy for Fixture {
     fn allow_target(&self, t: &wire::Target, p: u16) -> bool {
-        matches!(t, wire::Target::Ipv4([10, 0, 2, 2])) && p == 18444
+        matches!(t, wire::Target::Ipv4(ip) if self.allow_ip(IpAddr::from(*ip), p))
     }
     fn allow_ip(&self, ip: IpAddr, p: u16) -> bool {
-        ip == IpAddr::from([10, 0, 2, 2]) && p == 18444
+        match self {
+            Self::Emulator => ip == IpAddr::from([10, 0, 2, 2]) && p == 18444,
+            Self::Physical(_) => ip == IpAddr::V4(Ipv4Addr::LOCALHOST) && p == 19466,
+        }
     }
 }
 
@@ -64,7 +90,7 @@ fn exchange(secret: &[u8; 32], origin: &str, ca: &str, params: &str, lab: bool) 
     let action = input["action"].as_str()?;
     let credential = input["device_token"].as_str()?;
     let id = SecretKey::from_bytes(secret).public().to_string();
-    if lab && origin != LAB {
+    if lab && !matches!(origin, LAB | PHYSICAL) {
         return None;
     }
     let http = client(origin, ca)?;
@@ -146,6 +172,7 @@ fn exchange(secret: &[u8; 32], origin: &str, ca: &str, params: &str, lab: bool) 
 // The only on-disk state Rust needs is counters and health. The Android
 // Keystore envelope is opened by the caller for this session only.
 struct Run {
+    fixture: Fixture,
     cfg: EdgeConfigFile,
     key: SecretKey,
     token: String,
@@ -159,10 +186,9 @@ static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
 fn prepare(root: &Path, ca: &str, secret: &[u8; 32], profile: &str) -> Option<()> {
     let data: serde_json::Value = serde_json::from_str(profile).ok()?;
     let key = SecretKey::from_bytes(secret);
-    if data["state"] != "bound"
-        || data["origin"] != LAB
-        || data["edge_id"] != key.public().to_string()
-    {
+    let origin = data["origin"].as_str()?;
+    let fixture = Fixture::new(origin, data["wifi_gateway"].as_str().unwrap_or(""))?;
+    if data["state"] != "bound" || data["edge_id"] != key.public().to_string() {
         return None;
     }
     let token = data["admission"].as_str()?.to_owned();
@@ -180,7 +206,7 @@ fn prepare(root: &Path, ca: &str, secret: &[u8; 32], profile: &str) -> Option<()
         gateway_id: field("gateway_id")?,
         key_path: Default::default(),
         relay_urls: vec![],
-        controller_url: LAB.into(),
+        controller_url: origin.into(),
         edge_id: key.public().to_string(),
         report_token: String::new(),
         wallet_token: String::new(),
@@ -216,6 +242,7 @@ fn prepare(root: &Path, ca: &str, secret: &[u8; 32], profile: &str) -> Option<()
     *slot = Some(Active {
         state,
         run: Some(Run {
+            fixture,
             cfg: file,
             key,
             token,
@@ -227,7 +254,12 @@ async fn serve(run: Run, state: Arc<EdgeControl>) -> Option<()> {
     if APPLICATION.get().is_none() || state.is_stopped() {
         return None;
     }
-    let Run { cfg, key, token } = run;
+    let Run {
+        cfg,
+        key,
+        token,
+        fixture,
+    } = run;
     let peer = meow_iroh::parse_endpoint_id(&cfg.gateway_id).ok()?;
     // A vanished radio cannot deliver CONNECTION_CLOSE. Negotiate a short
     // idle limit with the gateway so it releases the old stream promptly.
@@ -248,9 +280,9 @@ async fn serve(run: Run, state: Arc<EdgeControl>) -> Option<()> {
         .bind()
         .await
         .ok()?;
-    let addr = EndpointAddr::new(peer).with_ip_addr("10.0.2.2:18443".parse().ok()?);
+    let addr = EndpointAddr::new(peer).with_ip_addr((fixture.gateway(), 18443).into());
     if !state.is_stopped() {
-        let _ = resident::serve(&cfg, &ep, addr, &token, state, Arc::new(Fixture)).await;
+        let _ = resident::serve(&cfg, &ep, addr, &token, state, Arc::new(fixture)).await;
     }
     let _ = tokio::time::timeout(Duration::from_millis(900), ep.close()).await;
     Some(())
@@ -425,10 +457,35 @@ mod tests {
     #[test]
     fn only_the_emulator_fixture_is_reachable() {
         use meow_iroh::{edge::AclPolicy, wire::Target};
-        let acl = super::Fixture;
+        let acl = super::Fixture::Emulator;
         assert!(acl.allow_target(&Target::Ipv4([10, 0, 2, 2]), 18444));
         assert!(!acl.allow_target(&Target::Domain("localhost".into()), 18444));
         assert!(!acl.allow_ip("10.0.2.3".parse().unwrap(), 18444));
         assert!(!acl.allow_ip("10.0.2.2".parse().unwrap(), 443));
+    }
+
+    #[test]
+    fn physical_is_confined_to_the_dedicated_loopback_origin() {
+        use super::{Fixture, PHYSICAL};
+        use meow_iroh::{edge::AclPolicy, wire::Target};
+        for bad in [
+            "",
+            "0.0.0.0",
+            "127.0.0.1",
+            "8.8.8.8",
+            "test",
+            "10.0.0.1:8080",
+        ] {
+            assert!(Fixture::new(PHYSICAL, bad).is_none());
+        }
+        assert!(Fixture::new(super::LAB, "192.168.1.2").is_none());
+        assert!(Fixture::new("https://example.org", "192.168.1.2").is_none());
+        let acl = Fixture::new(PHYSICAL, "192.168.1.2").unwrap();
+        assert!(acl.allow_target(&Target::Ipv4([127, 0, 0, 1]), 19466));
+        assert!(acl.allow_ip("127.0.0.1".parse().unwrap(), 19466));
+        assert!(!acl.allow_ip("127.0.0.1".parse().unwrap(), 19467));
+        assert!(!acl.allow_ip("192.168.1.2".parse().unwrap(), 19466));
+        assert!(!acl.allow_target(&Target::Domain("localhost".into()), 19466));
+        assert!(!acl.allow_target(&Target::Ipv4([10, 0, 2, 2]), 18444));
     }
 }
