@@ -2135,7 +2135,7 @@ async fn post_join(
     State(state): State<BillingApiState>,
     Json(body): Json<JoinRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    enroll(&state, &body, None)
+    enroll(&state, &body, None, None)
 }
 
 async fn android_bind(
@@ -2157,15 +2157,28 @@ async fn android_bind(
         accepts_tos: true,
         egress_ip: None,
     };
-    enroll(&state, &body, Some(&proof.terms_version))
+    enroll(&state, &body, Some(&proof.terms_version), proof.credential)
 }
 
 fn enroll(
     state: &BillingApiState,
     body: &JoinRequest,
     android_terms: Option<&str>,
+    proposed: Option<String>,
 ) -> Result<Json<Value>, ApiError> {
     let android = android_terms.is_some();
+    if let Some(token) = &proposed {
+        let hash = hash_invite_code(token);
+        if state
+            .accounts
+            .snapshot()
+            .devices
+            .iter()
+            .any(|d| d.token_hash == hash)
+        {
+            return Err(ApiError(StatusCode::CONFLICT, "duplicate_device"));
+        }
+    }
     let result = complete_scoped_join(
         state.invites.as_ref(),
         state.ownership.as_ref(),
@@ -2182,14 +2195,20 @@ fn enroll(
             let ts = now_ms();
             // Android gets heartbeat access only. Ordinary device credentials can pair browsers.
             let device_token = if android {
-                crate::onboarding::generate_secret_code(
-                    meow_common::android_binding::HEARTBEAT_PREFIX,
-                )
+                proposed.unwrap_or_else(|| {
+                    crate::onboarding::generate_secret_code(
+                        meow_common::android_binding::HEARTBEAT_PREFIX,
+                    )
+                })
             } else {
                 generate_device_token()
             };
             let mut created_account_id: Option<String> = None;
+            let token_hash = hash_invite_code(&device_token);
             let account_result = state.accounts.update(&mut |snapshot| {
+                if android && snapshot.devices.iter().any(|d| d.token_hash == token_hash) {
+                    return Err("duplicate_device".into());
+                }
                 let account_id = snapshot.ensure_account_for_owner(
                     &response.owner_id,
                     &response.subject_id,
@@ -2201,7 +2220,7 @@ fn enroll(
                     owner_id: response.owner_id.clone(),
                     edge_id: Some(response.edge_id.clone()),
                     label: format!("join:{}", response.edge_id),
-                    token_hash: hash_invite_code(&device_token),
+                    token_hash: token_hash.clone(),
                     created_ts_ms: ts,
                     last_seen_ts_ms: ts,
                     revoked_ts_ms: None,
@@ -2286,10 +2305,93 @@ async fn get_join_terms(State(state): State<BillingApiState>) -> Json<JoinTerms>
     })
 }
 
+/// A pending device can confirm its own binding without consuming an invite
+/// again. No new credential is issued, even if the original reply was lost.
+async fn android_device(
+    State(state): State<BillingApiState>,
+    headers: HeaderMap,
+    Json(cmd): Json<meow_common::android_binding::Command>,
+) -> Result<Json<Value>, ApiError> {
+    let deny = || ApiError(StatusCode::UNAUTHORIZED, "invalid_device");
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|v| cmd.verified(v))
+        .ok_or_else(deny)?;
+    let hash = hash_invite_code(token);
+    let snap = state.accounts.snapshot();
+    let id = cmd.endpoint_id;
+    let device = snap
+        .devices
+        .iter()
+        .find(|d| d.token_hash == hash && d.edge_id.as_ref() == Some(&id))
+        .ok_or_else(deny)?;
+    let edge = state
+        .ownership
+        .get(&id)
+        .filter(|e| e.owner_id == device.owner_id && e.accepted_ts_ms <= device.created_ts_ms)
+        .ok_or_else(deny)?;
+    if cmd.action == "recover" {
+        if !device.is_active() || !edge.active || snap.resolve_device(&hash).is_none() {
+            return Err(deny());
+        }
+        let invite = state
+            .invites
+            .list()
+            .into_iter()
+            .find(|i| {
+                i.android_binding
+                    && i.own_device
+                    && i.owner_id == edge.owner_id
+                    && i.edge_id.as_ref() == Some(&id)
+                    && i.joined_edges.contains(&id)
+                    && i.revoked_ts_ms.is_none()
+            })
+            .ok_or_else(deny)?;
+        return Ok(Json(
+            json!({"edge_id":id,"gateway_id":invite.bootstrap.gateway_id,
+             "owner_id":edge.owner_id,"subject_id":invite.subject_id,
+             "agreement_version":edge.agreement_version,"dispatch":false,"credit":false}),
+        ));
+    }
+    // Retry after response loss is read-only. An old credential may never
+    // withdraw a newer active binding.
+    if edge.active {
+        if !device.is_active() {
+            return Err(deny());
+        }
+        state
+            .ownership
+            .revoke(&id, &edge.owner_id, "Android device opt-out", now_ms())
+            .map_err(|e| ownership_error(&e))?;
+    }
+    if device.is_active() {
+        retire_credentials(&state, &edge, Some(&hash)).map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "edge_revoked_cleanup_failed",
+            )
+        })?;
+        audit_to(
+            &state.audit,
+            &device.device_id,
+            "android.unregister",
+            &id,
+            "ok",
+            None,
+        );
+    }
+    Ok(Json(
+        json!({"edge_id":id,"unregistered":true,"dispatch":false,"credit":false}),
+    ))
+}
+
 /// Public join router, merged without the RBAC Bearer middleware.
 pub fn billing_join_router(state: BillingApiState) -> Router {
     Router::new()
         .route("/api/v1/account/android-bind", post(android_bind))
+        .route("/api/v1/account/android-device", post(android_device))
         .route("/api/v1/billing/join", post(post_join))
         .route("/api/v1/billing/join/terms", get(get_join_terms))
         .route("/api/v1/billing/wallet/summary", get(get_wallet_summary))
@@ -2438,6 +2540,35 @@ struct WalletRevokeRequest {
 }
 
 /// Self-service revoke of this user's own edge authorization (no admin token).
+fn retire_credentials(
+    state: &BillingApiState,
+    owner: &EdgeOwnershipView,
+    device_token_hash: Option<&str>,
+) -> Result<(), String> {
+    let ts = now_ms();
+    state.accounts.update(&mut |snapshot| {
+        let revoked: Vec<_> = snapshot
+            .devices
+            .iter_mut()
+            .filter(|device| {
+                device.owner_id == owner.owner_id
+                    && (device.edge_id.as_deref() == Some(owner.edge_id.as_str())
+                        || device_token_hash == Some(device.token_hash.as_str()))
+                    && device.is_active()
+            })
+            .map(|device| {
+                device.revoked_ts_ms = Some(ts);
+                device.device_id.clone()
+            })
+            .collect();
+        for id in revoked {
+            snapshot.revoke_device_sessions(&id, ts);
+        }
+        snapshot.edge_holds.retain(|h| !h.matches(owner));
+        Ok(())
+    })
+}
+
 async fn post_wallet_revoke(
     State(state): State<BillingApiState>,
     headers: HeaderMap,
@@ -2479,34 +2610,7 @@ async fn post_wallet_revoke(
         .revoke(&body.edge_id, &scope.owner_id, reason, now_ms())
     {
         Ok(view) => {
-            // Retire every device credential for this binding, including
-            // older enrollments. Leave same-owner siblings and browsers alone.
-            let ts = now_ms();
-            if state
-                .accounts
-                .update(&mut |snapshot| {
-                    let revoked: Vec<_> = snapshot
-                        .devices
-                        .iter_mut()
-                        .filter(|device| {
-                            device.owner_id == scope.owner_id
-                                && (device.edge_id.as_deref() == Some(body.edge_id.as_str())
-                                    || device_token_hash.as_ref() == Some(&device.token_hash))
-                                && device.is_active()
-                        })
-                        .map(|device| {
-                            device.revoked_ts_ms = Some(ts);
-                            device.device_id.clone()
-                        })
-                        .collect();
-                    for id in revoked {
-                        snapshot.revoke_device_sessions(&id, ts);
-                    }
-                    snapshot.edge_holds.retain(|h| !h.matches(&owner));
-                    Ok(())
-                })
-                .is_err()
-            {
+            if retire_credentials(&state, &owner, device_token_hash.as_deref()).is_err() {
                 audit_to(
                     &state.audit,
                     &format!("wallet:{}", scope.owner_id),

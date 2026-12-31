@@ -64,6 +64,10 @@ public final class TransferService extends Service {
                 end("已达到演练时限");
                 return;
             }
+            if (!allowed()) {
+                end("系统限制或通知关闭");
+                return;
+            }
             Network now = Host.ready(TransferService.this);
             if (!gate.check(now == null ? 0 : now.getNetworkHandle(),
                     wifi.equals(cm.getBoundNetworkForProcess()), cm.getLinkProperties(wifi)))
@@ -72,6 +76,14 @@ public final class TransferService extends Service {
                 main.postDelayed(this, 500);
         }
     };
+    private boolean allowed() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        NotificationChannel channel = nm.getNotificationChannel("transfer");
+        return nm.areNotificationsEnabled() && channel != null
+            && channel.getImportance() != NotificationManager.IMPORTANCE_NONE
+            && !getSystemService(ActivityManager.class).isBackgroundRestricted() && !power.isPowerSaveMode()
+            && !power.isDeviceIdleMode();
+    }
     private Notification notification() {
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(
@@ -96,24 +108,30 @@ public final class TransferService extends Service {
         }
         if (owner != null)
             return START_NOT_STICKY;
-        startForeground(51, notification());
+
         wifi = Host.ready(this);
         cm = getSystemService(ConnectivityManager.class);
         power = getSystemService(PowerManager.class);
-        String path = Host.directory(this);
+        Notification notice = notification();
         LinkProperties links = intent.getParcelableExtra("links", LinkProperties.class);
         if (!Host.initialize(getApplicationContext()) || busy || wifi == null || links == null
             || !links.equals(cm.getLinkProperties(wifi))
-            || wifi.getNetworkHandle() != intent.getLongExtra("wifi", 0)
-            || !getSystemService(NotificationManager.class).areNotificationsEnabled()) {
+            || wifi.getNetworkHandle() != intent.getLongExtra("wifi", 0) || !allowed()) {
             message = "请重新确认当前网络和通知授权";
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        try {
+            startForeground(51, notice);
+        } catch (IllegalStateException | SecurityException e) {
+            message = "系统不允许前台运行";
             stopSelf();
             return START_NOT_STICKY;
         }
         if (!cm.bindProcessToNetwork(wifi)
             || !gate.begin(wifi.getNetworkHandle(), wifi.equals(cm.getBoundNetworkForProcess()),
                 links.equals(cm.getLinkProperties(wifi)), links)
-            || !Host.prepare(path, Host.ca(this))) {
+            || !Device.prepare(this)) {
             gate.finished();
             cm.bindProcessToNetwork(null);
             message = "无法启动，请核对绑定";
@@ -132,7 +150,7 @@ public final class TransferService extends Service {
         main.postDelayed(() -> end("已达到演练时限"), 900000);
         new Thread(() -> {
             try {
-                Host.run(path);
+                Host.run();
             } finally {
                 main.post(this::finished);
             }

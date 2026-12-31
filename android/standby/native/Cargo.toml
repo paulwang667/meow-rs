@@ -10,6 +10,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+zeroize = "1"
 jni = "0.21.1"
 meow-iroh.workspace = true
 meow-common.workspace = true

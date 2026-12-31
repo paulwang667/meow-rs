@@ -32,7 +32,7 @@ def shell(*args):
 
 
 def screen():
-    shell("uiautomator", "dump", "/data/local/tmp/mewedge16.xml")
+    assert "dumped to" in shell("uiautomator", "dump", "/data/local/tmp/mewedge16.xml")
     xml = ET.fromstring(shell("cat", "/data/local/tmp/mewedge16.xml"))
     return [node for node in xml.iter("node") if node.get("package") == APP]
 
@@ -53,7 +53,7 @@ def launch():
 
 
 class Bridge(http.server.BaseHTTPRequestHandler):
-    # The emulator sees only device join and heartbeat. No portal credentials.
+    # No portal credentials. Optional fault injection drops committed replies.
     def log_message(self, *_):
         pass
 
@@ -80,7 +80,13 @@ class Bridge(http.server.BaseHTTPRequestHandler):
         data = self.rfile.read(size)
         headers = {"Content-Type": "application/json"}
         join = self.path == "/api/v1/account/android-bind"
-        if join:
+        manage = self.path == "/api/v1/account/android-device"
+        action = json.loads(data).get("action") if manage else None
+        if manage:
+            assert action in ("recover", "unregister")
+            assert self.server.token and self.headers["Authorization"] == "Bearer " + self.server.token
+            headers["Authorization"] = self.headers["Authorization"]
+        elif join:
             if json.loads(data)["endpoint_id"] != Path("peer").read_text():
                 return self.send_error(403)
         elif (
@@ -113,13 +119,30 @@ class Bridge(http.server.BaseHTTPRequestHandler):
                 assert r["dispatch"] is False and r["credit"] is False
                 assert r["device_token"].startswith("and-")
                 self.server.token = r["device_token"]
+                assert self.server.token == json.loads(data)["credential"]
+                self.server.actions.append("bind")
                 Path("joined").touch()
+            elif manage:
+                self.server.actions.append(action)
+                assert "device_token" not in r
+                assert r["dispatch"] is False and r["credit"] is False
+                if action == "unregister":
+                    assert r["unregistered"] is True
+                else:
+                    assert r["gateway_id"] == Path("gateway").read_text()
             else:
                 self.server.beats.append(json.loads(data))
         else:
             print("controller", res.status, self.path, flush=True)
         self.send_response(res.status)
-        if join and res.status == 200 and not self.server.binding_only:
+        if (
+            res.status == 200
+            and self.server.drop
+            and (join or (action == "unregister" and self.server.actions.count(action) == 1))
+        ):
+            self.close_connection = True
+            return
+        if (join or action == "recover") and res.status == 200 and not self.server.binding_only:
             self.send_header("X-Meow-Lab-Admission", Path("admission").read_text())
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -211,6 +234,8 @@ def exercise(stack, config):
         stack.callback(server.shutdown)
     server.addr = info["addr"]
     server.binding_only = config.binding_only
+    server.actions = []
+    server.drop = config.drop_replies
     server.token = ""
     server.beats = []
     portal = run("node", HERE / "invite.cjs")
@@ -223,18 +248,85 @@ def exercise(stack, config):
     shell("input", "keyevent", "KEYCODE_BACK")
     tap("我拥有")
     tap("确认绑定本机")
+    if config.drop_replies:
+        find("绑定待确认")
+        shell("am", "force-stop", APP)
+        launch()
+        find("绑定待确认")
+        tap("恢复绑定")
+        find("设备已绑定")
+        assert server.actions == ["bind", "recover"]
+        print("PASS lost binding reply, restart, same device recovered with no second invite redemption")
     find("设备已绑定")
     wait(lambda: Path("paired").exists())
-    assert portal.wait(timeout=6) == 0
+    assert portal.wait(timeout=35) == 0
     print("PASS portal-issued binding", flush=True)
     shell("am", "force-stop", APP)
     launch()
     find("设备已绑定")
+
+    def unregister():
+        if config.system_stop:
+            shell("svc", "wifi", "disable")
+            wait(mobile_default, 10)
+            tap("注销本机")
+            tap("确认注销")
+            find("注销待确认")
+            assert "unregister" not in server.actions
+            shell("am", "force-stop", APP)
+            shell("svc", "wifi", "enable")
+            launch()
+            find("Wi-Fi 已验证")
+            assert not any(n.get("text") == "开始隔离转发" for n in screen())
+            print("PASS opt-out offline, held across process restart")
+            tap("重试注销")
+        else:
+            tap("注销本机")
+        tap("确认注销")
+        if config.drop_replies:
+            find("注销待确认")
+            shell("am", "force-stop", APP)
+            launch()
+            find("注销待确认")
+            assert not any(n.get("text") == "开始隔离转发" for n in screen())
+            tap("重试注销")
+            tap("确认注销")
+        find("本机已注销")
+        assert server.actions.count("unregister") == 1 + int(config.drop_replies)
+        shell("am", "force-stop", APP)
+        launch()
+        find("等待绑定设备")
+        assert (
+            next(n.get("text") for n in screen() if re.fullmatch("[a-f0-9]{64}", n.get("text", "")))
+            != key
+        )
+        conn = http.client.HTTPConnection(server.addr, timeout=5)
+        try:
+            beat = {
+                "connected": False,
+                "local_paused": True,
+                "remote_paused": True,
+                "uptime_secs": 0,
+                "bytes_relayed": 0,
+                "active_streams": 0,
+            }
+            conn.request(
+                "POST",
+                "/api/v1/account/edge-heartbeat",
+                json.dumps(beat),
+                {"Content-Type": "application/json", "Authorization": "Bearer " + server.token},
+            )
+            assert conn.getresponse().status == 401
+        finally:
+            conn.close()
+        print("PASS withdrawal, old credential rejected, fresh local identity")
+
     if config.binding_only:
         assert not any("隔离转发" in n.get("text", "") for n in screen())
         assert "TransferService" not in shell("dumpsys", "package", APP)
         assert not server.beats
         print("PASS signed device binding persisted, no service or test admission")
+        unregister()
         return
     tap("我拥有")
     tap("开始隔离转发")
@@ -343,11 +435,56 @@ def exercise(stack, config):
         assert not active() and find("开始隔离转发")["enabled"] == "false"
         print("PASS Wi-Fi metered transition closes active stream, no automatic restart")
 
+    if config.system_stop:
+        for cause in ("unplug", "stop-app"):
+            tap("我拥有")
+            tap("开始隔离转发")
+            find("转发服务运行中")
+            before = len(server.beats)
+            started = time.monotonic()
+            try:
+                client, response = wait(lambda: download(ADDR, True), 45)
+            except TimeoutError:
+                print(
+                    "no test stream",
+                    cause,
+                    "foreground",
+                    active(),
+                    "new heartbeats",
+                    len(server.beats) - before,
+                    "last connected",
+                    server.beats[-1]["connected"],
+                    "remote hold",
+                    server.beats[-1]["remote_paused"],
+                )
+                raise
+            print("Fresh download before", cause, "in", round(time.monotonic() - started, 2), "s")
+            shell("input", "keyevent", "KEYCODE_HOME")
+            assert active()
+            at = time.monotonic()
+            try:
+                if cause == "unplug":
+                    shell("cmd", "battery", "unplug", "-f")
+                else:
+                    shell("am", "stop-app", APP)
+                wait(lambda: not active(), 5)
+                verify_disconnect(client, response, at)
+            finally:
+                if cause == "unplug":
+                    shell("cmd", "battery", "reset", "-f")
+            launch()
+            find("Wi-Fi 已验证")
+            assert find("开始隔离转发")["enabled"] == "false" and not active()
+            print("PASS inactive after", cause, "and activity relaunch")
+    unregister()
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     for option in ("gateway", "controller", "certdir"):
         parser.add_argument("--" + option, type=lambda p: Path(p).resolve(), required=True)
+    parser.add_argument("--system-stop", action="store_true")
+    parser.add_argument("--drop-replies", action="store_true")
     parser.add_argument("--metered", action="store_true")
     parser.add_argument("--binding-only", action="store_true")
     parser.add_argument("--background-seconds", type=int, default=0)

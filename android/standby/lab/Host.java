@@ -11,12 +11,11 @@ final class Host {
         System.loadLibrary("meow_android_host");
     }
     static native boolean initialize(Context application);
-    static native String identity(String dir);
-    static native boolean prepare(String dir, String ca);
+    static native String identity(byte[] seed);
+    static native boolean prepare(String dir, String ca, byte[] seed, String profile);
     static native String terms(String origin, String ca);
-    static native boolean enroll(
-        String dir, String invite, String ca, String origin, String terms, boolean lab);
-    static native void run(String dir);
+    static native String exchange(byte[] seed, String origin, String ca, String params, boolean lab);
+    static native void run();
     static native void stop();
     static String directory(Context app) {
         return app.getDir("standby", Context.MODE_PRIVATE).getAbsolutePath();

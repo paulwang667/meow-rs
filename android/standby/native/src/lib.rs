@@ -4,7 +4,7 @@ use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey,
 };
 use jni::{
-    objects::{JClass, JString},
+    objects::{JByteArray, JClass, JString},
     sys::{jboolean, jstring},
     JNIEnv,
 };
@@ -13,7 +13,6 @@ use meow_iroh::{
     wire, EdgeConfigFile, EdgeControl,
 };
 use std::{
-    fs,
     net::IpAddr,
     path::Path,
     sync::{Arc, Mutex},
@@ -31,8 +30,9 @@ impl AclPolicy for Fixture {
     }
 }
 
-fn identity(root: &Path) -> Option<String> {
-    meow_iroh::ensure_edge_identity(&root.join("edge.key")).ok()
+fn seed(env: &JNIEnv<'_>, bytes: &JByteArray<'_>) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+    let raw = zeroize::Zeroizing::new(env.convert_byte_array(bytes).ok()?);
+    Some(zeroize::Zeroizing::new(raw.as_slice().try_into().ok()?))
 }
 
 fn client(origin: &str, ca: &str) -> Option<reqwest::blocking::Client> {
@@ -57,36 +57,43 @@ fn client(origin: &str, ca: &str) -> Option<reqwest::blocking::Client> {
         .ok()
 }
 
-fn bind(root: &Path, invite: &str, ca: &str, origin: &str, terms: &str, lab: bool) -> Option<()> {
-    if root.join("edge.json").exists()
-        || invite.len() != 40
-        || !invite.starts_with("inv-")
-        || !invite[4..].bytes().all(|b| b.is_ascii_hexdigit())
-    {
+fn exchange(secret: &[u8; 32], origin: &str, ca: &str, params: &str, lab: bool) -> Option<String> {
+    use meow_common::android_binding::{Binding, Command};
+    use serde_json::{json, Value};
+    let input: Value = serde_json::from_str(params).ok()?;
+    let action = input["action"].as_str()?;
+    let credential = input["device_token"].as_str()?;
+    let id = SecretKey::from_bytes(secret).public().to_string();
+    if lab && origin != LAB {
         return None;
     }
-    let id = identity(root)?;
-    let terms: serde_json::Value = serde_json::from_str(terms).ok()?;
-    let secret: [u8; 32] = fs::read(root.join("edge.key")).ok()?.try_into().ok()?;
-    let body = meow_common::android_binding::Binding::signed(
-        &secret,
-        invite,
-        terms["agreement_version"].as_str()?,
-        terms["terms_version"].as_str()?,
-    );
-    if body.endpoint_id != id || (lab && origin != LAB) {
+    let http = client(origin, ca)?;
+    let request = match action {
+        "bind" => {
+            let proof = Binding::signed(
+                secret,
+                input["invite"].as_str()?,
+                input["agreement_version"].as_str()?,
+                input["terms_version"].as_str()?,
+            )
+            .with_credential(secret, credential);
+            http.post(format!("{origin}/api/v1/account/android-bind"))
+                .json(&proof)
+        }
+        "recover" | "unregister" => http
+            .post(format!("{origin}/api/v1/account/android-device"))
+            .bearer_auth(credential)
+            .json(&Command::signed(secret, credential, action)),
+        _ => return None,
+    };
+    let response = request.send().ok()?;
+    if response.status().is_client_error() {
+        return Some(json!({"error":response.status().as_u16()}).to_string());
+    }
+    if !response.status().is_success() {
         return None;
     }
-    let response = client(origin, ca)?
-        .post(format!("{origin}/api/v1/account/android-bind"))
-        .json(&body)
-        .send()
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    // Only the isolated test TLS adapter has this header. Binding an account
-    // neither issues admission nor grants a gateway session.
-    let admission = if lab {
+    let admission = if lab && action != "unregister" {
         Some(
             response
                 .headers()
@@ -98,12 +105,10 @@ fn bind(root: &Path, invite: &str, ca: &str, origin: &str, terms: &str, lab: boo
     } else {
         None
     };
-    let data: serde_json::Value = response.json().ok()?;
+    let data: Value = response.json().ok()?;
     if data["edge_id"] != id
         || data["dispatch"] != false
         || data["credit"] != false
-        || data["agreement_version"] != body.agreement_version
-        || data["terms_version"] != body.terms_version
         || [
             "wallet_token",
             "report_token",
@@ -116,6 +121,54 @@ fn bind(root: &Path, invite: &str, ca: &str, origin: &str, terms: &str, lab: boo
     {
         return None;
     }
+    if action == "unregister" {
+        return (data["unregistered"] == true).then(|| json!({"unregistered":true}).to_string());
+    }
+    if data["agreement_version"] != input["agreement_version"]
+        || (action == "bind"
+            && (data["terms_version"] != input["terms_version"]
+                || data["device_token"] != credential))
+        || (action == "recover" && data.get("device_token").is_some())
+    {
+        return None;
+    }
+    let gateway = data["gateway_id"].as_str()?;
+    meow_iroh::parse_endpoint_id(gateway).ok()?;
+    if admission
+        .as_ref()
+        .is_some_and(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    Some(json!({"edge_id":id,"gateway_id":gateway,"owner_id":data["owner_id"].as_str()?,"subject_id":data["subject_id"].as_str()?,"admission":admission}).to_string())
+}
+
+// The only on-disk state Rust needs is counters and health. The Android
+// Keystore envelope is opened by the caller for this session only.
+struct Run {
+    cfg: EdgeConfigFile,
+    key: SecretKey,
+    token: String,
+}
+struct Active {
+    state: Arc<EdgeControl>,
+    run: Option<Run>,
+}
+static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
+
+fn prepare(root: &Path, ca: &str, secret: &[u8; 32], profile: &str) -> Option<()> {
+    let data: serde_json::Value = serde_json::from_str(profile).ok()?;
+    let key = SecretKey::from_bytes(secret);
+    if data["state"] != "bound"
+        || data["origin"] != LAB
+        || data["edge_id"] != key.public().to_string()
+    {
+        return None;
+    }
+    let token = data["admission"].as_str()?.to_owned();
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let field = |s: &str| {
         data[s]
             .as_str()
@@ -125,10 +178,10 @@ fn bind(root: &Path, invite: &str, ca: &str, origin: &str, terms: &str, lab: boo
     let file = EdgeConfigFile {
         version: 1,
         gateway_id: field("gateway_id")?,
-        key_path: root.join("edge.key"),
+        key_path: Default::default(),
         relay_urls: vec![],
-        controller_url: origin.into(),
-        edge_id: id,
+        controller_url: LAB.into(),
+        edge_id: key.public().to_string(),
         report_token: String::new(),
         wallet_token: String::new(),
         device_token: field("device_token")?,
@@ -149,45 +202,32 @@ fn bind(root: &Path, invite: &str, ca: &str, origin: &str, terms: &str, lab: boo
     {
         return None;
     }
-    if let Some(token) = admission {
-        if token.len() != 64 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return None;
-        }
-        fs::write(root.join("admission"), token).ok()?;
-    }
-    meow_iroh::save_edge_config_file(&root.join("edge.json"), &file).ok()
-}
 
-// Java reserves a generation synchronously before scheduling the worker. A stop
-// arriving before the worker starts must prevent it from ever dialing.
-static ACTIVE: Mutex<Option<Arc<EdgeControl>>> = Mutex::new(None);
-fn prepare(root: &Path, ca: &str) -> Option<()> {
-    let cfg = meow_iroh::load_edge_config_file(&root.join("edge.json")).ok()?;
-    if cfg.controller_url != LAB
-        || cfg.ca_cert_pem.as_deref() != Some(ca)
-        || cfg.edge_id != identity(root)?
-    {
-        return None;
-    }
     let mut slot = ACTIVE.lock().ok()?;
     if slot.is_some() {
         return None;
     }
-    let state = EdgeControl::new(cfg.edge_id, cfg.owner_id, Some(root.to_owned())).ok()?;
-    *slot = Some(state);
+    let state = EdgeControl::new(
+        file.edge_id.clone(),
+        file.owner_id.clone(),
+        Some(root.to_owned()),
+    )
+    .ok()?;
+    *slot = Some(Active {
+        state,
+        run: Some(Run {
+            cfg: file,
+            key,
+            token,
+        }),
+    });
     Some(())
 }
-async fn serve(root: &Path, state: Arc<EdgeControl>) -> Option<()> {
+async fn serve(run: Run, state: Arc<EdgeControl>) -> Option<()> {
     if APPLICATION.get().is_none() || state.is_stopped() {
         return None;
     }
-    let cfg = meow_iroh::load_edge_config_file(&root.join("edge.json")).ok()?;
-    let secret: [u8; 32] = fs::read(root.join("edge.key")).ok()?.try_into().ok()?;
-    let key = SecretKey::from_bytes(&secret);
-    let token = fs::read_to_string(root.join("admission")).ok()?;
-    if cfg.controller_url != LAB || cfg.edge_id != key.public().to_string() || token.is_empty() {
-        return None;
-    }
+    let Run { cfg, key, token } = run;
     let peer = meow_iroh::parse_endpoint_id(&cfg.gateway_id).ok()?;
     // A vanished radio cannot deliver CONNECTION_CLOSE. Negotiate a short
     // idle limit with the gateway so it releases the old stream promptly.
@@ -252,12 +292,12 @@ fn arg(env: &mut JNIEnv, value: &JString) -> Option<String> {
 }
 #[no_mangle]
 pub extern "system" fn Java_org_mewedge_standby_Host_identity(
-    mut env: JNIEnv,
+    env: JNIEnv,
     _: JClass,
-    path: JString,
+    bytes: JByteArray,
 ) -> jstring {
-    arg(&mut env, &path)
-        .and_then(|p| identity(Path::new(&p)))
+    seed(&env, &bytes)
+        .map(|key| SecretKey::from_bytes(&key).public().to_string())
         .and_then(|s| env.new_string(s).ok())
         .map_or(std::ptr::null_mut(), JString::into_raw)
 }
@@ -292,65 +332,68 @@ pub extern "system" fn Java_org_mewedge_standby_Host_terms(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_mewedge_standby_Host_enroll(
+pub extern "system" fn Java_org_mewedge_standby_Host_exchange(
     mut env: JNIEnv,
     _: JClass,
-    path: JString,
-    invite: JString,
-    cert: JString,
+    bytes: JByteArray,
     origin: JString,
-    terms: JString,
+    ca: JString,
+    params: JString,
     lab: jboolean,
-) -> jboolean {
-    let mut run = || -> Option<()> {
-        bind(
-            Path::new(&arg(&mut env, &path)?),
-            &arg(&mut env, &invite)?,
-            &arg(&mut env, &cert)?,
+) -> jstring {
+    let mut work = || {
+        exchange(
+            &*seed(&env, &bytes)?,
             &arg(&mut env, &origin)?,
-            &arg(&mut env, &terms)?,
+            &arg(&mut env, &ca)?,
+            &arg(&mut env, &params)?,
             lab == 1,
         )
     };
-    run().is_some().into()
+    work()
+        .and_then(|s| env.new_string(s).ok())
+        .map_or(std::ptr::null_mut(), JString::into_raw)
 }
-
 #[no_mangle]
 pub extern "system" fn Java_org_mewedge_standby_Host_prepare(
     mut env: JNIEnv,
     _: JClass,
     path: JString,
     cert: JString,
+    bytes: JByteArray,
+    profile: JString,
 ) -> jboolean {
-    let mut run =
-        || -> Option<()> { prepare(Path::new(&arg(&mut env, &path)?), &arg(&mut env, &cert)?) };
-    run().is_some().into()
+    let mut work = || {
+        prepare(
+            Path::new(&arg(&mut env, &path)?),
+            &arg(&mut env, &cert)?,
+            &*seed(&env, &bytes)?,
+            &arg(&mut env, &profile)?,
+        )
+    };
+    work().is_some().into()
 }
-
 #[no_mangle]
 pub extern "system" fn Java_org_mewedge_standby_Host_stop(_: JNIEnv, _: JClass) {
     if let Ok(slot) = ACTIVE.lock() {
         if let Some(s) = slot.as_ref() {
-            s.stop();
+            s.state.stop();
         }
     }
 }
 #[no_mangle]
-pub extern "system" fn Java_org_mewedge_standby_Host_run(
-    mut env: JNIEnv,
-    _: JClass,
-    path: JString,
-) {
-    let state = ACTIVE.lock().ok().and_then(|s| s.clone());
-    if let Some(state) = state {
-        if let (Some(p), Ok(rt)) = (
-            arg(&mut env, &path),
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build(),
-        ) {
-            rt.block_on(serve(Path::new(&p), Arc::clone(&state)));
+pub extern "system" fn Java_org_mewedge_standby_Host_run(_: JNIEnv, _: JClass) {
+    let reserved = ACTIVE.lock().ok().and_then(|mut slot| {
+        let a = slot.as_mut()?;
+        Some((Arc::clone(&a.state), a.run.take()?))
+    });
+    if let Some((state, run)) = reserved {
+        if let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+        {
+            rt.block_on(serve(run, Arc::clone(&state)));
         }
         state.stop();
         if let Ok(mut slot) = ACTIVE.lock() {

@@ -7,12 +7,11 @@ import android.net.*;
 import android.os.*;
 import android.view.*;
 import android.widget.*;
-import java.io.File;
 
 /** Signed binding on a dedicated origin. Only the emulator flavor declares a relay service. */
 public final class LabActivity extends Activity {
     private final Handler main = new Handler(Looper.getMainLooper());
-    private String root, origin, terms;
+    private String origin, terms;
     private boolean lab;
     private TextView versions;
     private Button loadTerms;
@@ -20,6 +19,7 @@ public final class LabActivity extends Activity {
     private LinkProperties approvedLinks;
     private ConnectivityManager cm;
     private CheckBox consent;
+    private TextView key;
     private TextView status, network;
     private Button action, forget;
     private EditText invite;
@@ -53,7 +53,7 @@ public final class LabActivity extends Activity {
         }
     };
     private boolean bound() {
-        return new File(root, "edge.json").isFile();
+        return Device.state.equals("bound");
     }
     private void reset() {
         approved = null;
@@ -67,19 +67,101 @@ public final class LabActivity extends Activity {
         if (n == null || !n.equals(approved) || approvedLinks == null
             || !approvedLinks.equals(cm.getLinkProperties(n)) || busy)
             reset();
-        status.setText(TransferService.message.isEmpty() ? (bound ? "设备已绑定" : "等待绑定设备")
-                                                         : TransferService.message);
+        boolean fresh = Device.state.equals("new"), pending = Device.state.equals("pending"),
+                locked = Device.state.equals("locked");
+        String prompt = bound ? "设备已绑定"
+            : pending         ? "绑定待确认"
+            : fresh           ? "等待绑定设备"
+                              : "注销待确认，转发已禁用";
+        status.setText(locked                       ? "设备密钥不可用，请在门户撤销旧设备"
+                : TransferService.message.isEmpty() ? prompt
+                                                    : TransferService.message);
+        if (!Device.id.contentEquals(key.getText()))
+            key.setText(Device.id);
         network.setText(
             n == null ? "请检查电源、温度及非计费 Wi-Fi" : "Wi-Fi 已验证   ·   已接电   ·   温度正常");
-        invite.setVisibility(bound ? View.GONE : View.VISIBLE);
-        loadTerms.setVisibility(!bound && terms == null ? View.VISIBLE : View.GONE);
+        invite.setVisibility(fresh ? View.VISIBLE : View.GONE);
+        loadTerms.setVisibility(fresh && terms == null ? View.VISIBLE : View.GONE);
         loadTerms.setEnabled(!busy && n != null);
-        consent.setVisibility(bound && !lab ? View.GONE : View.VISIBLE);
-        action.setVisibility(bound && !lab ? View.GONE : View.VISIBLE);
+        boolean show = fresh || pending || (bound && lab);
+        consent.setVisibility(show && !pending ? View.VISIBLE : View.GONE);
+        action.setVisibility(show ? View.VISIBLE : View.GONE);
         consent.setEnabled(n != null && !busy && (bound || terms != null));
-        action.setText(running ? "立即停止" : bound ? "开始隔离转发" : "确认绑定本机");
-        action.setEnabled(running || (!busy && approved != null && consent.isChecked()));
-        forget.setVisibility(bound && !busy ? View.VISIBLE : View.GONE);
+        action.setText(running ? "立即停止"
+                : pending      ? "恢复绑定"
+                : bound        ? "开始隔离转发"
+                               : "确认绑定本机");
+        action.setEnabled(
+            running || (!busy && n != null && (pending || (approved != null && consent.isChecked()))));
+        forget.setVisibility(
+            !busy && (bound || locked || Device.state.equals("revoking")) ? View.VISIBLE : View.GONE);
+        forget.setText(locked ? "清除不可用的本地数据" : bound ? "注销本机" : "重试注销");
+    }
+    private void change(Network n, String command, String code) {
+        if (TransferService.busy)
+            return;
+        if (n == null || !n.equals(Host.ready(this)) || !cm.bindProcessToNetwork(n)) {
+            if (command.equals("unregister")) {
+                reset();
+                try {
+                    Device.queueWithdrawal(new Vault(this));
+                    TransferService.message = "注销待确认，转发已禁用。请接电并连接非计费 Wi-Fi 后重试";
+                } catch (Exception e) {
+                    TransferService.message = "注销未完成，请在门户撤销";
+                }
+                Device.refresh(this);
+                refresh();
+                return;
+            }
+            TransferService.message = "请连接可用的非计费 Wi-Fi 并检查电源";
+            return;
+        }
+        reset();
+        TransferService.busy = true;
+        TransferService.message = "正在确认设备状态";
+        invite.setText("");
+        String accepted = terms;
+        refresh();
+        new Thread(() -> {
+            String result = Device.change(getApplicationContext(), command, code, accepted, lab);
+            main.post(() -> {
+                cm.bindProcessToNetwork(null);
+                Device.refresh(this);
+                TransferService.busy = false;
+                TransferService.message = result;
+                if (Device.state.equals("new")) {
+                    terms = null;
+                    versions.setText("");
+                }
+                refresh();
+            });
+        }, "device").start();
+    }
+    private void withdraw() {
+        if (TransferService.busy)
+            return;
+        boolean locked = Device.state.equals("locked");
+        new AlertDialog.Builder(this)
+            .setMessage(locked ? "无法使用本机密钥。清除后请务必在门户撤销旧设备。"
+                               : "确认停止本机贡献并撤销服务端授权？注销后再次绑定需新绑定码。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton(locked ? "仅清除本地" : "确认注销",
+                (d, w) -> {
+                    if (TransferService.busy)
+                        return;
+                    if (!locked) {
+                        change(Host.ready(this), "unregister", "");
+                        return;
+                    }
+                    try {
+                        new Vault(this).erase();
+                        TransferService.message = "本地已清除，请在门户撤销旧设备";
+                        recreate();
+                    } catch (Exception e) {
+                        TransferService.message = "清除失败";
+                    }
+                })
+            .show();
     }
     private void requestTerms() {
         Network n = Host.ready(this);
@@ -113,6 +195,10 @@ public final class LabActivity extends Activity {
             return;
         }
         Network n = Host.ready(this);
+        if (Device.state.equals("pending")) {
+            change(n, "recover", "");
+            return;
+        }
         if (n == null || !n.equals(approved) || approvedLinks == null
             || !approvedLinks.equals(cm.getLinkProperties(n)) || !consent.isChecked()
             || TransferService.busy) {
@@ -128,10 +214,14 @@ public final class LabActivity extends Activity {
                 requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, 1);
                 return;
             }
-            startForegroundService(new Intent(this, TransferService.class)
-                                       .setAction("start")
-                                       .putExtra("links", snapshot)
-                                       .putExtra("wifi", n.getNetworkHandle()));
+            try {
+                startForegroundService(new Intent(this, TransferService.class)
+                                           .setAction("start")
+                                           .putExtra("links", snapshot)
+                                           .putExtra("wifi", n.getNetworkHandle()));
+            } catch (IllegalStateException | SecurityException e) {
+                TransferService.message = "请回到前台并检查系统限制";
+            }
             return;
         }
         if (terms == null)
@@ -141,26 +231,7 @@ public final class LabActivity extends Activity {
             invite.setError("请输入本机专属邀请码");
             return;
         }
-        if (!cm.bindProcessToNetwork(n)) {
-            TransferService.message = "无法锁定 Wi-Fi";
-            return;
-        }
-        TransferService.busy = true;
-        TransferService.message = "正在绑定";
-        invite.setText("");
-        refresh();
-        new Thread(() -> {
-            boolean ok = Host.enroll(root, code, Host.ca(this), origin, terms, lab);
-            main.post(() -> {
-                cm.bindProcessToNetwork(null);
-                TransferService.busy = false;
-                TransferService.message = ok ? "设备已绑定" : "绑定失败，请重新读取协议并核对绑定码";
-                if (!ok) {
-                    terms = null;
-                    versions.setText("");
-                }
-            });
-        }, "join").start();
+        change(n, "bind", code);
     }
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
@@ -185,7 +256,8 @@ public final class LabActivity extends Activity {
             finish();
             return;
         }
-        root = Host.directory(this);
+        if (!TransferService.busy)
+            Device.refresh(this);
         int ink = 0xff103b37, green = 0xff00775c;
         ScrollView view = new ScrollView(this);
         view.setBackgroundColor(0xfff2f6f5);
@@ -199,12 +271,7 @@ public final class LabActivity extends Activity {
         status.setTypeface(null, 1);
         network = text(page, "", 14, green);
         text(page, "本机标识   ·   在门户选择 Android 设备获取绑定码", 14, ink);
-        String id = Host.identity(root);
-        if (id == null) {
-            finish();
-            return;
-        }
-        TextView key = text(page, id, 14, ink);
+        key = text(page, Device.id, 14, ink);
         key.setTextIsSelectable(true);
         invite = new EditText(this);
         invite.setHint("本机专属邀请码");
@@ -239,28 +306,8 @@ public final class LabActivity extends Activity {
         action.setBackgroundTintList(android.content.res.ColorStateList.valueOf(green));
         action.setTextColor(Color.WHITE);
         forget = new Button(this);
-        forget.setText("清除本机绑定");
         page.addView(forget);
-        forget.setOnClickListener(v
-            -> new AlertDialog.Builder(this)
-                   .setMessage("本地凭据将清除，服务端授权需在门户另行撤销。")
-                   .setNegativeButton("取消", null)
-                   .setPositiveButton("清除",
-                       (d, which) -> {
-                           if (TransferService.busy)
-                               return;
-                           reset();
-                           for (String file : new String[] {"edge.json", "admission", "edge.key"}) {
-                               File f = new File(root, file);
-                               if (f.exists() && !f.delete()) {
-                                   TransferService.message = "清除失败";
-                                   return;
-                               }
-                           }
-                           TransferService.message = "";
-                           recreate();
-                       })
-                   .show());
+        forget.setOnClickListener(v -> withdraw());
         setContentView(view);
     }
     @Override

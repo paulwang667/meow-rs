@@ -727,12 +727,21 @@ async fn household_pause_survives_restart_without_restoring_runtime_observations
 
 #[tokio::test]
 async fn android_code_requires_device_signature_and_cannot_issue_a_wallet() {
+    android_device_flow(false).await;
+}
+
+#[tokio::test]
+async fn android_precommitted_credential_recovers_after_restart_and_withdraws() {
+    android_device_flow(true).await;
+}
+
+async fn android_device_flow(v2: bool) {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(dir.path());
     let exp = &mut cfg.billing.as_mut().unwrap().experience;
     exp.self_invite_gateway_id = Some(GATEWAY.into());
     exp.self_invite_min_account_age_ms = 0;
-    let (state, billing) = build_all(cfg).await;
+    let (state, billing) = build_all(cfg.clone()).await;
     let router = mount(&state, &billing);
     let (_, session, _) = join_and_pair(&router).await;
     let key = dir.path().join("edge.key");
@@ -785,9 +794,16 @@ async fn android_code_requires_device_signature_and_cannot_issue_a_wallet() {
         terms["agreement_version"].as_str().unwrap(),
         terms["terms_version"].as_str().unwrap(),
     );
+    let proposed = format!("and-{}", "3f".repeat(32));
+    let signed = if v2 {
+        signed.with_credential(&secret, &proposed)
+    } else {
+        signed
+    };
     let valid = serde_json::to_value(signed).unwrap();
     for (field, wrong) in [
         ("endpoint_id", json!("ab".repeat(32))),
+        ("credential", json!(format!("and-{}", "a3".repeat(32)))),
         ("terms_version", json!("stale")),
         ("accepts_tos", json!(false)),
     ] {
@@ -830,12 +846,69 @@ async fn android_code_requires_device_signature_and_cannot_issue_a_wallet() {
         "/api/v1/account/edge-heartbeat",
         Some(token),
         None,
-        Some(beat),
+        Some(beat.clone()),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ack["edge_id"], id);
     assert!(token.starts_with("and-"));
+    assert_eq!(token == proposed, v2);
+    drop((state, billing, router));
+    let (state, billing) = build_all(cfg).await;
+    let router = mount(&state, &billing);
+    let control = "/api/v1/account/android-device";
+    let command = |action: &str| {
+        serde_json::to_value(meow_common::android_binding::Command::signed(
+            &secret, token, action,
+        ))
+        .unwrap()
+    };
+    let recover = command("recover");
+    let request = |msg| call(&router, "POST", control, Some(token), None, Some(msg));
+    let other = meow_common::android_binding::Command::signed(&[63u8; 32], token, "unregister");
+    assert!(!request(serde_json::to_value(other).unwrap())
+        .await
+        .0
+        .is_success());
+    let mut altered = recover.clone();
+    altered["action"] = json!("unregister");
+    assert!(!request(altered).await.0.is_success());
+    assert!(!call(
+        &router,
+        "POST",
+        control,
+        Some(&session),
+        None,
+        Some(recover.clone())
+    )
+    .await
+    .0
+    .is_success());
+    let (status, restored, _) = request(recover.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(restored["edge_id"], id);
+    assert_eq!(restored["gateway_id"], bound["gateway_id"]);
+    assert!(restored.get("device_token").is_none());
+    assert_eq!(restored["dispatch"], false);
+    assert_eq!(restored["credit"], false);
+    let before = billing.ledger.counters().seq;
+    for _ in 0..2 {
+        let (status, result, _) = request(command("unregister")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["unregistered"], true);
+    }
+    assert!(!request(recover).await.0.is_success());
+    let (status, _, _) = call(
+        &router,
+        "POST",
+        "/api/v1/account/edge-heartbeat",
+        Some(token),
+        None,
+        Some(beat),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(billing.ledger.counters().seq, before);
     assert!(!call(&router, "POST", path, None, None, Some(valid))
         .await
         .0

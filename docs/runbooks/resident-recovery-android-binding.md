@@ -2,6 +2,8 @@
 
 2026-12-31 · P3 基线 `667030f6` · [实施计划](../specs/edge-device-expansion-plan.md) · [上轮环境和构建方法](resident-android-live.md)
 
+本页保留 `664414fa` 的历史结果。当前长稳进程、密钥存储及注销恢复请查阅[后续记录](resident-seven-day-android-lifecycle.md)。
+
 本轮使用 Mac、专用 Docker Compose 内网和 Android 15 ARM64 模拟器。控制器和门户使用临时账号，不导入 P1 凭据或路径。没有开放正式调度、主备接管和积分结算。这里只记录本轮隔离结果。
 
 ## M4 恢复规则

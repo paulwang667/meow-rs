@@ -53,3 +53,16 @@ fi
 "$tools/apksigner" sign --ks "$key" --ks-pass pass:android --out "$apk" "$work/aligned.apk"
 "$tools/apksigner" verify "$apk"
 "$tools/aapt2" dump permissions "$apk"
+
+# A separate, opt-in instrumentation APK. No diagnostic components in the app.
+if [ "${M5_VAULT_TEST:-0}" = 1 ]; then
+  test -n "${M5_LAB_CA:-}"
+  mkdir "$work/probe" "$work/dex"
+  javac --release 11 -encoding UTF-8 -classpath "$platform:$work/classes" -d "$work/probe" tests/VaultTest.java
+  "$tools/d8" --min-api 34 --lib "$platform" --classpath "$work/classes" --output "$work/dex" "$work/probe/org/mewedge/standby/VaultTest.class"
+  "$tools/aapt2" link -I "$platform" --manifest tests/VaultManifest.xml -o "$work/dex/probe.apk"
+  (cd "$work/dex" && zip -q probe.apk classes.dex)
+  "$tools/zipalign" -f 4 "$work/dex/probe.apk" "$work/probe.apk"
+  "$tools/apksigner" sign --ks "$key" --ks-pass pass:android --out "$out/MewEdge-vault-test.apk" "$work/probe.apk"
+  "$tools/apksigner" verify "$out/MewEdge-vault-test.apk"
+fi
