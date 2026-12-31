@@ -9,6 +9,7 @@ description = "Opt-in file delivery and fixed tasks between paired iroh devices"
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 clap.workspace = true
 hex.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
@@ -24,3 +25,7 @@ tokio.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+rustls.workspace = true
+webpki-roots = "1"

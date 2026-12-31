@@ -46,6 +46,8 @@ mod edge_control;
 mod preferences;
 #[cfg(feature = "private-compute")]
 mod private_compute;
+#[cfg(feature = "collab-directory")]
+mod directory;
 
 // Return modules only in the one-time issuance response. No credentials in
 // page URLs, external image requests or third-party QR services.
@@ -78,6 +80,8 @@ pub fn account_router(state: BillingApiState) -> Router {
     let router = Router::new();
     #[cfg(feature = "private-compute")]
     let router = router.merge(private_compute::router());
+    #[cfg(feature = "collab-directory")]
+    let router = router.merge(directory::router());
     router
         .merge(edge_control::router())
         .merge(preferences::router())

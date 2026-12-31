@@ -19,7 +19,10 @@ use serde_json::json;
 use std::{net::SocketAddr, path::Path, sync::Arc};
 use tokio::task::JoinHandle;
 
+use crate::directory::Directory;
 struct Link {
+    history: Mutex<std::collections::VecDeque<serde_json::Value>>,
+    account_device: Option<String>,
     peer: EndpointId,
     code: String,
     nonce: String,
@@ -45,12 +48,25 @@ struct App {
     code: String,
     root: tempfile::TempDir,
     active: Mutex<Option<Arc<Link>>>,
+    directory: tokio::sync::Mutex<Option<Directory>>,
 }
 
 impl App {
     fn unlink(&self) {
         if let Some(link) = self.active.lock().take() {
             link.receiver.stop();
+        }
+    }
+    fn check_trust(&self, dir: &Directory) {
+        let mut active = self.active.lock();
+        if active.as_ref().is_some_and(|l| {
+            l.account_device
+                .as_ref()
+                .is_some_and(|id| !dir.allows(id, &l.code))
+        }) {
+            if let Some(link) = active.take() {
+                link.receiver.stop();
+            }
         }
     }
     async fn handle(&self, req: Request) -> Result<Response> {
@@ -65,6 +81,35 @@ impl App {
         let op = field("x-op");
         let nonce = field("x-session");
         let id = field("x-id");
+        if op == "associate" {
+            let registration = serde_json::from_slice(&to_bytes(req.into_body(), 2048).await?)?;
+            let mut guard = self.directory.lock().await;
+            ensure!(
+                guard.is_none() && self.active.lock().is_none(),
+                "请先结束已有会话"
+            );
+            *guard = Some(Directory::claim(registration, &self.code).await?);
+            return Ok(Json(json!({})).into_response());
+        }
+        if matches!(op.as_str(), "directory" | "trust" | "untrust" | "leave") {
+            let mut guard = self.directory.lock().await;
+            if op == "leave" {
+                if let Some(d) = guard.take() {
+                    self.unlink();
+                    let _ = d.post(json!({"action":"leave"})).await;
+                }
+                return Ok(Json(json!({})).into_response());
+            }
+            if let Some(d) = guard.as_mut() {
+                if op != "directory" {
+                    d.sync(json!({"action":"trust","id":id,"allow":op=="trust"}))
+                        .await?;
+                    self.check_trust(d);
+                }
+                return Ok(Json(json!({"linked":true,"devices":d.devices,"active":self.active.lock().is_some()})).into_response());
+            }
+            return Ok(Json(json!({"linked":false,"devices":[]})).into_response());
+        }
         if op == "info" {
             let active = self.active.lock();
             return Ok(Json(
@@ -75,6 +120,15 @@ impl App {
         }
         if op == "pair" {
             let code = field("x-peer");
+            let mut guard = self.directory.lock().await;
+            let account_device = if let Some(d) = guard.as_mut() {
+                d.sync(json!({"action":"sync"})).await?;
+                ensure!(d.allows(&id, &code), "双方尚未互相信任");
+                Some(id)
+            } else {
+                ensure!(id.is_empty(), "请重新关联账户");
+                None
+            };
             let compute = field("x-compute") == "1";
             let files = field("x-files") == "1";
             let (peer, socket) = code.split_once('@').context("invalid device code")?;
@@ -92,7 +146,9 @@ impl App {
             ensure!(active.is_none(), "disconnect first");
             let session = new_id();
             *active = Some(Arc::new(Link {
+                history: Mutex::default(),
                 peer,
+                account_device,
                 code,
                 nonce: session.clone(),
                 receiver,
@@ -124,6 +180,18 @@ impl App {
 async fn operate(link: &Link, op: &str, id: &str, req: Request) -> Result<Response> {
     let client = &link.client;
     let jobs = || link.receiver.jobs.as_ref().context("tasks disabled");
+    let headers = req.headers().clone();
+    let field = |key: &str| {
+        headers
+            .get(key)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let digest = field("x-sha256");
+    let length = field("x-length");
+    let at = field("x-offset");
+    let batch = field("x-batch");
     let reply = match op {
         "snapshot" => {
             let tasks = link
@@ -132,7 +200,21 @@ async fn operate(link: &Link, op: &str, id: &str, req: Request) -> Result<Respon
                 .as_ref()
                 .map(|j| j.snapshot())
                 .unwrap_or_default();
-            return Ok(Json(json!({"tasks":tasks,"files":&*link.receiver.files.lock(),"compute":link.receiver.jobs.is_some()})).into_response());
+            return Ok(Json(json!({"tasks":tasks,"history":&*link.history.lock(),"transfers":link.receiver.transfers.lock().snapshot(),"files":&*link.receiver.files.lock(),"compute":link.receiver.jobs.is_some()})).into_response());
+        }
+        "resume" | "append" => {
+            let file = wire::Blob {
+                bytes: length.parse()?,
+                sha256: digest,
+            };
+            let offset = if op == "append" {
+                Some(at.parse()?)
+            } else {
+                None
+            };
+            client
+                .transfer(file, offset, &to_bytes(req.into_body(), wire::CHUNK).await?)
+                .await?
         }
         "send" => {
             client
@@ -173,6 +255,27 @@ async fn operate(link: &Link, op: &str, id: &str, req: Request) -> Result<Respon
             }
         }
     };
+    if let wire::Reply::Task { id, state } = &reply {
+        let mut log = link.history.lock();
+        if op == "submit" {
+            if log.len() >= 64 {
+                log.pop_front();
+            }
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis();
+            log.push_back(json!({"id":id,"state":state,"time":time,"batch":batch.chars().take(36).collect::<String>()}));
+        } else if op != "stop" {
+            if let Some(item) = log.iter_mut().find(|i| i["id"] == *id) {
+                if matches!(
+                    item["state"].as_str(),
+                    Some("queued" | "running" | "cancelling")
+                ) {
+                    item["state"] = json!(state);
+                }
+            }
+        }
+    }
     Ok(Json(reply).into_response())
 }
 async fn api(State(app): State<Arc<App>>, req: Request) -> Response {
@@ -199,12 +302,14 @@ pub struct Panel {
     app: Arc<App>,
     web: JoinHandle<()>,
     listener: JoinHandle<()>,
+    monitor: JoinHandle<()>,
 }
 impl Drop for Panel {
     fn drop(&mut self) {
         self.app.unlink();
         self.web.abort();
         self.listener.abort();
+        self.monitor.abort();
     }
 }
 
@@ -226,7 +331,23 @@ pub async fn start(mut bind: SocketAddr, root: &Path) -> Result<(String, Panel)>
         bind,
         code: format!("{}@{}", ep.id(), addr),
         root: tempfile::tempdir_in(root)?,
+        directory: tokio::sync::Mutex::new(None),
         active: Mutex::default(),
+    });
+    let owner = Arc::clone(&app);
+    let monitor = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let mut guard = owner.directory.lock().await;
+            if let Some(d) = guard.as_mut() {
+                if d.sync(json!({"action":"sync"})).await.is_err() {
+                    owner.unlink();
+                    *guard = None;
+                } else {
+                    owner.check_trust(d);
+                }
+            }
+        }
     });
     let url = format!("http://{}/#{}", app.host, app.secret);
     let state = Arc::clone(&app);
@@ -247,5 +368,13 @@ pub async fn start(mut bind: SocketAddr, root: &Path) -> Result<(String, Panel)>
     let web = tokio::spawn(async move {
         let _ = axum::serve(tcp, router).await;
     });
-    Ok((url, Panel { app, web, listener }))
+    Ok((
+        url,
+        Panel {
+            app,
+            web,
+            listener,
+            monitor,
+        },
+    ))
 }

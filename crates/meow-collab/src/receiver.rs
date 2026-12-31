@@ -27,6 +27,7 @@ pub fn save(dest: &Path, data: &[u8]) -> Result<()> {
 }
 
 pub(crate) struct Receiver {
+    pub(crate) transfers: parking_lot::Mutex<crate::transfer::Transfers>,
     pub(crate) files: parking_lot::Mutex<Vec<serde_json::Value>>,
     pub(crate) closed: tokio::sync::watch::Sender<bool>,
     inbox: Option<PathBuf>,
@@ -42,6 +43,7 @@ impl Receiver {
         }
         Ok(Arc::new(Self {
             files: parking_lot::Mutex::default(),
+            transfers: parking_lot::Mutex::default(),
             closed: tokio::sync::watch::channel(false).0,
             inbox,
             remaining: AtomicUsize::new(256 << 20),
@@ -56,9 +58,39 @@ impl Receiver {
         }
     }
 
-    async fn dispatch(&self, rx: &mut RecvStream) -> Result<(Reply, Vec<u8>)> {
+    async fn dispatch(self: &Arc<Self>, rx: &mut RecvStream) -> Result<(Reply, Vec<u8>)> {
         let request: Request = wire::header(rx).await?;
         let response = match request {
+            operation @ (Request::Resume { .. } | Request::Append { .. }) => {
+                let dir = self.inbox.clone().context("file delivery disabled")?;
+                let _permit = self.uploads.try_acquire().context("busy")?;
+                let (file, chunk) = match operation {
+                    Request::Resume { file } => {
+                        wire::payload(rx, None, 0).await?;
+                        (file, None)
+                    }
+                    Request::Append {
+                        file,
+                        offset,
+                        chunk,
+                    } => {
+                        let body = wire::payload(rx, Some(&chunk), wire::CHUNK).await?;
+                        (file, Some((offset, body)))
+                    }
+                    _ => unreachable!(),
+                };
+                let owner = Arc::clone(self);
+                tokio::task::spawn_blocking(move||{
+                    let ack=owner.transfers.lock().receive(&dir,&owner.remaining,file,chunk)?;
+                    if let Reply::Saved{id,file}=&ack{
+                        let mut records=owner.files.lock();
+                        if !records.iter().any(|f|f["id"]==*id){
+                            records.push(serde_json::json!({"id":id,"bytes":file.bytes,"sha256":file.sha256}));
+                        }
+                    }
+                    Ok::<_,anyhow::Error>(ack)
+                }).await??
+            }
             Request::Send { file } => {
                 let dir = self.inbox.as_ref().context("file delivery disabled")?;
                 let _permit = self.uploads.try_acquire().context("busy")?;
@@ -94,7 +126,7 @@ impl Receiver {
                     Request::Status { id } => jobs.status(id)?,
                     Request::Cancel { id } => jobs.cancel(id).await?,
                     Request::Fetch { id } => return jobs.fetch(id),
-                    Request::Send { .. } => unreachable!(),
+                    _ => unreachable!(),
                 }
             }
         };

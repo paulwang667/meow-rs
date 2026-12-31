@@ -76,6 +76,24 @@ impl Client {
             .0)
     }
 
+    pub async fn transfer(&self, file: Blob, offset: Option<usize>, bytes: &[u8]) -> Result<Reply> {
+        ensure!(
+            file.bytes <= wire::FILE && bytes.len() <= wire::CHUNK,
+            "file too large"
+        );
+        let request = if let Some(offset) = offset {
+            Request::Append {
+                file,
+                offset,
+                chunk: Blob::new(bytes),
+            }
+        } else {
+            ensure!(bytes.is_empty(), "unexpected payload");
+            Request::Resume { file }
+        };
+        Ok(self.call(request, bytes).await?.0)
+    }
+
     pub async fn submit(&self, image: &[u8]) -> Result<Reply> {
         ensure!(image.len() <= wire::INPUT, "image too large");
         Ok(self
@@ -122,6 +140,16 @@ impl Client {
         let mut result = None;
         match (&req, &reply) {
             (_, Reply::Error { reason }) => bail!("peer rejected request: {reason}"),
+            (
+                Request::Resume { file } | Request::Append { file, .. },
+                Reply::Progress {
+                    file: ack, offset, ..
+                },
+            ) if file == ack && *offset < file.bytes => {}
+            (
+                Request::Resume { file } | Request::Append { file, .. },
+                Reply::Saved { file: ack, .. },
+            ) if file == ack => {}
             (Request::Send { file }, Reply::Saved { file: ack, .. }) if file == ack => {}
             (Request::Thumbnail { .. }, Reply::Task { .. }) => {}
             (Request::Status { id } | Request::Cancel { id }, Reply::Task { id: ack, .. })
@@ -137,6 +165,8 @@ impl Client {
     }
 }
 
+mod directory;
 pub mod jobs;
 pub mod panel;
 pub mod receiver;
+mod transfer;

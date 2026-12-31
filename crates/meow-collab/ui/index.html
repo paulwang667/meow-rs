@@ -21,10 +21,23 @@ label{display:block}input[type=checkbox]{width:18px;height:18px;vertical-align:m
 .item button{font-size:14px;padding:7px 12px}#notice{color:#074f49;overflow-wrap:anywhere}#notice.error{color:#a5382c}
 [hidden]{display:none!important}#identity{word-break:break-all}#selected{overflow-wrap:anywhere}input[type=file]{padding:14px;border-style:dashed;background:#f7fafa}
 @media(max-width:700px){.grid{grid-template-columns:100%}main{padding:16px 12px}section{padding:16px}h1{font-size:22px}input,textarea,select{font-size:16px}header{margin-bottom:14px}.line{gap:8px}}
+progress{display:block;accent-color:#076e62;width:100%;height:12px}
+#trusted .item{display:grid;gap:6px}#trusted button{justify-self:start}
+#accountStatus{overflow-wrap:anywhere;color:#076e62}#progressText{font-variant-numeric:tabular-nums}
 </style><script defer src="/panel.js"></script></head><body><main>
 <header><div><b>MewEdge</b><h1>设备协同</h1></div><span id="badge">等待选择设备</span></header>
 <div class="grid"><div class="stack">
-<section><div class="line"><h2>本机设备码</h2><button id="copy">复制</button></div>
+<section><h2>同账户设备</h2>
+<div id="registration" class="stack">
+<small>从账户门户获取一次性协同关联码。仅在本人可信设备上使用。</small>
+<input id="origin" inputmode="url" placeholder="HTTPS 门户地址" autocomplete="off">
+<input id="alias" placeholder="本机名称，例如书房电脑" maxlength="24">
+<input id="ticket" type="password" placeholder="一次性关联码" autocomplete="off">
+<button id="associate">关联本机</button></div>
+<p id="accountStatus" role="status"></p>
+<div class="stack" id="trusted"></div><button hidden id="leave">解除本机关联</button>
+</section>
+<section id="manual"><div class="line"><h2>本机设备码</h2><button id="copy">复制</button></div>
 <textarea id="identity" rows="3" readonly aria-label="本机设备码"></textarea>
 <p class="hint">通过可信渠道交换设备码，双方都需选择对方。请保持同一 Wi-Fi。</p></section>
 <section id="setup"><h2>选择设备</h2>
@@ -39,11 +52,14 @@ label{display:block}input[type=checkbox]{width:18px;height:18px;vertical-align:m
 <p class="hint">断开将清除本机临时收件和结果。请先保存需要的文件。</p>
 <button id="disconnect" class="danger">断开并清除</button></section>
 </div><div class="stack">
-<section><h2>传送文件</h2><p class="hint">文件最大 32 MiB。提交缩略图任务时，请选 4 MiB 以内的 JPEG 或 PNG，由已授权的电脑处理。</p>
-<input type="file" id="upload" disabled>
+<section><h2>传送文件</h2><p class="hint">每批最多 8 个文件，单个最大 32 MiB。提交缩略图任务时，请选 4 MiB 以内的 JPEG 或 PNG，由已授权的电脑处理。</p>
+<input type="file" id="upload" multiple disabled>
 <div class="line"><button class="primary" id="send" disabled>发送文件</button><button id="submit" disabled>生成缩略图</button></div>
+<div id="progressBox" hidden><progress id="progress" max="1" value="0"></progress>
+<div class="line"><small id="progressText"></small><button id="pause">暂停传输</button></div></div>
 <p id="notice" role="status"></p></section>
 <section><div class="line"><h2>任务与结果</h2><span class="pill" id="count">0</span></div>
+<details><summary>本次会话的提交历史</summary><div id="archive" class="stack"></div></details>
 <p id="noJobs" class="hint">暂无任务。完成后可预览和保存，结果保留约 10 分钟。</p><div id="jobs" class="stack"></div></section>
-<section><h2>文件收发</h2><p id="empty" class="hint">本次会话暂无文件。请核对来源后再保存。</p><div id="history" class="stack"></div></section>
+<section><h2>文件收发</h2><div id="incoming"></div><p id="empty" class="hint">本次会话暂无文件。请核对来源后再保存。</p><div id="history" class="stack"></div></section>
 </div></div></main></body></html>

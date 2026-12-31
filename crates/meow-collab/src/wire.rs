@@ -4,12 +4,13 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const ALPN: &[u8] = b"meow/collab/1";
+pub const CHUNK: usize = 256 << 10;
 pub const FILE: usize = 32 << 20;
 pub const INPUT: usize = 4 << 20;
 pub const OUTPUT: usize = 512 << 10;
 const HEADER: usize = 2048;
 
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Blob {
     pub bytes: usize,
@@ -34,11 +35,29 @@ impl Blob {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    Send { file: Blob },
-    Thumbnail { image: Blob },
-    Status { id: String },
-    Cancel { id: String },
-    Fetch { id: String },
+    Resume {
+        file: Blob,
+    },
+    Append {
+        file: Blob,
+        offset: usize,
+        chunk: Blob,
+    },
+    Send {
+        file: Blob,
+    },
+    Thumbnail {
+        image: Blob,
+    },
+    Status {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
+    Fetch {
+        id: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,10 +74,26 @@ pub enum State {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
-    Saved { id: String, file: Blob },
-    Task { id: String, state: State },
-    Result { id: String, jpeg: Blob },
-    Error { reason: String },
+    Progress {
+        id: String,
+        file: Blob,
+        offset: usize,
+    },
+    Saved {
+        id: String,
+        file: Blob,
+    },
+    Task {
+        id: String,
+        state: State,
+    },
+    Result {
+        id: String,
+        jpeg: Blob,
+    },
+    Error {
+        reason: String,
+    },
 }
 
 pub async fn write(tx: &mut SendStream, header: &impl Serialize, body: &[u8]) -> Result<()> {

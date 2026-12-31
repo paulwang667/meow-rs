@@ -86,7 +86,8 @@ public final class Main extends Activity {
                 if(chooser!=null) chooser.onReceiveValue(null);
                 chooser=cb;
                 startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
-                    .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),1);
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                    .putExtra(Intent.EXTRA_ALLOW_MULTIPLE,params.getMode()==FileChooserParams.MODE_OPEN_MULTIPLE),1);
                 return true;
             }
         });
@@ -119,7 +120,21 @@ public final class Main extends Activity {
         Uri uri=result==RESULT_OK && data!=null?data.getData():null;
         if(uri!=null && !"content".equals(uri.getScheme())) uri=null;
         if(request==1 && chooser!=null){
-            chooser.onReceiveValue(uri==null?null:new Uri[]{uri}); chooser=null;
+            Uri[] selected=uri==null?null:new Uri[]{uri};
+            ClipData items=result==RESULT_OK && data!=null?data.getClipData():null;
+            if(items!=null){
+                int count=items.getItemCount();
+                selected=null;
+                if(count<=8){
+                    selected=new Uri[count];
+                    for(int i=0;i<count;i++){
+                        Uri item=items.getItemAt(i).getUri();
+                        if(item==null || !"content".equals(item.getScheme())){selected=null;break;}
+                        selected[i]=item;
+                    }
+                }else message("每批最多 8 个文件");
+            }
+            chooser.onReceiveValue(selected); chooser=null;
         }
         if(request==2){
             saving=false;

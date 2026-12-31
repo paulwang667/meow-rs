@@ -2,6 +2,8 @@
 
 2026-12-31 · P3 基线 `d0f4bcdf` · [协议与命令行](iroh-collaboration.md) · [实施计划](../specs/edge-device-expansion-plan.md)
 
+> 当前版本新增[同账户设备目录、互信、续传和批量任务](iroh-account-collaboration.md)。下文保留手动交换设备码的基础流程。
+
 ## 使用方式
 
 1. 两台本人设备使用可直连的 Wi-Fi。桌面版进入「查看明细 → 局域网设备协同」，填本机私网 IPv4，点「打开协同面板」。也可以单独运行 `target/debug/meow-collab --bind "$MAC_WIFI:0" panel`，在本机浏览器打开打印的网址。该网址的片段是临时管理凭据，只在本机使用，不发给对方。

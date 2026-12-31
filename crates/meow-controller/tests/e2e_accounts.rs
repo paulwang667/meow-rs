@@ -281,6 +281,16 @@ async fn join_and_pair_for(
     endpoint: &str,
     gateway: &str,
 ) -> (String, String, String) {
+    join_for_owner(router, endpoint, gateway, "owner-e2e", "subj-e2e").await
+}
+
+async fn join_for_owner(
+    router: &Router,
+    endpoint: &str,
+    gateway: &str,
+    owner: &str,
+    subject: &str,
+) -> (String, String, String) {
     let (status, invite, _) = call(
         router,
         "POST",
@@ -288,8 +298,8 @@ async fn join_and_pair_for(
         Some("admin-secret"),
         None,
         Some(json!({
-            "owner_id": "owner-e2e",
-            "subject_id": "subj-e2e",
+            "owner_id": owner,
+            "subject_id": subject,
             "bootstrap": { "gateway_id": gateway, "relay_urls": [] },
         })),
     )
@@ -960,4 +970,59 @@ async fn private_compute_access() {
     );
     assert!(!signal(&pc, poll).await.0.is_success());
     assert_eq!(before, billing.ledger.counters().seq);
+}
+
+#[cfg(feature = "collab-directory")]
+#[tokio::test]
+async fn collab_directory_is_scoped_and_single_use() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, billing) = build_all(config(root.path())).await;
+    let router = mount(&state, &billing);
+    let (dev, session, _) = join_and_pair(&router).await;
+    let (_, other, _) =
+        join_for_owner(&router, &"cc".repeat(32), GATEWAY, "owner-2", "subject-2").await;
+    let post = |token: &str, body: Value| {
+        let router = router.clone();
+        let token = token.to_owned();
+        async move {
+            call(
+                &router,
+                "POST",
+                "/api/v1/account/collab-directory",
+                Some(&token),
+                None,
+                Some(body),
+            )
+            .await
+        }
+    };
+    let ticket = json!({"action":"ticket"});
+    assert_ne!(post(&dev, ticket.clone()).await.0, StatusCode::OK);
+    let mut grants = Vec::new();
+    for (i, user) in [&session, &session, &other].into_iter().enumerate() {
+        let issued = post(user, ticket.clone()).await;
+        assert_eq!(issued.0, StatusCode::OK);
+        let t = issued.1["ticket"].as_str().unwrap();
+        let claim = json!({"action":"claim","name":"trial","code":format!("{}@127.0.0.1:{}", "ac".repeat(32),8800+i)});
+        let binding = post(t, claim.clone()).await;
+        assert_eq!(binding.0, StatusCode::OK);
+        assert_eq!(post(t, claim).await.0, StatusCode::UNAUTHORIZED);
+        grants.push(binding.1["grant"].as_str().unwrap().to_owned());
+    }
+    let sync = json!({"action":"sync"});
+    let visible = post(&grants[0], sync.clone()).await.1;
+    assert_eq!(visible["devices"].as_array().unwrap().len(), 1);
+    assert!(visible["devices"][0]["code"].is_null());
+    assert_eq!(post(&grants[2], sync.clone()).await.1["devices"], json!([]));
+    let trust = json!({"action":"trust","id":visible["devices"][0]["id"],"allow":true});
+    assert_eq!(
+        post(&grants[2], trust.clone()).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(post(&grants[0], trust).await.1["devices"][0]["code"].is_null());
+    let back = post(&grants[1], sync.clone()).await.1;
+    let allow = json!({"action":"trust","id":back["devices"][0]["id"],"allow":true});
+    assert!(post(&grants[1], allow).await.1["devices"][0]["code"].is_string());
+    post(&grants[1], json!({"action":"leave"})).await;
+    assert_eq!(post(&grants[0], sync).await.1["devices"], json!([]));
 }

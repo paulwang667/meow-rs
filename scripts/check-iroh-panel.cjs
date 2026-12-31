@@ -36,6 +36,10 @@ async function phone(){
   await once(socket,'open');
   let i=0;
   const pending=new Map();
+  socket.onclose=()=>{
+    for(const {reject} of pending.values()) reject(Error('trial WebView disconnected'));
+    pending.clear();
+  };
   socket.onmessage=e=>{
     const {id,result,error}=JSON.parse(e.data);
     if(!pending.has(id))return;
@@ -45,6 +49,7 @@ async function phone(){
     else resolve(result.result.value);
   };
   return expression=>new Promise((resolve,reject)=>{
+    if(socket.readyState!==WebSocket.OPEN)return reject(Error("trial WebView offline"));
     const id=++i;
     pending.set(id,{resolve,reject});
     socket.send(JSON.stringify({id,method:'Runtime.evaluate',params:{expression,awaitPromise:true,returnByValue:true}}));
@@ -97,8 +102,116 @@ async function task(page,large){
     el("submit").click();
   }).toString()+')('+large+')');
 }
+async function associate(view,ticket,origin,alias){
+  const registration=JSON.stringify({ticket,origin,alias});
+  await view('Object.entries('+registration+').forEach(([k,v])=>el(k).value=v);el("associate").click()');
+  try { await until(view,'linked','associate',8000); }
+  catch {throw Error('association: '+await view('el("accountStatus").textContent'));}
+}
+
+async function accountPair(fixture,mac,mobile){
+  for(const [n,page] of [mac,mobile].entries()){
+    if(await page('linked')){
+      await page('el("leave").click()');
+      await until(page,'!linked','clear association');
+    }
+    await associate(page,fixture.tickets[n],fixture.origins[n],n?'测试手机':'测试电脑');
+  }
+  for(const view of [mac,mobile]){
+    await until(view,'el("trusted").children.length===1','automatic association');
+    assert.equal(await view('deviceIds.size'),0);
+    await view('el("trusted").querySelector("button").click()');
+    await until(view,'el("trusted").firstChild.dataset.trusted==="true"','trust');
+  }
+  for(const view of [mac,mobile]){
+    await until(view,'deviceIds.size===1','mutual trust');
+    await view('el("devices").selectedIndex=1;el("devices").onchange();el("files").checked=true;el("compute").checked='+(view===mac)+';el("pair").click()');
+    await until(view,'!!session','select trusted peer');
+    assert(await view('document.documentElement.scrollWidth<=innerWidth'));
+  }
+  console.log('two independent portal tickets, automatic discovery and mutual trust OK');
+}
+
+async function extended(mac,mobile){
+  await mobile('('+function(){
+    const bytes=new Uint8Array(4194337);
+    for(let i=0;i<bytes.length;i++)bytes[i]=i%251;
+    const dt=new DataTransfer();
+    dt.items.add(new File([bytes],'resume.bin'));
+    el('upload').files=dt.files;
+    el('upload').onchange();
+    const timer=setInterval(()=>{
+      if(el('progress').value>=262144 && el('progress').value<bytes.length){
+        clearInterval(timer);el('pause').click();
+      }
+    },5);
+    el('send').click();
+  }.toString()+')()');
+  const offset=await until(mobile,'!busy && el("send").textContent==="继续传输" && el("progress").value','pause');
+  assert(offset>0 && offset<4194337);
+  assert(await mac('call("snapshot").then(s=>s.transfers.some(t=>t.offset==='+offset+') && s.files.every(f=>f.bytes!==4194337))'));
+  await mobile('el("send").click()');
+  await until(mobile,'!busy && el("progress").value===4194337','resume',35000);
+  assert.equal(await mobile('Number(el("progress").dataset.start)'),offset);
+  const correct=await mac('('+ (async function(){
+    const data=await call('snapshot');
+    const match=data.files.filter(f=>f.bytes===4194337);
+    if(match.length!==1)return false;
+    const bytes=new Uint8Array(await (await call('file',match[0].id)).arrayBuffer());
+    return bytes.length===4194337 && bytes.every((v,i)=>v===i%251);
+  }).toString()+')()');
+  assert(correct);
+  console.log('paused, resumed at',offset,'verified 4194337 bytes once');
+  // Drop the *local* HTTP reply after the app received the real iroh
+  // commit receipt. No changes to Wi-Fi or to unrelated device traffic.
+  await mac('('+function(){
+    const original=window.fetch;
+    window.fetch=async(...args)=>{
+      const response=await original(...args);
+      if(args[1]?.headers?.['X-Op']==='append'){
+        window.fetch=original;
+        if((await response.clone().json()).kind!=='saved')throw Error('unexpected ack');
+        throw Error('lost final receipt');
+      }
+      return response;
+    };
+  }.toString()+')()');
+  await file(mac,'confirmed-once'.repeat(1024));
+  await until(mac,'!busy && el("notice").textContent.includes("lost final receipt")','lost receipt');
+  await mac('el("send").click()');
+  await until(mac,'!busy && el("notice").textContent.includes("已接收")','retry');
+  assert(await mobile('call("snapshot").then(s=>s.files.filter(f=>f.bytes===14336).length===1)'));
+  console.log('injected local receipt loss, one file after retry');
+  await mobile('('+ (async function(){
+    const dt=new DataTransfer();
+    for(let i=0;i<5;i++){
+      const c=document.createElement('canvas');
+      c.width=360+i*12;c.height=180+i*6;
+      dt.items.add(new File([await new Promise(r=>c.toBlob(r))],'sample'+i+'.png',{type:'image/png'}));
+    }
+    el('upload').files=dt.files;
+    el('upload').onchange();
+    el('submit').click();
+  }).toString()+')()');
+  for(const page of [mobile,mac]){
+    await until(page,'[...el("jobs").querySelectorAll("img")].filter(i=>i.naturalWidth===320&&i.naturalHeight===160).length===5','batch previews',24000);
+  }
+  await until(mobile,'el("archive").children.length===7','history');
+  const history=await mobile('call("snapshot").then(s=>s.history.map(t=>t.state))');
+  assert.deepEqual(history,['completed','cancelled',...Array(5).fill('completed')]);
+  console.log('five batch previews, seven task history entries OK');
+  await mac('el("trusted").querySelector("button").click()');
+  for(const view of [mac,mobile]){
+    await until(view,'!session && !deviceIds.size && !jobs.size && !files.size','trust revocation');
+    await view('el("leave").click()');
+    await until(view,'!linked','unlink');
+  }
+  console.log('revocation disconnected both and cleared temporary data');
+}
+
 async function run(){
-  const limit=setTimeout(()=>{console.error('verification timeout');socket?.close();for(const c of children)c.kill('SIGINT');process.exit(1);},120000);
+  let fixture;
+  const limit=setTimeout(()=>{console.error('verification timeout');socket?.close();for(const c of children)c.kill('SIGINT');process.exit(1);},240000);
   try {
     browser=await chromium.launch({executablePath:CHROME_BIN,headless:true});
     const mac=await desktop(false);
@@ -112,8 +225,13 @@ async function run(){
     assert.notEqual(a,b);
     if(COLLAB_WEBVIEW)assert(!b.includes('@127.')&&!a.includes('@127.'));
     console.log('ready',COLLAB_WEBVIEW?'physical Wi-Fi':'loopback',await mobile('innerWidth'));
+    if(process.env.COLLAB_FIXTURE){
+      fixture=await require('./collab-directory-fixture.cjs')(browser,!!COLLAB_WEBVIEW);
+      await accountPair(fixture,mac,mobile);
+    }else{
     await pair(mac,b,'测试手机',true);
     await pair(mobile,a,'测试电脑',false);
+    }
     console.log('mutual selection OK');
     const up='Android to Mac\0'.repeat(4096), down='Mac to Android\0'.repeat(8192);
     await file(mobile,up);
@@ -137,6 +255,7 @@ async function run(){
     }
     assert(await mobile('call("fetch","'+id+'").then(()=>false,()=>true)'));
     console.log('running -> cancelled; no result');
+    if(fixture){await extended(mac,mobile);return;}
     for(const view of [mobile,mac]){
       await view('el("disconnect").click()');
       await until(view,'!session && !files.size && !jobs.size','disconnect');
@@ -147,6 +266,7 @@ async function run(){
     socket?.close();
     for(const child of children)child.kill('SIGINT');
     await browser?.close();
+    await fixture?.close();
   }
 }
 run().catch(e=>{console.error(e.message);process.exitCode=1;});

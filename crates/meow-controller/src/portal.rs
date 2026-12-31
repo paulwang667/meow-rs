@@ -17,10 +17,12 @@ use axum::Router;
 const PORTAL_HTML: &str = include_str!("../static/portal.html");
 
 pub async fn serve_portal() -> Html<&'static str> {
-    #[cfg(feature = "private-compute")]
+    #[cfg(any(feature = "private-compute", feature = "collab-directory"))]
     {
         static PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            PORTAL_HTML
+            let html = PORTAL_HTML.to_string();
+            #[cfg(feature = "private-compute")]
+            let html = html
                 .replace(
                     "<!-- private-compute -->",
                     include_str!("../static/private-compute.html"),
@@ -28,11 +30,22 @@ pub async fn serve_portal() -> Html<&'static str> {
                 .replace(
                     "/* private-compute */",
                     include_str!("../static/private-compute.js"),
+                );
+            #[cfg(feature = "collab-directory")]
+            let html = html
+                .replace(
+                    "<!-- collab-directory -->",
+                    include_str!("../static/collab-directory.html"),
                 )
+                .replace(
+                    "/* collab-directory */",
+                    include_str!("../static/collab-directory.js"),
+                );
+            html
         });
         Html(PAGE.as_str())
     }
-    #[cfg(not(feature = "private-compute"))]
+    #[cfg(not(any(feature = "private-compute", feature = "collab-directory")))]
     Html(PORTAL_HTML)
 }
 
