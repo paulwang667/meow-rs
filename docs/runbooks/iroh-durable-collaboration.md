@@ -2,6 +2,8 @@
 
 2026-12-31 · P3 基线 `adfd1c7c` · [同账户协同](iroh-account-collaboration.md) · [实施计划](../specs/edge-device-expansion-plan.md)
 
+后续进展见 [P1 常驻 HTTPS 与正式账户验收](iroh-p1-directory.md)。下文保留临时入口阶段的记录。
+
 ## 使用与恢复
 
 1. 桌面端、Android 或指定独占私有目录的 `meow-collab --bind <局域网IPv4>:0 panel --profile <目录>` 保留本机身份。无 profile 的 CLI 面板仍为临时模式。Android 在应用的 noBackupFilesDir 下保存，桌面使用控制目录下的 collab。Unix 目录权限 0700。密钥由应用私有文件保护，未接入硬件密钥库。

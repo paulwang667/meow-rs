@@ -37,3 +37,8 @@ http-body-util = "0.1"
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "meow-collab-directory"
+path = "src/bin/collab_directory.rs"
+required-features = ["collab-directory"]

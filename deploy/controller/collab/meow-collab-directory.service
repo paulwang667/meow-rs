@@ -1,0 +1,36 @@
+[Unit]
+Description=Meow P1 account-scoped collaboration directory
+After=meow-controller.service
+StartLimitIntervalSec=60
+StartLimitBurst=4
+
+[Service]
+Type=simple
+RootDirectory=/opt/meow-collab/root
+ExecStart=/directory
+User=meow-controller
+Group=www-data
+UMask=0007
+RuntimeDirectory=meow-collab
+RuntimeDirectoryMode=0750
+BindReadOnlyPaths=/var/lib/meow-controller/billing:/billing
+BindPaths=/var/lib/meow-collab:/state /run/meow-collab:/socket
+ProtectSystem=strict
+ReadWritePaths=+/state +/socket
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+LimitCORE=0
+MemoryMax=96M
+TasksMax=20
+CPUQuota=20%
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

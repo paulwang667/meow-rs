@@ -4,11 +4,11 @@
 
 ## 1. 当前实施顺序（2026-12-31）
 
-P3 的 `b9f5fdfb` 已包含 [M3 管理与影子切换、M4 待机监测和打包](../runbooks/household-resident.md)。`0f68aedb` 已包含 [M4 定向转发与安装升级、M5 Android 待机演练](../runbooks/resident-forward-android.md)。`667030f6` 已包含 [M4 安装包部署与 M5 Android 前台转发隔离联调](../runbooks/resident-android-live.md)。`664414fa` 已包含 [M4 重启恢复、连续采样与 M5 签名绑定和后台保护](../runbooks/resident-recovery-android-binding.md)。`8e4a1f27` 已包含 [M4 七日长稳与 M5 凭据生命周期](../runbooks/resident-seven-day-android-lifecycle.md)。`f3c18560` 已包含 [Android 计费网络恢复、后台保护与覆盖升级](../runbooks/android-reconnect-upgrade.md)。`85edd9fa` 已包含 [M5 后台稳定性、Doze、进程回收与证书轮换](../runbooks/android-doze-rotation.md)。`efc96499` 已包含[真机准入与门户体验](../runbooks/android-real-admission.md)。已完成[红米定向转发、远程暂停和恢复实测](../runbooks/android-real-transfer.md)。本轮转入 C0 本人设备协同，暂停 Android 专项扩展。P1 临时 HTTPS 试验入口已撤回，保持原观察服务，不开放地区调度、主备接管或积分结算。
+P3 的 `b9f5fdfb` 已包含 [M3 管理与影子切换、M4 待机监测和打包](../runbooks/household-resident.md)。`0f68aedb` 已包含 [M4 定向转发与安装升级、M5 Android 待机演练](../runbooks/resident-forward-android.md)。`667030f6` 已包含 [M4 安装包部署与 M5 Android 前台转发隔离联调](../runbooks/resident-android-live.md)。`664414fa` 已包含 [M4 重启恢复、连续采样与 M5 签名绑定和后台保护](../runbooks/resident-recovery-android-binding.md)。`8e4a1f27` 已包含 [M4 七日长稳与 M5 凭据生命周期](../runbooks/resident-seven-day-android-lifecycle.md)。`f3c18560` 已包含 [Android 计费网络恢复、后台保护与覆盖升级](../runbooks/android-reconnect-upgrade.md)。`85edd9fa` 已包含 [M5 后台稳定性、Doze、进程回收与证书轮换](../runbooks/android-doze-rotation.md)。`efc96499` 已包含[真机准入与门户体验](../runbooks/android-real-admission.md)。已完成[红米定向转发、远程暂停和恢复实测](../runbooks/android-real-transfer.md)。本轮转入 C0 本人设备协同，暂停 Android 专项扩展。P1 的临时入口已撤回，正式账户协同通过独立服务常驻，保持原观察服务，不开放地区调度、主备接管或积分结算。
 
 | 交付项 | 已完成隔离验证 | 继续放行前所缺 |
 |---|---|---|
-| C0 同账户协同 | [一次性关联、互信目录、文件进度与续传、任务历史和批处理](../runbooks/iroh-account-collaboration.md)，Mac 与红米双端实测通过，控制器功能默认关闭 | [互信和历史持久化、跨进程续传、Android 选取与导出、P1 临时 HTTPS 已实测](../runbooks/iroh-durable-collaboration.md)。待常驻发布与正式账户联调 |
+| C0 同账户协同 | [一次性关联、互信目录、文件进度与续传、任务历史和批处理](../runbooks/iroh-account-collaboration.md)，[互信和历史持久化、跨进程续传、Android 选取与导出](../runbooks/iroh-durable-collaboration.md)，[P1 常驻 HTTPS 与正式账户](../runbooks/iroh-p1-directory.md)已通过红米和 Mac 验证 | 多账户、跨网和长期弱网验证，常驻目录只开放指定账户 |
 | C0 原生设备协同 | [iroh 文件传输、任务提交与执行、取消、结果取回](../runbooks/iroh-collaboration.md)，独立公钥授权，[桌面与 Android 面板](../runbooks/iroh-device-panel.md)已在 Mac 和红米实测双向收发、执行、取消与预览 | 桌面安装版人工验收及断网恢复 |
 | C0 可选浏览器试验 | [手机选图、电脑生成缩略图并回传](../runbooks/private-compute.md)，一次性配对、两端确认、停止、预览与下载。默认构建关闭 | 两台独立真机验证、真实用户需求与有效成本。公共任务尚缺可分发队列、独立授权与中心基线 |
 | M3 家庭主备 | 本人双设备选择、家庭暂停与恢复、撤销主备配置、重启保留暂停、影子切换与人工切回保护 | M2-R 实机、持久事务租约、双网关代次隔离、休眠停机与结算重试 |
@@ -114,7 +114,7 @@ npx playwright test portal.spec.cjs
 2. **M3** 先建家庭和绑定表，单独实现本人设备绑定。再做影子租约与冲突统计，最后接入网关代次检查和端侧超时停机。测试同户双机、不同主体同出口、双网关分区、IP 变化、系统休眠、旧快照回放与结算重试。模拟 1,000 次切换要求双主和重复积分均为 0。回滚先冻结选主，保留单一经确认的主设备。
 3. **M4** 独立打包和 procd 管理，验证设备恢复出厂、升级保留配置、断电、磁盘只读和低内存。对照不开服务的同一家庭基线，首轮目标为 P95 家庭网络时延增量 ≤10 ms、无 OOM 或 DNS 故障。触发阈值立即停止贡献服务，既有路由配置保持不变。
 4. **M5** 抽离 Rust 宿主接口，Android 仅在前台服务合规条件成立时运行。通过指定网络绑定及网络变化停流验证 Wi-Fi 切换至蜂窝产生的贡献字节为 0。测试拔电、锁屏、系统回收、过热、热点、漫游、升级和撤销。满足条件时在线率目标 ≥95%，任何未经同意的蜂窝贡献、过热不停机、撤销失败均终止试点。
-5. **C0** 按[算力分析](edge-compute-outlook.md)先验证本人设备协同。原生端统一使用 iroh，Mac 与红米已完成定向协同验证，已验证协同目录按账户隔离。系统文件选择、保存结果与进程重启已验证。后续优先验证长期 HTTPS 服务和网络中断后的恢复边界。WebRTC 仅保留为可选浏览器体验试验。无稳定公开任务时不建公共市场。有业务来源后再选一个有实际需求的公开数据批处理任务。先影子计量、无奖励。独立审批后才启用任务分发、额度与积分。
+5. **C0** 按[算力分析](edge-compute-outlook.md)先验证本人设备协同。原生端统一使用 iroh，Mac 与红米已完成定向协同验证，已验证协同目录按账户隔离。系统文件选择、保存结果与进程重启已验证。P1 已开放单账户常驻 HTTPS。后续关注网络中断后的恢复边界。WebRTC 仅保留为可选浏览器体验试验。无稳定公开任务时不建公共市场。有业务来源后再选一个有实际需求的公开数据批处理任务。先影子计量、无奖励。独立审批后才启用任务分发、额度与积分。
 
 ## 4. 证据与复盘
 

@@ -48,6 +48,8 @@ mod preferences;
 mod private_compute;
 #[cfg(feature = "collab-directory")]
 mod directory;
+#[cfg(all(unix, feature = "collab-directory"))]
+pub use directory::standalone::run as run_collab_directory;
 
 // Return modules only in the one-time issuance response. No credentials in
 // page URLs, external image requests or third-party QR services.

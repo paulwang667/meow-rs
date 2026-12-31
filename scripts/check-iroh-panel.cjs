@@ -108,7 +108,7 @@ async function task(page,large){
 async function associate(view,ticket,origin,alias){
   const registration=JSON.stringify({ticket,origin,alias});
   await view('Object.entries('+registration+').forEach(([k,v])=>el(k).value=v);el("associate").click()');
-  try { await until(view,'linked','associate',8000); }
+  try { await until(view,'linked','associate',16000); }
   catch {throw Error('association: '+await view('el("accountStatus").textContent'));}
 }
 
@@ -123,6 +123,8 @@ async function accountPair(fixture,mac,mobile,restored=false){
   for(const view of [mac,mobile]){
     if(restored)continue;
     await until(view,'el("trusted").children.length===1','automatic association');
+    const fingerprint=await (view===mac?mobile:mac)('el("identity").value.slice(0,12)');
+    assert(await view('el("trusted").firstChild.querySelector("small").textContent.startsWith('+JSON.stringify(fingerprint)+')'));
     assert.equal(await view('deviceIds.size'),0);
     await view('el("trusted").querySelector("button").click()');
     await until(view,'el("trusted").firstChild.dataset.trusted==="true"','trust');
@@ -230,7 +232,10 @@ async function run(){
     assert.notEqual(a,b);
     if(COLLAB_WEBVIEW)assert(!b.includes('@127.')&&!a.includes('@127.'));
     console.log('ready',COLLAB_WEBVIEW?'physical Wi-Fi':'loopback',await mobile('innerWidth'));
-    if(process.env.COLLAB_FIXTURE){
+    if(process.env.COLLAB_P1){
+      fixture=await require('./collab-p1.cjs')(browser);
+      await accountPair(fixture,mac,mobile);
+    }else if(process.env.COLLAB_FIXTURE){
       fixture=await require('./collab-directory-fixture.cjs')(browser,!!COLLAB_WEBVIEW);
       await accountPair(fixture,mac,mobile);
     }else{
@@ -274,9 +279,16 @@ async function run(){
     clearTimeout(limit);
     socket?.close();
     for(const child of children)child.kill('SIGINT');
-    await browser?.close();
-    if(profile)fs.rmSync(profile,{recursive:true,force:true});
-    await fixture?.close();
+    try {
+      await fixture?.close();
+    } finally {
+      await browser?.close();
+      if(profile)fs.rmSync(profile,{recursive:true,force:true});
+    }
   }
 }
-run().catch(e=>{console.error(e.message);process.exitCode=1;});
+run().catch(e=>{
+  const message=String(e.message).replace(/(?:dev|wlt|pair|link|acc|rfr)-[a-f0-9]{16,}/gi,'[redacted]');
+  console.error(message);
+  process.exitCode=1;
+});

@@ -97,6 +97,10 @@ module.exports=async function recover({fixture,mac,mobile,desktop,phone,task,fil
   await mac('el("trusted").querySelector("button").click()');
   for(const view of [mobile,mac]){
     await until(view,'!session && !deviceIds.size','untrust',20000);
+    if(view===mobile){
+      await view('el("trusted").firstChild.querySelector("button").click()');
+      await until(view,'el("trusted").firstChild?.dataset.trusted==="false"','revoke reverse grant');
+    }
     await view('el("leave").click()');
     await until(view,'!linked','unlink');
   }

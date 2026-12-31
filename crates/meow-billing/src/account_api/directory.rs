@@ -1,7 +1,7 @@
 //! Short-lived presence and directional trust. No file, job or billing data.
 use super::{
-    account_accepts_effective_terms, bearer_token, hash_invite_code, now_ms, require_account,
-    ApiError, BillingApiState,
+    account_accepts_effective_terms, bearer_token, hash_invite_code, now_ms, ApiError,
+    BillingApiState, SessionKind, ACCESS_TOKEN_PREFIX,
 };
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -18,6 +18,9 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+pub(super) mod standalone;
 
 type Registry = Arc<Mutex<HashMap<String, Entry>>>;
 struct Entry {
@@ -70,17 +73,33 @@ async fn directory(
     headers: HeaderMap,
     Json(op): Json<Op>,
 ) -> Result<impl axum::response::IntoResponse, ApiError> {
-    let token = bearer_token(&headers).ok_or_else(invalid)?;
+    handle(&*state.accounts, &registry, &headers, op)
+}
+
+fn handle(
+    store: &dyn crate::AccountStore,
+    registry: &Registry,
+    headers: &HeaderMap,
+    op: Op,
+) -> Result<impl axum::response::IntoResponse, ApiError> {
+    let token = bearer_token(headers).ok_or_else(invalid)?;
     let key = hash_invite_code(token);
     let now = Instant::now();
     let ts = now_ms();
+    let mut rows = registry.lock();
+    let snapshot = store.snapshot();
     let auth = if matches!(op, Op::Ticket) {
-        Some(require_account(&headers, &state, true)?)
+        let scope = snapshot.resolve_access(&key, ts).ok_or_else(invalid)?;
+        if !token.starts_with(ACCESS_TOKEN_PREFIX) || scope.session_kind != SessionKind::Pairing {
+            return Err(ApiError(StatusCode::FORBIDDEN, "insufficient_scope"));
+        }
+        if !account_accepts_effective_terms(&snapshot, &scope.account_id, ts) {
+            return Err(ApiError(StatusCode::FORBIDDEN, "terms_required"));
+        }
+        Some(scope)
     } else {
         None
     };
-    let snapshot = state.accounts.snapshot();
-    let mut rows = registry.lock();
     rows.retain(|_, entry| entry.expires > now);
     let ok = |v: Value| Ok(([(header::CACHE_CONTROL, "no-store")], Json(v)));
     if let Some(scope) = auth {
@@ -174,8 +193,7 @@ async fn directory(
         if id == me || (peer.is_none() && (allow || !existing)) {
             return Err(ApiError(StatusCode::NOT_FOUND, "device_missing"));
         }
-        state
-            .accounts
+        store
             .update(&mut |s| {
                 let grants = &mut s.collab_trust;
                 if !allow {
@@ -200,7 +218,7 @@ async fn directory(
             .map_err(|_| ApiError(StatusCode::CONFLICT, "trust_store_error"))?;
     }
     rows.get_mut(&key).ok_or_else(invalid)?.expires = ttl;
-    let snapshot = state.accounts.snapshot();
+    let snapshot = store.snapshot();
     let grants = &snapshot.collab_trust;
     let grant = |from: &str, to: &str| {
         grants
