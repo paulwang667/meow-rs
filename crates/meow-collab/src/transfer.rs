@@ -1,4 +1,4 @@
-//! Resume by content within the current authorized receiver. Only committed
+//! Resume by content inside one authorized storage partition. Only committed
 //! chunks advance the offset. No partial file is ever exposed to the UI.
 use crate::{
     jobs::new_id,
@@ -21,13 +21,115 @@ struct Upload {
     file: Blob,
     bytes: usize,
     hash: Sha256,
-    temp: Option<tempfile::NamedTempFile>,
+    complete: bool,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    file: Blob,
+    offset: usize,
+    digest: String,
+}
+
+impl Upload {
+    fn checkpoint(&self, dir: &Path) -> Result<()> {
+        crate::durable::persist(
+            &dir.join(format!("{}.checkpoint", self.id)),
+            &Record {
+                file: self.file.clone(),
+                offset: self.bytes,
+                digest: hex::encode(self.hash.clone().finalize()),
+            },
+        )
+    }
 }
 impl Transfers {
+    pub fn restore(dir: &Path, budget: &AtomicUsize) -> Result<(Self, Vec<Value>)> {
+        use std::io::Read;
+        let mut transfers = Self::default();
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("checkpoint") {
+                continue;
+            }
+            let id = path
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .context("invalid transfer name")?
+                .to_owned();
+            ensure!(
+                id.len() == 32
+                    && id.bytes().all(|b| b.is_ascii_hexdigit())
+                    && std::fs::metadata(&path)?.len() < 1024,
+                "invalid checkpoint"
+            );
+            let meta: Record = serde_json::from_slice(&std::fs::read(&path)?)?;
+            ensure!(
+                meta.offset <= meta.file.bytes && meta.file.bytes <= FILE,
+                "invalid checkpoint length"
+            );
+            let complete = dir.join(format!("{id}.bin")).try_exists()?;
+            let data = dir.join(format!("{id}.{}", if complete { "bin" } else { "part" }));
+            ensure!(
+                std::fs::symlink_metadata(&data)?.is_file(),
+                "invalid transfer file"
+            );
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(!complete)
+                .open(data)?;
+            ensure!(
+                f.metadata()?.len() >= meta.offset as u64,
+                "short transfer file"
+            );
+            if !complete {
+                f.set_len(meta.offset as u64)?;
+            }
+            let mut hash = Sha256::new();
+            let mut buf = [0; 65536];
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
+            }
+            ensure!(
+                hex::encode(hash.clone().finalize()) == meta.digest,
+                "partial checksum mismatch"
+            );
+            if complete {
+                ensure!(
+                    meta.offset == meta.file.bytes && meta.digest == meta.file.sha256,
+                    "incorrect completed file"
+                );
+                files.push(json!({"id":id,"bytes":meta.file.bytes,"sha256":meta.file.sha256}));
+            }
+            budget
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    n.checked_sub(meta.file.bytes.max(1 << 20))
+                })
+                .map_err(|_| anyhow::anyhow!("restored quota exceeded"))?;
+            transfers.0.insert(
+                meta.file.sha256.clone(),
+                Upload {
+                    id,
+                    file: meta.file,
+                    bytes: meta.offset,
+                    hash,
+                    complete,
+                },
+            );
+        }
+        Ok((transfers, files))
+    }
+
     pub fn snapshot(&self) -> Vec<Value> {
         self.0
             .values()
-            .filter(|u| u.temp.is_some())
+            .filter(|u| !u.complete)
             .map(|u| json!({"id":u.id,"offset":u.bytes,"bytes":u.file.bytes}))
             .collect()
     }
@@ -50,29 +152,30 @@ impl Transfers {
         let key = file.sha256.clone();
         if !self.0.contains_key(&key) {
             ensure!(chunk.is_none(), "start with a resume query");
-            let temp = tempfile::NamedTempFile::new_in(dir)?;
+
             budget
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                     n.checked_sub(file.bytes.max(1 << 20))
                 })
                 .map_err(|_| anyhow::anyhow!("inbox session quota reached"))?;
-            self.0.insert(
-                key.clone(),
-                Upload {
-                    id: new_id(),
-                    file: file.clone(),
-                    bytes: 0,
-                    hash: Sha256::new(),
-                    temp: Some(temp),
-                },
-            );
+            let upload = Upload {
+                id: new_id(),
+                file: file.clone(),
+                bytes: 0,
+                hash: Sha256::new(),
+                complete: false,
+            };
+            crate::receiver::save(&dir.join(format!("{}.part", upload.id)), &[])?;
+            upload.checkpoint(dir)?;
+            self.0.insert(key.clone(), upload);
         }
         let upload = self.0.get_mut(&key).context("missing transfer")?;
         ensure!(upload.file == file, "inconsistent metadata");
         let id = upload.id.clone();
-        let Some(temp) = upload.temp.as_mut() else {
+        if upload.complete {
             return Ok(Reply::Saved { id, file });
         };
+        let path = dir.join(format!("{id}.part"));
         if let Some((offset, body)) = chunk {
             ensure!(
                 offset == upload.bytes
@@ -81,10 +184,19 @@ impl Transfers {
                     && body.len() <= file.bytes - offset,
                 "wrong chunk offset or length"
             );
+            let mut temp = std::fs::OpenOptions::new().write(true).open(&path)?;
+            temp.set_len(offset as u64)?;
             temp.seek(SeekFrom::Start(offset as u64))?;
             temp.write_all(&body)?;
+            temp.sync_data()?;
+            let previous = upload.hash.clone();
             upload.hash.update(&body);
             upload.bytes += body.len();
+            if let Err(e) = upload.checkpoint(dir) {
+                upload.bytes = offset;
+                upload.hash = previous;
+                return Err(e);
+            }
         }
         if upload.bytes < file.bytes {
             return Ok(Reply::Progress {
@@ -95,18 +207,16 @@ impl Transfers {
         }
         if hex::encode(upload.hash.clone().finalize()) != key {
             self.0.remove(&key);
+            std::fs::remove_file(dir.join(format!("{id}.checkpoint")))?;
+            std::fs::remove_file(path)?;
             anyhow::bail!("file checksum mismatch");
         }
-        temp.as_file().sync_all()?;
-        if let Err(e) = upload
-            .temp
-            .take()
-            .unwrap()
-            .persist_noclobber(dir.join(format!("{id}.bin")))
-        {
-            upload.temp = Some(e.file);
-            anyhow::bail!("commit failed");
-        }
+        let dest = dir.join(format!("{id}.bin"));
+        ensure!(!dest.try_exists()?, "destination exists");
+        std::fs::rename(path, dest)?;
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        upload.complete = true;
         Ok(Reply::Saved { id, file })
     }
 }
@@ -142,5 +252,31 @@ fn resume_is_contiguous_verified_and_idempotent() {
     assert!(t
         .receive(dir.path(), &budget, bad, Some((0, vec![0])))
         .is_err());
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn durable_resume_rehashes_and_rejects_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Blob::new(b"abcdef");
+    let mut t = Transfers::default();
+    let budget = AtomicUsize::new(FILE);
+    let Reply::Progress { id, .. } = t.receive(dir.path(), &budget, f.clone(), None).unwrap()
+    else {
+        panic!()
+    };
+    t.receive(dir.path(), &budget, f.clone(), Some((0, b"abc".to_vec())))
+        .unwrap();
+    drop(t);
+    let path = dir.path().join(format!("{id}.part"));
+    std::fs::write(&path, b"abcgarbage").unwrap();
+    let (mut t, files) = Transfers::restore(dir.path(), &budget).unwrap();
+    assert!(files.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+    assert!(matches!(
+        t.receive(dir.path(), &budget, f, None).unwrap(),
+        Reply::Progress { offset: 3, .. }
+    ));
+    std::fs::write(path, b"abd").unwrap();
+    assert!(Transfers::restore(dir.path(), &budget).is_err());
 }

@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -30,15 +30,21 @@ struct Device {
     id: String,
     code: String,
     name: String,
-    trusts: HashSet<String>,
 }
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Op {
     Ticket,
-    Claim { code: String, name: String },
+    Claim {
+        code: String,
+        name: String,
+        proof: String,
+    },
     Sync,
-    Trust { id: String, allow: bool },
+    Trust {
+        id: String,
+        allow: bool,
+    },
     Leave,
 }
 
@@ -111,7 +117,7 @@ async fn directory(
     });
     let row = rows.get(&key).ok_or_else(invalid)?;
     let ttl = now + Duration::from_secs(20);
-    if let Op::Claim { code, name } = op {
+    if let Op::Claim { code, name, proof } = op {
         if row.device.is_some()
             || !valid_code(&code)
             || name.trim().is_empty()
@@ -120,55 +126,109 @@ async fn directory(
         {
             return Err(ApiError(StatusCode::BAD_REQUEST, "bad_device"));
         }
+        let public = code[..64]
+            .parse::<iroh_base::PublicKey>()
+            .map_err(|_| invalid())?;
+        let proof: [u8; 64] = hex::decode(&proof)
+            .map_err(|_| invalid())?
+            .try_into()
+            .map_err(|_| invalid())?;
+        let payload = format!("meow/collab/claim/1\n{token}\n{code}\n{name}");
+        public
+            .verify(
+                payload.as_bytes(),
+                &iroh_base::Signature::from_bytes(&proof),
+            )
+            .map_err(|_| invalid())?;
+        let id = hash_invite_code(&format!("collab-v1/{account}/{public}"));
+        // A newly authenticated process supersedes the previous presence.
+        rows.retain(|_, e| !e.device.as_ref().is_some_and(|d| d.id == id));
         let mut entry = rows.remove(&key).ok_or_else(invalid)?;
         let grant = credential();
-        let id = hex::encode(rand::random::<[u8; 16]>());
+
         entry.expires = ttl;
         entry.device = Some(Device {
             id: id.clone(),
             code,
             name,
-            trusts: HashSet::new(),
         });
         rows.insert(hash_invite_code(&grant), entry);
         return ok(json!({"grant":grant,"id":id}));
     }
+    let row = rows.get(&key).ok_or_else(invalid)?;
     let me = row.device.as_ref().ok_or_else(invalid)?.id.clone();
     if matches!(op, Op::Leave) {
         rows.remove(&key);
         return ok(json!({}));
     }
     if let Op::Trust { id, allow } = op {
-        if id == me
-            || !rows
-                .values()
-                .any(|e| e.account == account && e.device.as_ref().is_some_and(|d| d.id == id))
-        {
+        let peer = rows
+            .values()
+            .filter(|e| e.account == account)
+            .filter_map(|e| e.device.as_ref())
+            .find(|d| d.id == id);
+        let existing = snapshot
+            .collab_trust
+            .iter()
+            .any(|g| g.account == account && g.source == me && g.target == id);
+        if id == me || (peer.is_none() && (allow || !existing)) {
             return Err(ApiError(StatusCode::NOT_FOUND, "device_missing"));
         }
-        let device = rows
-            .get_mut(&key)
-            .and_then(|e| e.device.as_mut())
-            .ok_or_else(invalid)?;
-        if allow {
-            device.trusts.insert(id);
-        } else {
-            device.trusts.remove(&id);
-        }
+        state
+            .accounts
+            .update(&mut |s| {
+                let grants = &mut s.collab_trust;
+                if !allow {
+                    grants.retain(|g| !(g.account == account && g.source == me && g.target == id));
+                } else if !grants
+                    .iter()
+                    .any(|g| g.account == account && g.source == me && g.target == id)
+                {
+                    if grants.iter().filter(|g| g.account == account).count() >= 256 {
+                        return Err("trust limit".into());
+                    }
+                    grants.push(crate::account::CollabGrant {
+                        account: account.clone(),
+                        source: me.clone(),
+                        target: id.clone(),
+                        name: peer.unwrap().name.clone(),
+                        epoch: hex::encode(rand::random::<[u8; 16]>()),
+                    });
+                }
+                Ok(())
+            })
+            .map_err(|_| ApiError(StatusCode::CONFLICT, "trust_store_error"))?;
     }
     rows.get_mut(&key).ok_or_else(invalid)?.expires = ttl;
-    let mine = rows[&key].device.as_ref().ok_or_else(invalid)?;
-    let devices: Vec<_> = rows
+    let snapshot = state.accounts.snapshot();
+    let grants = &snapshot.collab_trust;
+    let grant = |from: &str, to: &str| {
+        grants
+            .iter()
+            .find(|g| g.account == account && g.source == from && g.target == to)
+    };
+    let mut devices = Vec::new();
+    for d in rows
         .values()
         .filter(|e| e.account == account)
         .filter_map(|e| e.device.as_ref())
         .filter(|d| d.id != me)
-        .map(|d| {
-            let trusted = mine.trusts.contains(&d.id);
-            let mutual = trusted && d.trusts.contains(&me);
-            json!({"id":d.id,"name":d.name,"trusted":trusted,"requested":d.trusts.contains(&me),
-                "fingerprint":&d.code[..12],"code":mutual.then_some(&d.code)})
-        })
-        .collect();
+    {
+        let mine = grant(&me, &d.id);
+        let other = grant(&d.id, &me);
+        let partition = mine.zip(other).map(|(a, b)| {
+            hash_invite_code(&format!("collab-v1/{me}/{}/{}/{}", d.id, a.epoch, b.epoch))
+        });
+        devices.push(json!({"id":d.id,"name":d.name,"trusted":mine.is_some(),"requested":other.is_some(),"online":true,
+            "fingerprint":&d.code[..12],"code":partition.as_ref().map(|_|&d.code),"partition":partition}));
+    }
+    for grant in grants
+        .iter()
+        .filter(|g| g.account == account && g.source == me)
+    {
+        if !devices.iter().any(|d| d["id"] == grant.target) {
+            devices.push(json!({"id":grant.target,"name":grant.name,"trusted":true,"requested":false,"online":false,"fingerprint":"离线","code":null,"partition":null}));
+        }
+    }
     ok(json!({"devices":devices}))
 }

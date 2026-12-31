@@ -37,16 +37,29 @@ pub(crate) struct Receiver {
 }
 impl Receiver {
     pub(crate) fn new(inbox: Option<PathBuf>, thumbnails: bool) -> Result<Arc<Self>> {
+        Self::open(inbox, thumbnails, false)
+    }
+    pub(crate) fn open(
+        inbox: Option<PathBuf>,
+        thumbnails: bool,
+        restore: bool,
+    ) -> Result<Arc<Self>> {
         if let Some(dir) = &inbox {
             std::fs::create_dir_all(dir)?;
             ensure!(dir.is_dir(), "invalid inbox");
         }
+        let remaining = AtomicUsize::new(256 << 20);
+        let (transfers, files) = if let (Some(dir), true) = (&inbox, restore) {
+            crate::transfer::Transfers::restore(dir, &remaining)?
+        } else {
+            Default::default()
+        };
         Ok(Arc::new(Self {
-            files: parking_lot::Mutex::default(),
-            transfers: parking_lot::Mutex::default(),
+            files: parking_lot::Mutex::new(files),
+            transfers: parking_lot::Mutex::new(transfers),
             closed: tokio::sync::watch::channel(false).0,
             inbox,
-            remaining: AtomicUsize::new(256 << 20),
+            remaining,
             jobs: thumbnails.then(Jobs::new),
             uploads: Semaphore::new(2),
         }))
@@ -209,4 +222,14 @@ pub(crate) async fn accept(
             })=>{} }
         });
     }
+}
+
+#[test]
+fn manual_inbox_does_not_reopen_another_peers_checkpoints() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("unrelated.checkpoint");
+    std::fs::write(&path, b"another session").unwrap();
+    let receiver = Receiver::new(Some(root.path().to_owned()), false).unwrap();
+    assert!(receiver.transfers.lock().snapshot().is_empty());
+    assert_eq!(std::fs::read(path).unwrap(), b"another session");
 }

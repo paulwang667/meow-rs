@@ -9,17 +9,20 @@ const assert = require('node:assert/strict');
 const {setTimeout:delay} = require('node:timers/promises');
 const {COLLAB_BIN, CHROME_BIN, COLLAB_WIFI, COLLAB_WEBVIEW} = process.env;
 const children = [];
+const fs=require('node:fs');
+const restart=process.env.COLLAB_RESTART==='1';
+const profile=restart?fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(),'meow-restart-')):null;
 let browser, socket;
 
 async function desktop(mobile) {
-  const child=spawn(COLLAB_BIN || 'target/debug/meow-collab',['--bind',(COLLAB_WIFI||'127.0.0.1')+':0','panel'],{stdio:['ignore','pipe','inherit']});
+  const child=spawn(COLLAB_BIN || 'target/debug/meow-collab',['--bind',(COLLAB_WIFI||'127.0.0.1')+':0','panel',...(restart?['--profile',profile+(mobile?'/phone':'/desktop')]:[])],{stdio:['ignore','pipe','inherit']});
   children.push(child);
   const [url]=await once(createInterface({input:child.stdout}),'line');
   const page=await browser.newPage({viewport:mobile?{width:360,height:800}:{width:1190,height:860}});
   page.on('pageerror',err=>console.error(err.message));
   await page.goto(url);
   assert.equal(await page.evaluate(async()=> (await fetch('/api',{method:'POST'})).status),403);
-  return expr=>page.evaluate(expr);
+  const evaluate=expr=>page.evaluate(expr);evaluate.close=()=>page.close();return evaluate;
 }
 
 async function phone(){
@@ -52,7 +55,7 @@ async function phone(){
     if(socket.readyState!==WebSocket.OPEN)return reject(Error("trial WebView offline"));
     const id=++i;
     pending.set(id,{resolve,reject});
-    socket.send(JSON.stringify({id,method:'Runtime.evaluate',params:{expression,awaitPromise:true,returnByValue:true}}));
+    socket.send(JSON.stringify({id,method:'Runtime.evaluate',params:{expression,awaitPromise:true,returnByValue:true,userGesture:true}}));
   });
 }
 
@@ -109,7 +112,7 @@ async function associate(view,ticket,origin,alias){
   catch {throw Error('association: '+await view('el("accountStatus").textContent'));}
 }
 
-async function accountPair(fixture,mac,mobile){
+async function accountPair(fixture,mac,mobile,restored=false){
   for(const [n,page] of [mac,mobile].entries()){
     if(await page('linked')){
       await page('el("leave").click()');
@@ -118,13 +121,15 @@ async function accountPair(fixture,mac,mobile){
     await associate(page,fixture.tickets[n],fixture.origins[n],n?'测试手机':'测试电脑');
   }
   for(const view of [mac,mobile]){
+    if(restored)continue;
     await until(view,'el("trusted").children.length===1','automatic association');
     assert.equal(await view('deviceIds.size'),0);
     await view('el("trusted").querySelector("button").click()');
     await until(view,'el("trusted").firstChild.dataset.trusted==="true"','trust');
   }
   for(const view of [mac,mobile]){
-    await until(view,'deviceIds.size===1','mutual trust');
+    const expected=await (view===mac?mobile:mac)('el("identity").value');
+    await until(view,'deviceIds.size===1 && deviceIds.has('+JSON.stringify(expected)+')','mutual trust on fresh endpoints',22000);
     await view('el("devices").selectedIndex=1;el("devices").onchange();el("files").checked=true;el("compute").checked='+(view===mac)+';el("pair").click()');
     await until(view,'!!session','select trusted peer');
     assert(await view('document.documentElement.scrollWidth<=innerWidth'));
@@ -211,7 +216,7 @@ async function extended(mac,mobile){
 
 async function run(){
   let fixture;
-  const limit=setTimeout(()=>{console.error('verification timeout');socket?.close();for(const c of children)c.kill('SIGINT');process.exit(1);},240000);
+  const limit=setTimeout(()=>{console.error('verification timeout');socket?.close();for(const c of children)c.kill('SIGINT');process.exit(1);},390000);
   try {
     browser=await chromium.launch({executablePath:CHROME_BIN,headless:true});
     const mac=await desktop(false);
@@ -233,6 +238,10 @@ async function run(){
     await pair(mobile,a,'测试电脑',false);
     }
     console.log('mutual selection OK');
+    if(restart){
+      await require('./collab-restart.cjs')({fixture,mac,mobile,desktop,phone,task,file,accountPair,children,until,closeSocket:()=>socket?.close()});
+      return;
+    }
     const up='Android to Mac\0'.repeat(4096), down='Mac to Android\0'.repeat(8192);
     await file(mobile,up);
     await checkFile(mac,up);
@@ -266,6 +275,7 @@ async function run(){
     socket?.close();
     for(const child of children)child.kill('SIGINT');
     await browser?.close();
+    if(profile)fs.rmSync(profile,{recursive:true,force:true});
     await fixture?.close();
   }
 }

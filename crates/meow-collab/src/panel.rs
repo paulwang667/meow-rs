@@ -22,13 +22,14 @@ use tokio::task::JoinHandle;
 use crate::directory::Directory;
 struct Link {
     history: Mutex<std::collections::VecDeque<serde_json::Value>>,
-    account_device: Option<String>,
+    account_device: Option<(String, String)>, // device id and trust partition
     peer: EndpointId,
     code: String,
     nonce: String,
     client: Client,
     receiver: Arc<Receiver>,
-    folder: tempfile::TempDir,
+    folder: std::path::PathBuf,
+    _temp: tempfile::TempDir,
 }
 impl Link {
     fn validate_id(&self, id: &str) -> Result<()> {
@@ -47,6 +48,8 @@ struct App {
     bind: SocketAddr,
     code: String,
     root: tempfile::TempDir,
+    profile: Option<std::path::PathBuf>,
+    _lock: Option<std::fs::File>,
     active: Mutex<Option<Arc<Link>>>,
     directory: tokio::sync::Mutex<Option<Directory>>,
 }
@@ -60,9 +63,9 @@ impl App {
     fn check_trust(&self, dir: &Directory) {
         let mut active = self.active.lock();
         if active.as_ref().is_some_and(|l| {
-            l.account_device
-                .as_ref()
-                .is_some_and(|id| !dir.allows(id, &l.code))
+            l.account_device.as_ref().is_some_and(|(id, partition)| {
+                !dir.allows(id, &l.code) || dir.storage_id(id).ok().as_ref() != Some(partition)
+            })
         }) {
             if let Some(link) = active.take() {
                 link.receiver.stop();
@@ -88,7 +91,7 @@ impl App {
                 guard.is_none() && self.active.lock().is_none(),
                 "请先结束已有会话"
             );
-            *guard = Some(Directory::claim(registration, &self.code).await?);
+            *guard = Some(Directory::claim(registration, &self.code, &self.key).await?);
             return Ok(Json(json!({})).into_response());
         }
         if matches!(op.as_str(), "directory" | "trust" | "untrust" | "leave") {
@@ -121,10 +124,12 @@ impl App {
         if op == "pair" {
             let code = field("x-peer");
             let mut guard = self.directory.lock().await;
+            ensure!(self.active.lock().is_none(), "disconnect first");
             let account_device = if let Some(d) = guard.as_mut() {
                 d.sync(json!({"action":"sync"})).await?;
                 ensure!(d.allows(&id, &code), "双方尚未互相信任");
-                Some(id)
+                let partition = d.storage_id(&id)?;
+                Some((id, partition))
             } else {
                 ensure!(id.is_empty(), "请重新关联账户");
                 None
@@ -135,18 +140,28 @@ impl App {
             let peer = meow_iroh::parse_endpoint_id(peer)?;
             let addr = socket.parse::<SocketAddr>()?;
             let client = Client::bind(self.key.clone(), self.bind, peer, addr).await?;
-            let folder = tempfile::tempdir_in(self.root.path())?;
+            let temp = tempfile::tempdir_in(self.root.path())?;
+            let folder = match (&self.profile, &account_device) {
+                (Some(root), Some((_, partition))) => root.join(partition),
+                _ => temp.path().to_owned(),
+            };
+            std::fs::create_dir_all(&folder)?;
+            let history = crate::durable::history(&folder.join("history.json"))?;
             ensure!(
                 !compute || !cfg!(target_os = "android"),
                 "desktop executor required"
             );
-            let inbox = files.then(|| folder.path().join("inbox"));
-            let receiver = Receiver::new(inbox, compute)?;
+            let inbox = files.then(|| folder.join("inbox"));
+            let restore = self.profile.is_some() && account_device.is_some();
+            let receiver =
+                tokio::task::spawn_blocking(move || Receiver::open(inbox, compute, restore))
+                    .await??;
             let mut active = self.active.lock();
             ensure!(active.is_none(), "disconnect first");
             let session = new_id();
             *active = Some(Arc::new(Link {
-                history: Mutex::default(),
+                history: Mutex::new(history),
+                _temp: temp,
                 peer,
                 account_device,
                 code,
@@ -164,6 +179,10 @@ impl App {
             if op == "disconnect" {
                 link.receiver.stop();
                 current.take();
+                // Explicit clear removes this local partition. Normal process exit keeps it.
+                if link.folder != link._temp.path() {
+                    std::fs::remove_dir_all(&link.folder)?;
+                }
                 return Ok(Json(json!({})).into_response());
             }
             link
@@ -234,9 +253,8 @@ async fn operate(link: &Link, op: &str, id: &str, req: Request) -> Result<Respon
                         link.receiver.files.lock().iter().any(|f| f["id"] == id),
                         "unknown file"
                     );
-                    let file =
-                        tokio::fs::read(link.folder.path().join("inbox").join(format!("{id}.bin")))
-                            .await?;
+                    let file = tokio::fs::read(link.folder.join("inbox").join(format!("{id}.bin")))
+                        .await?;
                     return Ok(([(header::CONTENT_TYPE, "application/octet-stream")], file)
                         .into_response());
                 }
@@ -275,6 +293,7 @@ async fn operate(link: &Link, op: &str, id: &str, req: Request) -> Result<Respon
                 }
             }
         }
+        crate::durable::persist(&link.folder.join("history.json"), &*log)?;
     }
     Ok(Json(reply).into_response())
 }
@@ -313,8 +332,24 @@ impl Drop for Panel {
     }
 }
 
-pub async fn start(mut bind: SocketAddr, root: &Path) -> Result<(String, Panel)> {
-    let key = SecretKey::generate();
+pub async fn start(bind: SocketAddr, root: &Path) -> Result<(String, Panel)> {
+    launch(bind, root, None).await
+}
+pub async fn persistent(bind: SocketAddr, profile: &Path) -> Result<(String, Panel)> {
+    launch(bind, profile, Some(profile)).await
+}
+async fn launch(
+    mut bind: SocketAddr,
+    root: &Path,
+    profile: Option<&Path>,
+) -> Result<(String, Panel)> {
+    let (key, lock) = match profile {
+        Some(dir) => {
+            let (key, file) = crate::durable::profile(dir)?;
+            (key, Some(file))
+        }
+        None => (SecretKey::generate(), None),
+    };
     let ep = crate::listen(key.clone(), bind).await?;
     let addr = ep
         .bound_sockets()
@@ -331,6 +366,8 @@ pub async fn start(mut bind: SocketAddr, root: &Path) -> Result<(String, Panel)>
         bind,
         code: format!("{}@{}", ep.id(), addr),
         root: tempfile::tempdir_in(root)?,
+        profile: profile.map(Path::to_owned),
+        _lock: lock,
         directory: tokio::sync::Mutex::new(None),
         active: Mutex::default(),
     });

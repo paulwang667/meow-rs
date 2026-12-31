@@ -36,8 +36,10 @@ module.exports=async function controller(browser,physical) {
     assert.match(fixture.addr,/^127\.0\.0\.1:\d+$/);
     const origin='http://'+fixture.addr;
     let mobileOrigin=origin;
-    if(physical){
-      assert.equal(adb('shell','getprop','ro.product.model'),'22101317C');
+    const pilot=process.env.COLLAB_PILOT_PORT;
+    let desktopOrigin=origin;
+    if(physical || pilot){
+      if(physical)assert.equal(adb('shell','getprop','ro.product.model'),'22101317C');
       relay=createServer(async(req,res)=>{
         const auth=req.headers.authorization||'';
         if(req.method!=='POST'||req.url!=='/api/v1/account/collab-directory'||!/^Bearer link-[a-f0-9]{48}$/.test(auth))
@@ -49,13 +51,18 @@ module.exports=async function controller(browser,physical) {
           res.writeHead(remote.status,{'Content-Type':'application/json'}).end(await remote.text());
         }catch{res.writeHead(400).end();}
       });
-      relay.listen(0,'127.0.0.1');
+      relay.listen(Number(pilot||0),'127.0.0.1');
       await once(relay,'listening');
+      if(pilot){
+        desktopOrigin=mobileOrigin='https://cp.ai4opc.com.cn/collab-pilot';
+      }else{
       const allocated=adb('reverse','--no-rebind','tcp:0','tcp:'+relay.address().port);
       assert.match(allocated,/^\d+$/);
       port=allocated;
       mobileOrigin='http://127.0.0.1:'+port;
+      }
     }
+    const pages=[];
     async function issue(pair){
       const page=await browser.newPage();
       page.setDefaultTimeout(9000);
@@ -69,11 +76,17 @@ module.exports=async function controller(browser,physical) {
       await page.click('#gate-form button[type=submit]');
       await page.click('[role=tab][data-tab=devices]');
       await page.click('#collab-directory summary');
+      pages.push(page);
+      return renew(page);
+    }
+    async function renew(page){
       await page.click('#issue-collab');
       await page.waitForFunction(()=>document.querySelector('#collab-code').textContent.startsWith('link-'));
       return page.textContent('#collab-code');
     }
     const tickets=[await issue(fixture.pair),await issue()];
-    return {close,tickets,origins:[origin,mobileOrigin]};
+    return {close,tickets,origins:[desktopOrigin,mobileOrigin],async renew(){
+      this.tickets=await Promise.all(pages.map(renew));
+    }};
   }catch(e){await close();throw e;}
 };

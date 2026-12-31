@@ -166,6 +166,7 @@ impl Client {
 }
 
 mod directory;
+mod durable;
 pub mod jobs;
 pub mod panel;
 pub mod receiver;

@@ -29,9 +29,9 @@ impl Desktop {
                 .build()
                 .map_err(|_| "无法启动本机协同服务。")?;
             let (url, panel) = runtime
-                .block_on(meow_collab::panel::start(
+                .block_on(meow_collab::panel::persistent(
                     SocketAddr::from((ip, 0)),
-                    &std::env::temp_dir(),
+                    &meow_iroh::default_control_dir().join("collab"),
                 ))
                 .map_err(|_| "无法监听该地址，请确认本机仍在这个网络中。")?;
             Arc::new(Self {

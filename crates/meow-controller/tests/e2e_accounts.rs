@@ -1003,7 +1003,13 @@ async fn collab_directory_is_scoped_and_single_use() {
         let issued = post(user, ticket.clone()).await;
         assert_eq!(issued.0, StatusCode::OK);
         let t = issued.1["ticket"].as_str().unwrap();
-        let claim = json!({"action":"claim","name":"trial","code":format!("{}@127.0.0.1:{}", "ac".repeat(32),8800+i)});
+        let sk = iroh::SecretKey::from_bytes(&[i as u8 + 1; 32]);
+        let code = format!("{}@127.0.0.1:{}", sk.public(), 8800 + i);
+        let payload = format!("meow/collab/claim/1\n{t}\n{code}\ntrial");
+        let mut claim =
+            json!({"action":"claim","name":"trial","code":code,"proof":"00".repeat(64)});
+        assert_eq!(post(t, claim.clone()).await.0, StatusCode::UNAUTHORIZED);
+        claim["proof"] = json!(hex::encode(sk.sign(payload.as_bytes()).to_bytes()));
         let binding = post(t, claim.clone()).await;
         assert_eq!(binding.0, StatusCode::OK);
         assert_eq!(post(t, claim).await.0, StatusCode::UNAUTHORIZED);
@@ -1019,10 +1025,45 @@ async fn collab_directory_is_scoped_and_single_use() {
         post(&grants[2], trust.clone()).await.0,
         StatusCode::NOT_FOUND
     );
-    assert!(post(&grants[0], trust).await.1["devices"][0]["code"].is_null());
+    assert!(post(&grants[0], trust.clone()).await.1["devices"][0]["code"].is_null());
     let back = post(&grants[1], sync.clone()).await.1;
     let allow = json!({"action":"trust","id":back["devices"][0]["id"],"allow":true});
     assert!(post(&grants[1], allow).await.1["devices"][0]["code"].is_string());
+    let initial = post(&grants[0], sync.clone()).await.1;
+    let partition = &initial["devices"][0]["partition"];
+    assert!(partition.is_string());
     post(&grants[1], json!({"action":"leave"})).await;
-    assert_eq!(post(&grants[0], sync).await.1["devices"], json!([]));
+    let offline = post(&grants[0], sync.clone()).await.1;
+    assert_eq!(offline["devices"][0]["online"], false);
+    let t = post(&session, ticket).await.1["ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sk = iroh::SecretKey::from_bytes(&[2; 32]);
+    let code = format!("{}@127.0.0.1:9991", sk.public());
+    let payload = format!("meow/collab/claim/1\n{t}\n{code}\ntrial");
+    let proof = hex::encode(sk.sign(payload.as_bytes()).to_bytes());
+    assert_eq!(
+        post(
+            &t,
+            json!({"action":"claim","name":"trial","code":code,"proof":proof})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let reconnected = post(&grants[0], sync).await.1;
+    assert_eq!(reconnected["devices"][0]["code"], code);
+    let reopened: meow_billing::AccountState = serde_json::from_slice(
+        &std::fs::read(config(root.path()).billing.unwrap().accounts_path()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reopened.collab_trust.len(), 2);
+    assert_eq!(&reconnected["devices"][0]["partition"], partition);
+    let revoke = json!({"action":"trust","id":visible["devices"][0]["id"],"allow":false});
+    let revoked = post(&grants[0], revoke).await.1;
+    assert!(revoked["devices"][0]["partition"].is_null());
+    let restored = post(&grants[0], trust).await.1;
+    assert!(restored["devices"][0]["partition"].is_string());
+    assert_ne!(&restored["devices"][0]["partition"], partition);
 }

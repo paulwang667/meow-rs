@@ -47,7 +47,7 @@ public final class Main extends Activity {
                     };
                     network.registerDefaultNetworkCallback(guard);
                     IO.execute(() -> {
-                        String url = start(getApplicationContext(),ip.getHostAddress(),getCacheDir().getAbsolutePath());
+                        String url = start(getApplicationContext(),ip.getHostAddress(),new File(getNoBackupFilesDir(),"collab").getAbsolutePath());
                         runOnUiThread(() -> open(url));
                     });
                     return;
@@ -56,6 +56,15 @@ public final class Main extends Activity {
         }
         message("请连接可用的局域网 Wi-Fi 后重试");
         finish();
+    }
+
+    private Intent document(String action) {
+        Intent intent=new Intent(action);
+        if(Trial.INSPECT){
+            intent.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI,
+                android.provider.DocumentsContract.buildDocumentUri("org.mewedge.collab.trial.documents","trial"));
+        }
+        return intent;
     }
 
     private void open(String url) {
@@ -85,7 +94,7 @@ public final class Main extends Activity {
             @Override public boolean onShowFileChooser(WebView v,ValueCallback<Uri[]> cb,FileChooserParams params){
                 if(chooser!=null) chooser.onReceiveValue(null);
                 chooser=cb;
-                startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                startActivityForResult(document(Intent.ACTION_OPEN_DOCUMENT)
                     .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                     .putExtra(Intent.EXTRA_ALLOW_MULTIPLE,params.getMode()==FileChooserParams.MODE_OPEN_MULTIPLE),1);
                 return true;
@@ -108,7 +117,7 @@ public final class Main extends Activity {
                 saving=true;
                 operation=op; record=id; current=session;
                 boolean jpeg=op.equals("fetch");
-                startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                startActivityForResult(document(Intent.ACTION_CREATE_DOCUMENT)
                     .addCategory(Intent.CATEGORY_OPENABLE).setType(jpeg?"image/jpeg":"application/octet-stream")
                     .putExtra(Intent.EXTRA_TITLE,id+(jpeg?".jpg":".bin")),2);
             });
@@ -157,6 +166,18 @@ public final class Main extends Activity {
                 byte[] block=new byte[65536];
                 int n;
                 while((n=input.read(block))!=-1)output.write(block,0,n);
+            }
+            if(Trial.INSPECT && "org.mewedge.collab.trial.documents".equals(dest.getAuthority())){
+                try(InputStream input=getContentResolver().openInputStream(dest)){
+                    java.security.MessageDigest digest=java.security.MessageDigest.getInstance("SHA-256");
+                    byte[] block=new byte[65536];
+                    int n,count=0;
+                    while((n=input.read(block))!=-1){digest.update(block,0,n);count+=n;}
+                    String hash=String.format(java.util.Locale.ROOT,"%064x",new java.math.BigInteger(1,digest.digest()));
+                    int bytes=count;
+                    runOnUiThread(()->{if(view!=null)view.evaluateJavascript(
+                        "document.body.dataset.exported='"+bytes+"-"+hash+"'",null);});
+                }
             }
             message("已保存");
         }catch(Exception e){message("保存失败，请检查会话或存储空间");}

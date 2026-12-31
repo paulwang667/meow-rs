@@ -2,7 +2,7 @@
 const el = id => document.getElementById(id);
 const token = location.hash.slice(1);
 const contacts = new Map(), jobs = new Map(), files = new Set(), urls = new Set();
-const states = {queued:'排队中',running:'执行中',cancelling:'正在取消',cancelled:'已取消',failed:'处理失败',completed:'已完成'};
+const states = {unknown:'状态待核对',queued:'排队中',running:'执行中',cancelling:'正在取消',cancelled:'已取消',failed:'处理失败',completed:'已完成'};
 let session = '', pending = false;
 function say(message, error = false) {
   el('notice').textContent = message;
@@ -105,10 +105,10 @@ async function refresh() {
     el('archive').replaceChildren(...[...snap.history].reverse().map(t=>{
       const row=node('div',new Date(t.time).toLocaleTimeString()+' · '+t.id.slice(0,8)+' · '+states[t.state],'item');
       row.dataset.id=t.id;
-      row.append(node('small','  批次 '+t.batch));
+      row.append(node('small','  批次 '+t.batch+(t.archived?' · 历史记录':'')));
       return row;
     }));
-    for (const task of snap.history) showTask(task,false);
+    for (const task of snap.history) if (!task.archived) showTask(task,false);
     for (const file of snap.files) record(file,true);
     for (const task of snap.tasks) showTask(task,true);
     await Promise.all([...jobs.values()].filter(job=>!job.local && ['queued','running','cancelling'].includes(job.state))
@@ -203,7 +203,7 @@ function renderDirectory(data) {
     const item=node('div','','item');
     item.dataset.trusted=String(d.trusted);
     item.dataset.mutual=String(!!d.code);
-    item.append(node('b',d.name),node('small',d.fingerprint+' · '+(d.code?'已互信':d.trusted?'等待对方确认':d.requested?'对方已信任本机':'尚未信任')));
+    item.append(node('b',d.name),node('small',d.fingerprint+' · '+(!d.online?'可撤销已保存的信任':d.code?'已互信':d.trusted?'等待对方确认':d.requested?'对方已信任本机':'尚未信任')));
     item.append(button(d.trusted?'撤销信任':'信任此设备',async()=>{
       renderDirectory(await call(d.trusted?'untrust':'trust',d.id));
     }));

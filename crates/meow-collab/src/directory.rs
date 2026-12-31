@@ -14,6 +14,8 @@ pub struct Registration {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Device {
     pub id: String,
+    pub partition: Option<String>,
+    online: bool,
     pub code: Option<String>,
     name: String,
     trusted: bool,
@@ -28,12 +30,13 @@ pub struct Directory {
 }
 
 impl Directory {
-    pub async fn claim(input: Registration, code: &str) -> Result<Self> {
+    pub async fn claim(input: Registration, code: &str, key: &iroh::SecretKey) -> Result<Self> {
         let mut url = reqwest::Url::parse(&input.origin)?;
         let local = url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
         ensure!(
             (local || url.scheme() == "https")
-                && url.path() == "/"
+                && (url.path() == "/"
+                    || (url.scheme() == "https" && url.path() == "/collab-pilot"))
                 && url.username().is_empty()
                 && url.password().is_none()
                 && url.query().is_none()
@@ -44,7 +47,10 @@ impl Directory {
             input.ticket.starts_with("link-") && input.ticket.len() == 53,
             "关联码格式错误"
         );
-        url.set_path("/api/v1/account/collab-directory");
+        url.set_path(&format!(
+            "{}/api/v1/account/collab-directory",
+            url.path().trim_end_matches('/')
+        ));
         let mut http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -66,6 +72,11 @@ impl Directory {
             .with_no_client_auth();
             http = http.tls_backend_preconfigured(tls);
         }
+        let payload = format!(
+            "meow/collab/claim/1\n{}\n{code}\n{}",
+            input.ticket, input.name
+        );
+        let proof = hex::encode(key.sign(payload.as_bytes()).to_bytes());
         let mut directory = Self {
             url,
             http: http.build()?,
@@ -73,7 +84,7 @@ impl Directory {
             devices: Vec::new(),
         };
         let res = directory
-            .post(json!({"action":"claim","code":code,"name":input.name}))
+            .post(json!({"action":"claim","code":code,"name":input.name,"proof":proof}))
             .await?;
         directory.grant = res["grant"].as_str().context("关联失败")?.to_owned();
         directory.sync(json!({"action":"sync"})).await?;
@@ -101,6 +112,16 @@ impl Directory {
         self.devices = serde_json::from_value(res["devices"].take())?;
         self.devices.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(())
+    }
+    pub fn storage_id(&self, id: &str) -> Result<String> {
+        let partition = self
+            .devices
+            .iter()
+            .find(|d| d.id == id)
+            .and_then(|d| d.partition.as_deref())
+            .context("missing trust partition")?;
+        let namespace = format!("{}|{partition}", self.url);
+        Ok(crate::wire::Blob::new(namespace.as_bytes()).sha256)
     }
     pub fn allows(&self, id: &str, code: &str) -> bool {
         self.devices

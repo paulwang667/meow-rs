@@ -29,8 +29,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     Id,
-    /// Open a private local panel using a new, temporary identity.
-    Panel,
+    /// Open a local panel. Use a private profile to resume account transfers.
+    Panel {
+        #[arg(long)]
+        profile: Option<PathBuf>,
+    },
     /// Allow this one sender until Ctrl-C. Enable at least one permission.
     Serve {
         #[arg(long)]
@@ -81,8 +84,12 @@ async fn main() -> Result<()> {
     if matches!(cli.action, Action::Worker) {
         return jobs::worker();
     }
-    if matches!(cli.action, Action::Panel) {
-        let (url, panel) = meow_collab::panel::start(cli.bind, &std::env::temp_dir()).await?;
+    if let Action::Panel { ref profile } = cli.action {
+        let (url, panel) = if let Some(dir) = profile {
+            meow_collab::panel::persistent(cli.bind, dir).await?
+        } else {
+            meow_collab::panel::start(cli.bind, &std::env::temp_dir()).await?
+        };
         println!("{url}");
         tokio::signal::ctrl_c().await?;
         drop(panel);

@@ -33,6 +33,8 @@ boring = { workspace = true }
 tokio-boring = { workspace = true }
 
 [dev-dependencies]
+iroh.workspace = true
+hex.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 rcgen = "0.13"

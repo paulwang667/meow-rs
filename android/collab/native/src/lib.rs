@@ -45,7 +45,7 @@ pub extern "system" fn Java_org_mewedge_collab_trial_Main_start(
             .build()
             .ok()?;
         let (url, panel) = runtime
-            .block_on(meow_collab::panel::start(
+            .block_on(meow_collab::panel::persistent(
                 format!("{ip}:0").parse().ok()?,
                 std::path::Path::new(&cache),
             ))

@@ -49,7 +49,7 @@ progress{display:block;accent-color:#076e62;width:100%;height:12px}
 <label id="computeOption" hidden><input id="compute" type="checkbox"> 允许对方在此生成缩略图</label>
 <button class="primary" id="pair" disabled>使用此设备</button></section>
 <section id="active" hidden><h2 id="selected"></h2><small id="permissions"></small>
-<p class="hint">断开将清除本机临时收件和结果。请先保存需要的文件。</p>
+<p class="hint">断开并清除会删除本机收件、进度和历史。关联账户时，直接退出应用可保留进度和历史，结果需先保存。</p>
 <button id="disconnect" class="danger">断开并清除</button></section>
 </div><div class="stack">
 <section><h2>传送文件</h2><p class="hint">每批最多 8 个文件，单个最大 32 MiB。提交缩略图任务时，请选 4 MiB 以内的 JPEG 或 PNG，由已授权的电脑处理。</p>
@@ -59,7 +59,7 @@ progress{display:block;accent-color:#076e62;width:100%;height:12px}
 <div class="line"><small id="progressText"></small><button id="pause">暂停传输</button></div></div>
 <p id="notice" role="status"></p></section>
 <section><div class="line"><h2>任务与结果</h2><span class="pill" id="count">0</span></div>
-<details><summary>本次会话的提交历史</summary><div id="archive" class="stack"></div></details>
+<details><summary>提交历史（最近 64 条）</summary><div id="archive" class="stack"></div></details>
 <p id="noJobs" class="hint">暂无任务。完成后可预览和保存，结果保留约 10 分钟。</p><div id="jobs" class="stack"></div></section>
 <section><h2>文件收发</h2><div id="incoming"></div><p id="empty" class="hint">本次会话暂无文件。请核对来源后再保存。</p><div id="history" class="stack"></div></section>
 </div></div></main></body></html>

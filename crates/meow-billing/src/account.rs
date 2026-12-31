@@ -425,6 +425,18 @@ pub struct AccountState {
     pub households: Vec<Household>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub region_preferences: std::collections::BTreeMap<String, RegionPreference>,
+    /// Durable directional grants only. Never persist online addresses, tickets or sessions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collab_trust: Vec<CollabGrant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollabGrant {
+    pub account: String,
+    pub source: String,
+    pub target: String,
+    pub name: String,
+    pub epoch: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

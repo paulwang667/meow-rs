@@ -2,6 +2,8 @@
 
 2026-12-31 · P3 基线 `84258346` · [桌面与 Android 面板](iroh-device-panel.md) · [计划](../specs/edge-device-expansion-plan.md)
 
+后续的重启恢复、撤销语义、系统选取与 HTTPS 联调见[持久化验收记录](iroh-durable-collaboration.md)。下文保留原版本的测试边界。
+
 ## 如何使用
 
 1. 在单独启用 `collab-directory` 的隔离账户门户登录，进入「设备 → 关联局域网协同设备」，为每台设备分别生成一次性关联码。有效期 120 秒。不要发送账户令牌、密钥或面板管理网址。生成错误、过期或已兑换时重新签发。
