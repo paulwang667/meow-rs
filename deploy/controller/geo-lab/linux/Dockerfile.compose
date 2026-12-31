@@ -1,0 +1,12 @@
+FROM scratch
+ADD alpine.tar.gz /
+COPY pkgs /offline
+RUN apk --repositories-file /dev/null --no-network --no-progress --force-non-repository add /offline/*.apk
+ADD --chown=65532:65532 linux-x86_64.tar.gz /opt/
+RUN mv /opt/linux-x86_64 /kit
+COPY --chown=65532:65532 guest.py topology.py role.py /app/
+RUN chmod 0755 /app && chmod 0400 /app/*.py
+USER 65532:65532
+RUN python3 -EsB -c "import sys; sys.path.insert(0, '/app'); import role"
+WORKDIR /tmp
+ENTRYPOINT ["python3","-EsBu","/app/role.py"]

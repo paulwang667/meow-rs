@@ -4,6 +4,8 @@
 
 **本机 Linux 演练通过，跨地区实机验收仍为 HOLD。** 复用了同一台 Apple Silicon Mac 的 Docker Desktop 和 Virtualization.framework。现有远端别名中，cluster 与 vsdev 连接超时，test 依赖的本机连接程序不可用。没有借用 P1 主机、其他项目主机或手机承担测试角色。
 
+多角色联调已新增[五容器 Compose 演练](geo-compose-isolation.md)，覆盖独立收集器、实际停启观测站、暂停和恢复取证。
+
 ## 按验证目标选择环境
 
 | 目标 | 环境 | 本次结果 |

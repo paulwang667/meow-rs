@@ -14,13 +14,13 @@ ROLES = ("hub", "cp", "www", "gateway")
 IPS = {"cp":"192.0.2.2", "www":"192.0.2.6", "collector":"192.0.2.13"}
 
 
-def issue(folder):
+def issue(folder, ips=IPS):
     for name in ("cp", "www", "cp-client", "www-client", "ledger", "collector"):
         usage = "clientAuth" if name.endswith("-client") else "serverAuth"
         subprocess.run([
             "openssl","req","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256",
             "-nodes","-days","1","-subj","/CN="+name,"-addext","basicConstraints=critical,CA:FALSE",
-            "-addext","extendedKeyUsage="+usage,"-addext","subjectAltName=IP:"+IPS.get(name,"127.0.0.1"),
+            "-addext","extendedKeyUsage="+usage,"-addext","subjectAltName=IP:"+ips.get(name,"127.0.0.1"),
             "-out", name+".crt", "-keyout",name+".key"],
             cwd=folder, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     for name in ("viewer.token","ingest.token","account.token","gateway.key"):

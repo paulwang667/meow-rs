@@ -51,15 +51,15 @@ def request(host, port, action, body, tls, headers=None):
 
 
 @contextmanager
-def https(name, handle):
+def https(name, handle, *, keys=KEYS, address=None):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.minimum_version = ssl.TLSVersion.TLSv1_3
-    tls.load_cert_chain(KEYS/(name+".crt"), KEYS/(name+".key"))
+    tls.load_cert_chain(keys/(name+".crt"), keys/(name+".key"))
     if name == "collector":
         tls.verify_mode = ssl.CERT_REQUIRED
         for site in STATIONS:
-            tls.load_verify_locations(KEYS/(site+"-client.crt"))
-    server = lab.HTTPS((STATIONS.get(name, HUB), 9443), lab.Request)
+            tls.load_verify_locations(keys/(site+"-client.crt"))
+    server = lab.HTTPS((address or STATIONS.get(name, HUB), 9443), lab.Request)
     server.tls, server.handle_post = tls, handle
     with lab.running(server):
         yield
@@ -98,25 +98,30 @@ def station(site):
     print(site, "peer matched, mTLS observed, echo=32")
 
 
-def verify_sites(gateway, outage):
+def fixture(gateway, source, token_hash):
     sys.path.insert(0, str(KIT/"collector"))
     from observer import Monitor
     now = int(time.time())
     row = dict(identity="device", binding="one", bound=True, online=True, device_active=True,
-               gateway_agrees=True, ip=HUB, terms_ok=True, manual=None, remote_pause=False,
+               gateway_agrees=True, ip=source, terms_ok=True, manual=None, remote_pause=False,
                duplicate=False, legacy_status="ineligible", v1=False, network_kind="datacenter",
                asn=64500, captures=[0,0])
     ctx = dict(at=now, gateway=gateway, v1_unchanged=True, wal_unchanged=True, rows={"a":row})
-    prefix = dict(prefix=HUB+"/32", country="SG", kind="datacenter", asn=64500,
+    prefix = dict(prefix=source+"/32", country="SG", kind="datacenter", asn=64500,
                   source="fixture", observed_at=now-1, valid_until=now+3600)
     directory = dict(version=1, dataset_version=1, entries=[prefix])
-    auth = secrets.token_hex(32)
-    pilot = dict(binding="one", identity="device", token_hash=drill.sha(auth.encode()))
+    pilot = dict(binding="one", identity="device", token_hash=token_hash)
     config = dict(start=now, end=now+604800, geo_shadow=True, gateway=gateway, pilots={"a":pilot})
     work = Path.cwd()
     for name, data in (("config", config), ("directory", directory), ("context", ctx)):
         (work/(name+".json")).write_text(json.dumps(data))
-    monitor = Monitor(work, work, work/"context.json")
+    return Monitor(work, work, work/"context.json")
+
+
+def verify_sites(gateway, outage):
+    auth = secrets.token_hex(32)
+    work = Path.cwd()
+    monitor = fixture(gateway, HUB, drill.sha(auth.encode()))
     pins = {ssl.PEM_cert_to_DER_cert((KEYS/(s+"-client.crt")).read_text()):s for s in STATIONS}
     require(len(pins) == 2, "shared station certificate")
 
@@ -179,11 +184,11 @@ def verify_sites(gateway, outage):
 
 
 @contextmanager
-def ledger_link(port=None):
+def ledger_link(port=None, *, gateway=GATEWAY, ledger=LEDGER):
     """A fixed two-ended virtual wire. Both unmodified binaries still speak pinned TLS."""
-    source = GATEWAY if port else LO
-    local = (LEDGER, 9445) if port else (LO, 0)
-    other = (LO, port) if port else (LEDGER, 9445)
+    source = gateway if port else LO
+    local = (ledger, 9445) if port else (LO, 0)
+    other = (LO, port) if port else (ledger, 9445)
 
     class Wire(socketserver.BaseRequestHandler):
         def handle(self):
