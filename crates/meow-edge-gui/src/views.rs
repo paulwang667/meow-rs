@@ -975,6 +975,50 @@ enum DetailValue {
     Loading,
 }
 
+fn collab_section(m: &Model) -> Element<Msg> {
+    let running = m.collab.is_some();
+    let mut rows = vec![secondary_text(
+        "在本机浏览器中选择可信设备、传送文件和处理图片。与网络贡献分开授权。",
+    )];
+    if running {
+        rows.push(secondary_text(
+            "协同服务运行中。关闭网页后仍可接收，请在此停止。",
+        ));
+    } else {
+        rows.push(
+            Element::<Msg>::from(
+                text_input(m.collab_ip.clone())
+                    .placeholder("本机 Wi-Fi IPv4 地址")
+                    .on_input(Msg::CollabIp),
+            )
+            .id("collab-bind"),
+        );
+    }
+    let label = if m.collab_starting {
+        "正在打开…"
+    } else if running {
+        "重开面板"
+    } else {
+        "打开协同面板"
+    };
+    let mut actions = vec![Element::<Msg>::from(
+        icon_action(icons::external_link::<Msg>(), label)
+            .variant(ButtonVariant::Secondary)
+            .disabled(m.collab_starting || (!running && m.collab_ip.trim().is_empty()))
+            .on_click(Msg::OpenCollab),
+    )
+    .id("collab-open")];
+    if running {
+        actions.push(Element::<Msg>::from(
+            icon_action(icons::x::<Msg>(), "停止协同")
+                .variant(ButtonVariant::Secondary)
+                .disabled(m.collab_starting)
+                .on_click(Msg::StopCollab),
+        ));
+    }
+    rows.push(row().items_center().gap(SP2).children(actions));
+    section("局域网设备协同", rows)
+}
 fn details_view(m: &Model) -> Element<Msg> {
     let st = m.edge_status.as_ref();
     let wallet_loading = !m.wallet_loaded && m.wallet_error.is_none();
@@ -1175,6 +1219,7 @@ fn details_view(m: &Model) -> Element<Msg> {
             .on_click(Msg::IssuePairingCode),
         )]),
     );
+    children.push(collab_section(m));
     children.push(section("邀请好友", self_invite_rows(m)));
     children.push(
         row().gap(SP3).children([Element::<Msg>::from(

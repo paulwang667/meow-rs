@@ -215,6 +215,25 @@ impl Jobs {
     }
 }
 
+impl Jobs {
+    pub(crate) fn snapshot(&self) -> Vec<Reply> {
+        self.expire();
+        self.tasks
+            .lock()
+            .iter()
+            .map(|(id, t)| Reply::Task {
+                id: id.clone(),
+                state: *t.state.borrow(),
+            })
+            .collect()
+    }
+    pub(crate) fn stop_all(&self) {
+        for t in self.tasks.lock().values().filter(|t| t.finished.is_none()) {
+            t.stop.send_replace(true);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

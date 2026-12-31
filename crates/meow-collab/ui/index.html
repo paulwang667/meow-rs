@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MewEdge · 设备协同</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#173134;background:#f1f5f5;font:15px/1.55 system-ui,sans-serif}
+main{max-width:980px;margin:auto;padding:28px 20px 54px}
+header,.line{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+header{margin-bottom:20px}header b{letter-spacing:.02em;color:#087268}h1,h2,p{margin:0}h1{font-size:26px}h2{font-size:17px}
+section{background:white;border:1px solid #dae4e3;border-radius:18px;padding:20px;min-width:0}
+.grid{display:grid;grid-template-columns:minmax(270px,2fr) minmax(0,3fr);gap:16px;align-items:start}
+.stack{display:grid;gap:14px;min-width:0}
+section>*+*,details>*+*{margin-top:12px}small,.hint,summary{font-size:13px;color:#537073;overflow-wrap:anywhere}
+summary{cursor:pointer}input,textarea,button,select{font:inherit;border:1px solid #cad9d7;border-radius:10px;background:#fff;padding:10px 12px;max-width:100%;color:inherit}
+textarea,input:not([type=checkbox]),select{display:block;width:100%;min-width:0}
+textarea{font:13px/1.55 ui-monospace,monospace;resize:vertical}
+button{cursor:pointer;font-weight:600;min-height:44px;color:#036c61}button:hover{background:#ecf6f2}button.primary{background:#076e62;border-color:#076e62;color:white}
+button:disabled,fieldset:disabled{opacity:.48;cursor:default}button.danger{color:#a5382c}
+label{display:block}input[type=checkbox]{width:18px;height:18px;vertical-align:middle;accent-color:#076e62}
+#badge,.pill{border-radius:24px;background:#e0f2eb;padding:5px 12px;color:#096152;font-size:13px;overflow-wrap:anywhere}
+.item{border-top:1px solid #e1ebea;padding-top:12px;overflow-wrap:anywhere}.item img{display:block;border-radius:10px;max-width:100%;max-height:200px;margin:10px 0}
+.item button{font-size:14px;padding:7px 12px}#notice{color:#074f49;overflow-wrap:anywhere}#notice.error{color:#a5382c}
+[hidden]{display:none!important}#identity{word-break:break-all}#selected{overflow-wrap:anywhere}input[type=file]{padding:14px;border-style:dashed;background:#f7fafa}
+@media(max-width:700px){.grid{grid-template-columns:100%}main{padding:16px 12px}section{padding:16px}h1{font-size:22px}input,textarea,select{font-size:16px}header{margin-bottom:14px}.line{gap:8px}}
+</style><script defer src="/panel.js"></script></head><body><main>
+<header><div><b>MewEdge</b><h1>设备协同</h1></div><span id="badge">等待选择设备</span></header>
+<div class="grid"><div class="stack">
+<section><div class="line"><h2>本机设备码</h2><button id="copy">复制</button></div>
+<textarea id="identity" rows="3" readonly aria-label="本机设备码"></textarea>
+<p class="hint">通过可信渠道交换设备码，双方都需选择对方。请保持同一 Wi-Fi。</p></section>
+<section id="setup"><h2>选择设备</h2>
+<select id="devices" aria-label="已添加设备"><option value="">添加新设备</option></select>
+<div id="newDevice" class="stack"><input id="name" placeholder="设备备注，如书房电脑" maxlength="24">
+<textarea id="peer" rows="3" placeholder="粘贴对方完整设备码"></textarea><button id="add">添加到本次列表</button></div>
+<small id="verify"></small>
+<label><input id="files" type="checkbox"> 允许对方发送文件</label>
+<label id="computeOption" hidden><input id="compute" type="checkbox"> 允许对方在此生成缩略图</label>
+<button class="primary" id="pair" disabled>使用此设备</button></section>
+<section id="active" hidden><h2 id="selected"></h2><small id="permissions"></small>
+<p class="hint">断开将清除本机临时收件和结果。请先保存需要的文件。</p>
+<button id="disconnect" class="danger">断开并清除</button></section>
+</div><div class="stack">
+<section><h2>传送文件</h2><p class="hint">文件最大 32 MiB。提交缩略图任务时，请选 4 MiB 以内的 JPEG 或 PNG，由已授权的电脑处理。</p>
+<input type="file" id="upload" disabled>
+<div class="line"><button class="primary" id="send" disabled>发送文件</button><button id="submit" disabled>生成缩略图</button></div>
+<p id="notice" role="status"></p></section>
+<section><div class="line"><h2>任务与结果</h2><span class="pill" id="count">0</span></div>
+<p id="noJobs" class="hint">暂无任务。完成后可预览和保存，结果保留约 10 分钟。</p><div id="jobs" class="stack"></div></section>
+<section><h2>文件收发</h2><p id="empty" class="hint">本次会话暂无文件。请核对来源后再保存。</p><div id="history" class="stack"></div></section>
+</div></div></main></body></html>

@@ -136,3 +136,7 @@ impl Client {
         Ok((reply, bytes))
     }
 }
+
+pub mod jobs;
+pub mod panel;
+pub mod receiver;

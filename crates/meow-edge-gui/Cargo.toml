@@ -12,6 +12,8 @@ ctrlc = "3"
 fenestra = { path = "/Volumes/ext-data/projects/fenestra/fenestra" }
 kurbo = "0.13"
 meow-iroh = { workspace = true }
+meow-collab = { path = "../meow-collab" }
+tokio.workspace = true
 png = "0.18"
 qrcode = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }

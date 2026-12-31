@@ -1937,7 +1937,11 @@ fn keyboard_can_open_details_and_return_to_main() {
         h.run_effects();
     }
 
-    // Details heading holds focus; Tab passes "生成配对码" and "生成邀请码", then "返回".
+    // Pairing, collaboration address, enabled panel action, invite, then back.
+    h.tab();
+    h.tab();
+    h.type_text("127.0.0.1");
+    assert_eq!(h.app().collab_ip, "127.0.0.1");
     h.tab();
     h.tab();
     h.tab();
@@ -3154,4 +3158,23 @@ fn regional_details_do_not_claim_a_remote_hold_finished_while_draining() {
     assert!(has(&h, "核验时间"));
     assert!(has(&h, "UTC"));
     assert!(has(&h, "暂停状态"));
+}
+
+#[test]
+fn collab_requires_local_address_in_details() {
+    for size in [(680, 480), (860, 700)] {
+        let mut h = Harness::new(joined_model(false), design::app_theme(false), size);
+        h.update(Msg::GoDetails);
+        let address = h.get(&by::id("collab-bind")).rect;
+        let open = h.get(&by::id("collab-open")).rect;
+        assert!(address.y1 <= open.y0);
+        for bounds in [address, open] {
+            assert!(bounds.x0 >= 0.0 && bounds.x1 <= f64::from(size.0));
+            assert!(bounds.width() > 0.0 && bounds.height() > 0.0);
+        }
+        h.update(Msg::CollabIp("0.0.0.0".into()));
+        h.update(Msg::OpenCollab);
+        assert!(h.run_effects() > 0);
+        assert!(has(&h, "请填写本机 Wi-Fi 的私网 IPv4 地址。"));
+    }
 }

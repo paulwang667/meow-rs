@@ -5,6 +5,7 @@ pub mod atmosphere;
 pub mod brand;
 pub mod bridge;
 pub mod clipboard;
+pub mod collab;
 pub mod design;
 pub mod icons;
 pub mod local_proxy;

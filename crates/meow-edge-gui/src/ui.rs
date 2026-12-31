@@ -149,6 +149,10 @@ pub enum Msg {
     ConsumerDirectSuffixInput(String),
     ConsumerDirectSuffixAdd(String),
     ConsumerDirectSuffixRemove(String),
+    CollabIp(String),
+    OpenCollab,
+    CollabOpened(Result<Arc<crate::collab::Desktop>, String>),
+    StopCollab,
     OpenPortal,
 }
 
@@ -259,6 +263,9 @@ pub struct Model {
     /// Owns the loopback forwarder while the OS proxy is enabled.
     pub local_proxy: Option<Arc<LocalProxyForwarder>>,
     /// Draft input for adding a custom direct-connect domain suffix.
+    pub collab_ip: String,
+    pub collab: Option<Arc<crate::collab::Desktop>>,
+    pub collab_starting: bool,
     pub direct_suffix_input: String,
 }
 
@@ -337,6 +344,9 @@ impl Model {
             confirm_system_proxy: false,
             local_proxy_addr: None,
             local_proxy: None,
+            collab_ip: String::new(),
+            collab: None,
+            collab_starting: false,
             direct_suffix_input: String::new(),
         }
     }
@@ -1154,6 +1164,9 @@ impl Model {
             Msg::OptOutDone(Ok(())) => {
                 self.busy = None;
                 self.confirm_opt_out = false;
+                self.collab = None;
+                self.collab_starting = false;
+                self.collab_ip.clear();
                 self.config = None;
                 self.wallet = WalletInfo::default();
                 self.wallet_loaded = false;
@@ -1828,6 +1841,40 @@ impl Model {
                 let mut routing = state.routing.clone();
                 routing.remove_suffix(&input);
                 self.apply_routing_update(routing);
+                Cmd::none()
+            }
+            Msg::CollabIp(ip) => {
+                if self.collab.is_none() && !self.collab_starting {
+                    self.collab_ip = ip;
+                }
+                Cmd::none()
+            }
+            Msg::OpenCollab => {
+                if self.collab_starting || self.screen != Screen::Details || self.config.is_none() {
+                    return Cmd::none();
+                }
+                self.collab_starting = true;
+                self.action_error = None;
+                let ip = self.collab_ip.clone();
+                let current = self.collab.as_ref().map(Arc::clone);
+                self.spawn(
+                    move |_| crate::collab::Desktop::open(&ip, current),
+                    Msg::CollabOpened,
+                )
+            }
+            Msg::CollabOpened(reply) => {
+                if self.collab_starting && self.config.is_some() {
+                    match reply {
+                        Ok(panel) => self.collab = Some(panel),
+                        Err(err) => self.action_error = Some(err),
+                    }
+                }
+                self.collab_starting = false;
+                Cmd::none()
+            }
+            Msg::StopCollab => {
+                self.collab = None;
+                self.collab_starting = false;
                 Cmd::none()
             }
             Msg::OpenPortal => {

@@ -15,6 +15,7 @@ members = [
     "crates/meow-collab",
     "crates/meow-resident",
     "android/standby/native",
+    "android/collab/native",
     "crates/meow-tunnel",
     "crates/meow-listener",
     "crates/meow-api",

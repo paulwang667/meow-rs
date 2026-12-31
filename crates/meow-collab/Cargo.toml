@@ -8,6 +8,7 @@ description = "Opt-in file delivery and fixed tasks between paired iroh devices"
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 clap.workspace = true
 hex.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
