@@ -74,6 +74,10 @@ impl Receiver {
     async fn dispatch(self: &Arc<Self>, rx: &mut RecvStream) -> Result<(Reply, Vec<u8>)> {
         let request: Request = wire::header(rx).await?;
         let response = match request {
+            Request::Probe => {
+                wire::payload(rx, None, 0).await?;
+                Reply::Ready
+            }
             operation @ (Request::Resume { .. } | Request::Append { .. }) => {
                 let dir = self.inbox.clone().context("file delivery disabled")?;
                 let _permit = self.uploads.try_acquire().context("busy")?;

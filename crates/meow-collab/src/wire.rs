@@ -1,4 +1,4 @@
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use iroh::endpoint::{RecvStream, SendStream};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -35,6 +35,7 @@ impl Blob {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    Probe,
     Resume {
         file: Blob,
     },
@@ -74,6 +75,7 @@ pub enum State {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
+    Ready,
     Progress {
         id: String,
         file: Blob,
@@ -107,17 +109,17 @@ pub async fn write(tx: &mut SendStream, header: &impl Serialize, body: &[u8]) ->
 }
 pub async fn header<T: DeserializeOwned>(rx: &mut RecvStream) -> Result<T> {
     let mut size = [0; 4];
-    rx.read_exact(&mut size).await?;
+    rx.read_exact(&mut size).await.context(crate::Interrupted)?;
     let n = u32::from_be_bytes(size) as usize;
     ensure!(n <= HEADER, "oversized header");
     let mut raw = vec![0; n];
-    rx.read_exact(&mut raw).await?;
+    rx.read_exact(&mut raw).await.context(crate::Interrupted)?;
     Ok(serde_json::from_slice(&raw)?)
 }
 pub async fn payload(rx: &mut RecvStream, blob: Option<&Blob>, limit: usize) -> Result<Vec<u8>> {
     let len = blob.map_or(0, |b| b.bytes);
     ensure!(len <= limit, "payload too large");
-    let bytes = rx.read_to_end(len).await?;
+    let bytes = rx.read_to_end(len).await.context(crate::Interrupted)?;
     if let Some(meta) = blob {
         meta.check(&bytes, limit)?;
     }

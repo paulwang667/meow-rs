@@ -26,7 +26,7 @@ struct Link {
     peer: EndpointId,
     code: String,
     nonce: String,
-    client: Client,
+    client: Arc<Client>,
     receiver: Arc<Receiver>,
     folder: std::path::PathBuf,
     _temp: tempfile::TempDir,
@@ -139,7 +139,13 @@ impl App {
             let (peer, socket) = code.split_once('@').context("invalid device code")?;
             let peer = meow_iroh::parse_endpoint_id(peer)?;
             let addr = socket.parse::<SocketAddr>()?;
-            let client = Client::bind(self.key.clone(), self.bind, peer, addr).await?;
+            let relay = field("x-relay") == "1";
+            let client = Arc::new(if relay {
+                ensure!(account_device.is_some(), "跨网络中继仅供同账户互信设备");
+                Client::relay(self.key.clone(), peer).await?
+            } else {
+                Client::bind(self.key.clone(), self.bind, peer, addr).await?
+            });
             let temp = tempfile::tempdir_in(self.root.path())?;
             let folder = match (&self.profile, &account_device) {
                 (Some(root), Some((_, partition))) => root.join(partition),
@@ -159,6 +165,25 @@ impl App {
             let mut active = self.active.lock();
             ensure!(active.is_none(), "disconnect first");
             let session = new_id();
+            if relay {
+                let client = Arc::clone(&client);
+                let service = Arc::clone(&receiver);
+                let mut closed = receiver.closed.subscribe();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _=closed.wait_for(|v|*v)=>{},
+                        _=accept(&client.ep,||Some((peer,Arc::clone(&service))))=>{},
+                        _=async {
+                            loop {
+                                let live=tokio::time::timeout(std::time::Duration::from_secs(14),client.call(wire::Request::Probe,&[])).await.is_ok_and(|res|res.is_ok());
+                                client.verified.store(live,std::sync::atomic::Ordering::Relaxed);
+                                tokio::time::sleep(std::time::Duration::from_secs(if live {24} else {2})).await;
+                            }
+                        }=>{},
+                    }
+                    client.ep.close().await;
+                });
+            }
             *active = Some(Arc::new(Link {
                 history: Mutex::new(history),
                 _temp: temp,
@@ -219,7 +244,7 @@ async fn operate(link: &Link, op: &str, id: &str, req: Request) -> Result<Respon
                 .as_ref()
                 .map(|j| j.snapshot())
                 .unwrap_or_default();
-            return Ok(Json(json!({"tasks":tasks,"history":&*link.history.lock(),"transfers":link.receiver.transfers.lock().snapshot(),"files":&*link.receiver.files.lock(),"compute":link.receiver.jobs.is_some()})).into_response());
+            return Ok(Json(json!({"relay":client.relay,"verified":client.relay_verified(),"retries":client.retries.load(std::sync::atomic::Ordering::Relaxed),"tasks":tasks,"history":&*link.history.lock(),"transfers":link.receiver.transfers.lock().snapshot(),"files":&*link.receiver.files.lock(),"compute":link.receiver.jobs.is_some()})).into_response());
         }
         "resume" | "append" => {
             let file = wire::Blob {
@@ -377,7 +402,7 @@ async fn launch(
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             let mut guard = owner.directory.lock().await;
             if let Some(d) = guard.as_mut() {
-                if d.sync(json!({"action":"sync"})).await.is_err() {
+                if d.heartbeat().await.is_err() {
                     owner.unlink();
                     *guard = None;
                 } else {
@@ -394,6 +419,7 @@ async fn launch(
                 .active
                 .lock()
                 .as_ref()
+                .filter(|l| !l.client.relay)
                 .map(|l| (l.peer, Arc::clone(&l.receiver)))
         })
         .await;

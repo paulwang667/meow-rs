@@ -20,6 +20,8 @@ use std::{
 };
 
 #[cfg(unix)]
+mod leases;
+#[cfg(unix)]
 pub(super) mod standalone;
 
 type Registry = Arc<Mutex<HashMap<String, Entry>>>;
@@ -29,6 +31,7 @@ struct Entry {
     expires: Instant,
     device: Option<Device>,
 }
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Device {
     id: String,
     code: String,

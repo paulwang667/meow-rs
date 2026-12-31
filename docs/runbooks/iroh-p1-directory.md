@@ -2,6 +2,8 @@
 
 2026-12-31 UTC · P3 基线 `be5e2b39` · [客户端恢复说明](iroh-durable-collaboration.md) · [服务文件](../../deploy/controller/collab/)
 
+目录服务升级、受控重启及异网实测见[跨网络协同与恢复](iroh-cross-network-recovery.md)。下文保留首次部署记录。
+
 ## 入口和范围
 
 使用[协同门户](https://cp.ai4opc.com.cn/portal/collab)的设备页，在当前 Mac 已授权的 P1 账户下为每台设备单独签发关联码。面板中门户地址填写 `https://cp.ai4opc.com.cn`。双方确认指纹，选择对方，分别允许收件及电脑执行。重启后要重新签发关联码。设备互信和历史恢复不会授予无人值守执行权。

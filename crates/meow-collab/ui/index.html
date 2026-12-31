@@ -45,10 +45,12 @@ progress{display:block;accent-color:#076e62;width:100%;height:12px}
 <div id="newDevice" class="stack"><input id="name" placeholder="设备备注，如书房电脑" maxlength="24">
 <textarea id="peer" rows="3" placeholder="粘贴对方完整设备码"></textarea><button id="add">添加到本次列表</button></div>
 <small id="verify"></small>
+<label id="relayOption" hidden><input id="relay" type="checkbox"> 跨网络 · 仅用 iroh 中继</label>
+<small id="relayHint" hidden>双方都需勾选。文件和任务端到端加密，n0 亚太中继可见连接地址和流量大小。未勾选时仅局域网直连。</small>
 <label><input id="files" type="checkbox"> 允许对方发送文件</label>
 <label id="computeOption" hidden><input id="compute" type="checkbox"> 允许对方在此生成缩略图</label>
 <button class="primary" id="pair" disabled>使用此设备</button></section>
-<section id="active" hidden><h2 id="selected"></h2><small id="permissions"></small>
+<section id="active" hidden><h2 id="selected"></h2><small id="permissions"></small><p id="route" role="status"></p>
 <p class="hint">断开并清除会删除本机收件、进度和历史。关联账户时，直接退出应用可保留进度和历史，结果需先保存。</p>
 <button id="disconnect" class="danger">断开并清除</button></section>
 </div><div class="stack">

@@ -132,7 +132,7 @@ async function accountPair(fixture,mac,mobile,restored=false){
   for(const view of [mac,mobile]){
     const expected=await (view===mac?mobile:mac)('el("identity").value');
     await until(view,'deviceIds.size===1 && deviceIds.has('+JSON.stringify(expected)+')','mutual trust on fresh endpoints',22000);
-    await view('el("devices").selectedIndex=1;el("devices").onchange();el("files").checked=true;el("compute").checked='+(view===mac)+';el("pair").click()');
+    await view('el("devices").selectedIndex=1;el("devices").onchange();el("relay").checked='+(process.env.COLLAB_RELAY==='1')+';el("files").checked=true;el("compute").checked='+(view===mac)+';el("pair").click()');
     await until(view,'!!session','select trusted peer');
     assert(await view('document.documentElement.scrollWidth<=innerWidth'));
   }
@@ -218,7 +218,7 @@ async function extended(mac,mobile){
 
 async function run(){
   let fixture;
-  const limit=setTimeout(()=>{console.error('verification timeout');socket?.close();for(const c of children)c.kill('SIGINT');process.exit(1);},390000);
+  const limit=setTimeout(()=>{console.error('verification timeout');socket?.close();for(const c of children)c.kill('SIGINT');process.exit(1);},510000);
   try {
     browser=await chromium.launch({executablePath:CHROME_BIN,headless:true});
     const mac=await desktop(false);
@@ -243,6 +243,24 @@ async function run(){
     await pair(mobile,a,'测试电脑',false);
     }
     console.log('mutual selection OK');
+    if(process.env.COLLAB_RELAY==='1'){
+      try {
+        await require('./collab-relay.cjs')({mac,mobile,task,file,checkFile,until});
+      } finally {
+        for (const view of [mac,mobile]) {
+          try {
+            const expected=await (view===mac?mobile:mac)('el("identity").value.slice(0,12)');
+            await view('('+ (async function(fingerprint){
+              const data=await call('directory');
+              const peer=data.devices.find(d=>d.trusted && d.fingerprint===fingerprint);
+              if(peer)await call('untrust',peer.id);
+            }).toString()+')('+JSON.stringify(expected)+')');
+          } catch {console.error('check remaining pilot trust');}
+        }
+        for(const view of [mac,mobile])await view('call("leave")').catch(()=>{});
+      }
+      return;
+    }
     if(restart){
       await require('./collab-restart.cjs')({fixture,mac,mobile,desktop,phone,task,file,accountPair,children,until,closeSocket:()=>socket?.close()});
       return;
@@ -275,6 +293,9 @@ async function run(){
       await until(view,'!session && !files.size && !jobs.size','disconnect');
     }
     console.log('disconnected OK');
+  } catch(e) {
+    console.error('before cleanup:',String(e.message).replace(/(?:dev|wlt|pair|link|acc|rfr)-[a-f0-9]{16,}/gi,'[redacted]').slice(0,180));
+    throw e;
   } finally {
     clearTimeout(limit);
     socket?.close();

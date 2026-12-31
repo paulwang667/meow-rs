@@ -101,6 +101,7 @@ async function refresh() {
   pending = true;
   try {
     const snap = await call('snapshot');
+    el('route').textContent=(snap.relay?(snap.verified?'跨网络 · 已验证 iroh 中继':'跨网络 · 等待双方中继连通'):'局域网直连')+(snap.retries?' · 断线重试 '+snap.retries+' 次':'');
     el('incoming').replaceChildren(...snap.transfers.map(t=>node('small','接收中 · '+t.id.slice(0,8)+' · '+t.offset+' / '+t.bytes+' 字节')));
     el('archive').replaceChildren(...[...snap.history].reverse().map(t=>{
       const row=node('div',new Date(t.time).toLocaleTimeString()+' · '+t.id.slice(0,8)+' · '+states[t.state],'item');
@@ -140,6 +141,8 @@ el('devices').onchange = ()=>{
   el('newDevice').hidden = linked || !!code;
   el('verify').textContent = code;
   el('pair').disabled = !code;
+  el('relayOption').hidden=el('relayHint').hidden=!deviceIds.has(code);
+  el('relay').checked=false;
   el('compute').checked = el('files').checked = false;
 };
 el('add').onclick = action(()=>{
@@ -158,7 +161,7 @@ el('add').onclick = action(()=>{
 });
 el('pair').onclick = action(async()=>{
   const code = el('devices').value;
-  const reply = await call('pair',deviceIds.get(code)||'',null,{'X-Peer':code,'X-Files':+el('files').checked,'X-Compute':+el('compute').checked});
+  const reply = await call('pair',deviceIds.get(code)||'',null,{'X-Peer':code,'X-Relay':+el('relay').checked,'X-Files':+el('files').checked,'X-Compute':+el('compute').checked});
   activate(code,reply.session);
 });
 function resetSession() {

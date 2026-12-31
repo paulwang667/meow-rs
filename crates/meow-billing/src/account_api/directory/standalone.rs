@@ -63,6 +63,7 @@ impl AccountStore for Pilot {
         self.persist(&state).map_err(|e| e.to_string())
     }
 }
+const LEASES: &str = "/socket/leases.json";
 async fn request(
     State(pilot): State<Arc<Pilot>>,
     Extension(registry): Extension<Registry>,
@@ -71,7 +72,12 @@ async fn request(
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
     tokio::task::spawn_blocking(move || {
-        handle(&*pilot, &registry, &headers, op).map(IntoResponse::into_response)
+        let result = handle(&*pilot, &registry, &headers, op).map(IntoResponse::into_response);
+        if result.is_ok() {
+            leases::save(Path::new(LEASES), &registry)
+                .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "lease_unavailable"))?;
+        }
+        result
     })
     .await
     .map_err(|_| invalid())?
@@ -89,11 +95,23 @@ pub async fn run() -> io::Result<()> {
         trust: "/state/trust.json".into(),
         owner_hash,
     };
-    pilot
+    let snapshot = pilot
         .load()
         .map_err(|_| io::Error::other("unable to load account or trust snapshot"))?;
     let lock = fs::File::create("/state/lock")?;
     lock.try_lock().map_err(io::Error::from)?;
+    let path = Path::new(LEASES);
+    let registry = leases::restore(path, &snapshot).unwrap_or_default();
+    leases::save(path, &registry)?;
+    let sweep = Arc::clone(&registry);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if path.exists() {
+                let _ = leases::save(path, &sweep);
+            }
+        }
+    });
     let socket = Path::new("/socket/api.sock");
     if socket.try_exists()? {
         fs::remove_file(socket)?;
@@ -102,7 +120,7 @@ pub async fn run() -> io::Result<()> {
     let app = Router::new()
         .route("/api/v1/account/collab-directory", post(request))
         .layer(DefaultBodyLimit::max(1024))
-        .layer(Extension(Registry::default()))
+        .layer(Extension(registry))
         .with_state(Arc::new(pilot));
     axum::serve(listener, app).await
 }
@@ -173,9 +191,39 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(&pilot.accounts).unwrap(), original);
         assert_eq!(pilot.load().unwrap().collab_trust.len(), 1);
+        let lease_path = dir.path().join("runtime.json");
+        let key = hash_invite_code("temporary-grant");
+        let entry = |expires| Entry {
+            account: "mac".into(),
+            access_hash: hash_invite_code("acc-mac"),
+            expires,
+            device: Some(Device {
+                id: "our-device".into(),
+                code: format!("{}@127.0.0.1:9000", "ab".repeat(32)),
+                name: "test".into(),
+            }),
+        };
+        registry
+            .lock()
+            .insert(key.clone(), entry(Instant::now() + Duration::from_secs(12)));
+        registry.lock().insert(
+            "expired".into(),
+            entry(Instant::now() - Duration::from_secs(1)),
+        );
+        leases::save(&lease_path, &registry).unwrap();
+        let reloaded = leases::restore(&lease_path, &pilot.load().unwrap()).unwrap();
+        assert_eq!(reloaded.lock().len(), 1);
+        assert!(reloaded.lock()[&key].expires <= Instant::now() + Duration::from_secs(12));
+        assert!(!fs::read_to_string(&lease_path)
+            .unwrap()
+            .contains("temporary-grant"));
         s.sessions[0].revoked_ts_ms = Some(2);
         fs::write(&pilot.accounts, serde_json::to_vec(&s).unwrap()).unwrap();
         assert!(handle(&pilot, &registry, &headers("acc-mac"), Op::Ticket).is_err());
+        assert!(leases::restore(&lease_path, &pilot.load().unwrap())
+            .unwrap()
+            .lock()
+            .is_empty());
         fs::write(&pilot.accounts, b"broken").unwrap();
         assert!(pilot.load().is_err());
         assert!(handle(&pilot, &registry, &headers("acc-mac"), Op::Ticket).is_err());

@@ -13,6 +13,7 @@ Group=www-data
 UMask=0007
 RuntimeDirectory=meow-collab
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=restart
 BindReadOnlyPaths=/var/lib/meow-controller/billing:/billing
 BindPaths=/var/lib/meow-collab:/state /run/meow-collab:/socket
 ProtectSystem=strict

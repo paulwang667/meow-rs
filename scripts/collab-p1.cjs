@@ -49,12 +49,20 @@ module.exports = async function p1(browser) {
   async function close() {
     const results=await Promise.allSettled(pages.map(async page=>{
       const old=await page.evaluate(()=>sessionStorage.getItem('meow-portal-token'));
-      const res=await page.request.post(api+'logout',{headers:{Origin:origin},maxRedirects:0});
-      if(!res.ok())throw Error('logout failed');
-      if(old){
-        const check=await page.request.get(api+'me',{headers:{Authorization:'Bearer '+old},maxRedirects:0});
-        if(check.status()!==401)throw Error('access not revoked');
+      const options={headers:{Authorization:'Bearer '+old},maxRedirects:0,timeout:12000};
+      for(let i=0;i<3;i++){
+        try{
+          const res=await page.request.post(api+'logout',{headers:{Origin:origin},maxRedirects:0,timeout:12000});
+          if(!res.ok())continue;
+          if(!old)return;
+          const check=await page.request.get(api+'sessions',options);
+          if(check.status()===401)return;
+          if(!check.ok())continue;
+          const current=(await check.json()).sessions.find(s=>s.current && !s.revoked);
+          if(current)await page.request.delete(api+'sessions/'+encodeURIComponent(current.session_id),options);
+        }catch{ /* Recheck only this isolated session on the next attempt. */ }
       }
+      throw Error('access not revoked');
     }));
     if(results.some(r=>r.status==='rejected'))throw Error('verify pilot session revocation');
     console.log('P1 portal sessions revoked', pages.length);

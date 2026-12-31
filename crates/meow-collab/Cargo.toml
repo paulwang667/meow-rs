@@ -29,3 +29,7 @@ workspace = true
 [target.'cfg(target_os = "android")'.dependencies]
 rustls.workspace = true
 webpki-roots = "1"
+
+[features]
+# Test builds only. Disconnect a single synthetic upload mid-stream.
+trial-interruption = []
