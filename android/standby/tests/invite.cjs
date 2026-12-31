@@ -1,0 +1,41 @@
+// Standalone test portal on the local throwaway account controller.
+const {chromium}=require("playwright-core")
+const fs=require("node:fs")
+const assert=require("node:assert/strict")
+const fixture=JSON.parse(fs.readFileSync("fixture.json"))
+const id=fs.readFileSync("peer","utf8")
+assert.match(fixture.addr,/^127\.0\.0\.1:\d+$/)
+const origin="http://"+fixture.addr
+async function main(){
+  const browser=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,
+    args:["--disable-background-networking","--no-proxy-server"]})
+  try {
+    const ctx=await browser.newContext({isMobile:true,hasTouch:true,viewport:{width:390,height:844},serviceWorkers:"block"})
+    await ctx.route("**/*",r=>new URL(r.request().url()).origin===origin?r.continue():r.abort())
+    const page=await ctx.newPage()
+    page.setDefaultTimeout(7000)
+    await page.goto(origin+"/portal")
+    await page.fill("#gate-token",fixture.pair)
+    await page.tap("#gate-form button[type=submit]")
+    await page.tap("[role=tab][data-tab=devices]")
+    await page.tap("[data-action=add-device]")
+    await page.fill("[name=edge_id]",id)
+    await page.tap("[role=dialog] button[type=submit]")
+    const code=(await page.locator("#personal-code").innerText()).trim()
+    assert.match(code,/^inv-[a-f0-9]{36}$/i)
+    fs.writeFileSync("invite",code,{mode:0o600})
+    for(let i=0;i<130;i++){
+      if(fs.existsSync("done")) return
+      if(fs.existsSync("joined")){
+        await page.reload()
+        await page.tap("[role=tab][data-tab=devices]")
+        await page.waitForSelector('#device-control [data-action=edit-edge][data-id="'+id+'"]')
+        fs.writeFileSync("paired","")
+        return
+      }
+      await new Promise(r=>setTimeout(r,500))
+    }
+    throw Error("binding timeout")
+  }finally{await browser.close()}
+}
+main().catch(e=>{console.error(e.message);process.exitCode=1})

@@ -381,9 +381,16 @@ impl EdgeControl {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5));
         if let Some(pem) = &file.ca_cert_pem {
-            client = client.add_root_certificate(
-                reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|_| "invalid portal CA")?,
-            );
+            let ca =
+                reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|_| "invalid portal CA")?;
+            #[cfg(target_os = "android")]
+            {
+                client = client.tls_certs_only([ca]).no_proxy();
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                client = client.add_root_certificate(ca);
+            }
         }
         let client = client.build().map_err(|_| "cannot build portal client")?;
         let url = reqwest::Url::parse(&format!(

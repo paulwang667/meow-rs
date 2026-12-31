@@ -339,7 +339,7 @@ mod tests {
         assert_eq!(encoded, id.to_string());
     }
 
-    struct FailingSink;
+    struct FailingSink(Arc<std::sync::atomic::AtomicUsize>);
 
     impl BillingSink for FailingSink {
         fn reserve(&self, _: &str, _: &str, _: i64) -> Result<(), BillingError> {
@@ -348,26 +348,38 @@ mod tests {
         fn finalize(&self, _: BillingEvent) -> Result<(), BillingError> {
             Err(BillingError::Unavailable)
         }
-        fn release(&self, _: &str) -> Result<(), BillingError> {
+        fn release(&self, trace: &str) -> Result<(), BillingError> {
+            assert_eq!(trace, "trace-a");
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Err(BillingError::Unavailable)
         }
     }
 
     #[test]
     fn reservation_guard_releases_on_drop_and_disarm() {
-        let sink: Arc<dyn BillingSink> = Arc::new(FailingSink);
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sink: Arc<dyn BillingSink> = Arc::new(FailingSink(Arc::clone(&calls)));
         let mut rx = observability::observability().subscribe_alerts();
         {
             let _guard = ReservationGuard::new("trace-a".into(), Arc::clone(&sink));
         }
-        assert!(matches!(
-            rx.try_recv().unwrap().kind,
-            AlertKind::BillingUnavailable { trace_id } if trace_id == "trace-a"
-        ));
+        // The alert bus is shared with other concurrent tests. Check this
+        // trace and count releases directly on the test's private sink.
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+                event.kind, AlertKind::BillingUnavailable { trace_id } if trace_id == "trace-a"
+            ))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         {
             let mut guard = ReservationGuard::new("trace-b".into(), sink);
             guard.disarm();
         }
-        assert!(rx.try_recv().is_err(), "disarmed guard must not release");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "disarmed guard must not release"
+        );
     }
 }

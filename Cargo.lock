@@ -4496,6 +4496,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "meow-android-host"
+version = "0.30.0"
+dependencies = [
+ "iroh",
+ "jni 0.21.1",
+ "meow-iroh",
+ "reqwest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "meow-anytls"
 version = "0.30.0"
 dependencies = [

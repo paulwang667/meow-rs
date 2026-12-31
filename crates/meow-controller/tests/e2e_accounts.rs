@@ -592,14 +592,6 @@ async fn regional_clients_controller() {
         "ingest",
         "local-ingest",
     )));
-    if root.join("product-test").exists() {
-        b.experience.self_invite_gateway_id = Some(GATEWAY.into());
-        b.experience.self_invite_min_account_age_ms = 0;
-    }
-    b.consumption.enabled = true;
-    fs::create_dir_all(b.accounts_path().with_file_name("geo-consents")).unwrap();
-    let (state, billing) = build_all(cfg).await;
-    let router = mount(&state, &billing).merge(meow_controller::portal::portal_router());
     let ids = root.join("identities.json");
     let (endpoint, gateway) = if ids.is_file() {
         let ids: [String; 2] = serde_json::from_slice(&fs::read(ids).unwrap()).unwrap();
@@ -611,6 +603,14 @@ async fn regional_clients_controller() {
     } else {
         (EDGE.to_string(), GATEWAY.to_string())
     };
+    if root.join("product-test").exists() {
+        b.experience.self_invite_gateway_id = Some(gateway.clone());
+        b.experience.self_invite_min_account_age_ms = 0;
+    }
+    b.consumption.enabled = true;
+    fs::create_dir_all(b.accounts_path().with_file_name("geo-consents")).unwrap();
+    let (state, billing) = build_all(cfg).await;
+    let router = mount(&state, &billing).merge(meow_controller::portal::portal_router());
     let (dev, access, _) = join_and_pair_for(&router, &endpoint, &gateway).await;
     // Keep the test-only administrator and ledger APIs off the listening socket.
     let router = billing

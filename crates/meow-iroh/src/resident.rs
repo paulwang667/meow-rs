@@ -86,7 +86,8 @@ pub async fn run(
     .await
 }
 
-pub(super) async fn serve(
+/// Shared foreground session. The embedding host supplies its fixed target policy.
+pub async fn serve(
     file: &EdgeConfigFile,
     ep: &Endpoint,
     addr: EndpointAddr,

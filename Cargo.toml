@@ -13,6 +13,7 @@ members = [
     "crates/meow-proxy",
     "crates/meow-iroh",
     "crates/meow-resident",
+    "android/standby/native",
     "crates/meow-tunnel",
     "crates/meow-listener",
     "crates/meow-api",

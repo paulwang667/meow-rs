@@ -1,0 +1,161 @@
+package org.mewedge.standby;
+
+import android.app.*;
+import android.content.*;
+import android.net.*;
+import android.os.*;
+
+/** One explicitly started short transfer. Keep the process pinned until Rust drops its runtime. */
+public final class TransferService extends Service {
+    static boolean busy;
+    static String message = "";
+    static TransferService owner;
+    static final Session gate = new Session();
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private ConnectivityManager cm;
+    private PowerManager power;
+    private Network wifi;
+    private boolean registered, stopped;
+    private final BroadcastReceiver battery = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context c, Intent i) {
+            if (!Host.powered(i))
+                end("已断电");
+        }
+    };
+    private final PowerManager.OnThermalStatusChangedListener heat = level -> {
+        if (level >= PowerManager.THERMAL_STATUS_MODERATE)
+            end("等待降温");
+    };
+    private final ConnectivityManager.NetworkCallback watch = new ConnectivityManager.NetworkCallback() {
+        @Override
+        public void onAvailable(Network n) {
+            if (!n.equals(wifi))
+                end("网络已切换");
+        }
+        @Override
+        public void onLost(Network n) {
+            if (n.equals(wifi))
+                end("Wi-Fi 已断开");
+        }
+        @Override
+        public void onCapabilitiesChanged(Network n, NetworkCapabilities c) {
+            if (!n.equals(wifi) || !Host.safe(c))
+                end("网络条件变化");
+        }
+    };
+    private final Runnable check = new Runnable() {
+        @Override
+        public void run() {
+            if (stopped)
+                return;
+            Network now = Host.ready(TransferService.this);
+            if (!gate.check(
+                    now == null ? 0 : now.getNetworkHandle(), wifi.equals(cm.getBoundNetworkForProcess())))
+                end("待机条件变化");
+            else
+                main.postDelayed(this, 500);
+        }
+    };
+    private Notification notification() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        nm.createNotificationChannel(
+            new NotificationChannel("transfer", "隔离转发", NotificationManager.IMPORTANCE_LOW));
+        PendingIntent stop = PendingIntent.getService(this, 1,
+            new Intent(this, TransferService.class).setAction("stop"), PendingIntent.FLAG_IMMUTABLE);
+        return new Notification.Builder(this, "transfer")
+            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setContentTitle("MewEdge · 隔离转发")
+            .setContentText("仅限已确认的 Wi-Fi，最长 120 秒")
+            .setOngoing(true)
+            .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+            .addAction(new Notification.Action.Builder(null, "立即停止", stop).build())
+            .build();
+    }
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent == null || !"start".equals(intent.getAction())) {
+            end("手动停止");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (owner != null)
+            return START_NOT_STICKY;
+        startForeground(51, notification());
+        wifi = Host.ready(this);
+        cm = getSystemService(ConnectivityManager.class);
+        power = getSystemService(PowerManager.class);
+        String path = Host.directory(this);
+        if (!Host.initialize(getApplicationContext()) || busy || wifi == null
+            || wifi.getNetworkHandle() != intent.getLongExtra("wifi", 0)
+            || !getSystemService(NotificationManager.class).areNotificationsEnabled()) {
+            message = "请重新确认当前网络和通知授权";
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (!cm.bindProcessToNetwork(wifi)
+            || !gate.begin(wifi.getNetworkHandle(), wifi.equals(cm.getBoundNetworkForProcess()), true)
+            || !Host.authorize(path, "", Host.ca(this))) {
+            gate.finished();
+            cm.bindProcessToNetwork(null);
+            message = "无法启动，请核对绑定";
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        busy = true;
+        owner = this;
+        message = "转发服务运行中";
+        cm.registerDefaultNetworkCallback(watch, main);
+        power.addThermalStatusListener(getMainExecutor(), heat);
+        registerReceiver(battery, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        registered = true;
+        check.run();
+        main.postDelayed(() -> end("已达到演练时限"), 120000);
+        new Thread(() -> {
+            try {
+                Host.run(path);
+            } finally {
+                main.post(this::finished);
+            }
+        }, "mewedge").start();
+        return START_NOT_STICKY;
+    }
+    void end(String reason) {
+        if (stopped || owner != this)
+            return;
+        stopped = true;
+        gate.check(0, false);
+        Host.stop();
+        message = reason + " · 已停止";
+        main.removeCallbacksAndMessages(null);
+        if (registered) {
+            registered = false;
+            cm.unregisterNetworkCallback(watch);
+            unregisterReceiver(battery);
+            power.removeThermalStatusListener(heat);
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE);
+    }
+    private void finished() {
+        end("会话结束");
+        cm.bindProcessToNetwork(null);
+        gate.finished();
+        owner = null;
+        busy = false;
+        stopSelf();
+    }
+    @Override
+    public void onTimeout(int id) {
+        end("已超时");
+        stopSelf();
+    }
+    @Override
+    public void onDestroy() {
+        end("服务结束");
+        super.onDestroy();
+    }
+    @Override
+    public IBinder onBind(Intent i) {
+        return null;
+    }
+}
